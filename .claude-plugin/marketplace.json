@@ -1,0 +1,16 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "heliograph",
+  "description": "Identity-and-memory cross-repo agent workflow for Claude Code: PM-supervised dispatch, 3-phase epics, first-class gate tasks, Hindsight-backed memory.",
+  "owner": {
+    "name": "cparqui",
+    "url": "https://github.com/cparqui"
+  },
+  "plugins": [
+    {
+      "name": "heliograph",
+      "description": "Bootstrap and run the heliograph supervisor workflow: /heliograph, /birth, /dispatch, /supervise, /close, /onboard, /switch-identity.",
+      "source": "./heliograph"
+    }
+  ]
+}

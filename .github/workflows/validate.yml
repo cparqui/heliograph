@@ -1,0 +1,30 @@
+name: validate-manifests
+
+# Lint/validate the marketplace + plugin manifests on every push and PR.
+# Structural validation (required fields, source resolution, SemVer) runs
+# dependency-free via dev/validate_manifests.py. `claude plugin validate` is the
+# authoritative check and is run locally / in the dev loop.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  manifests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate manifests (structural)
+        run: python3 dev/validate_manifests.py
+
+      - name: JSON well-formedness (jq)
+        run: |
+          jq empty .claude-plugin/marketplace.json
+          jq empty heliograph/.claude-plugin/plugin.json

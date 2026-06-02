@@ -1,0 +1,19 @@
+{
+  "name": "heliograph",
+  "description": "Identity-and-memory cross-repo agent workflow. Named identities hold capability-profile roles, accumulate per-(identity,project) Hindsight memory, and operate under a 3-phase epic structure (design/build/deploy) with first-class human-owned gate tasks. Provides /heliograph bootstrap plus /birth, /dispatch, /supervise, /close, /onboard, /switch-identity.",
+  "version": "0.1.0",
+  "author": {
+    "name": "cparqui",
+    "url": "https://github.com/cparqui/heliograph"
+  },
+  "license": "MIT",
+  "keywords": [
+    "workflow",
+    "multi-agent",
+    "orchestration",
+    "supervisor",
+    "beads",
+    "hindsight",
+    "agents"
+  ]
+}
