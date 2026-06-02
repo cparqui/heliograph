@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
-# switch_identity.sh — rewrite .claude/settings.local.json's env.HINDSIGHT_AGENT_NAME.
+# switch_identity.sh — rewrite .claude/settings.local.json's identity binding.
+#
+# Writes BOTH env.HELIOGRAPH_AGENT_NAME (canonical, heliograph-owned) and the
+# derived env.HINDSIGHT_AGENT_NAME (= same value, consumed by Hindsight to scope
+# the bank) in one atomic rewrite, so the two can never drift (D3 §2 / §6).
 #
 # Usage:
 #   switch_identity.sh <name>         Switch to <name> (must hold pm role).
@@ -17,7 +21,15 @@
 
 set -euo pipefail
 
-META_REPO="$(git rev-parse --show-toplevel 2>/dev/null)" \
+# Shared helpers (project_slug / project_root / hindsight_api_url). Co-located
+# skill script reaches the plugin-root lib/ self-relatively (D3 §3.2).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../lib/project.sh
+source "$SCRIPT_DIR/../../lib/project.sh"
+
+# project_root is worktree-resolving: run from a worktree it still edits the
+# MAIN repo's settings.local.json, unlike `git rev-parse --show-toplevel`. D3 §6.
+META_REPO="$(project_root)" \
   || { echo "switch_identity: not inside a git repo" >&2; exit 2; }
 
 SETTINGS="$META_REPO/.claude/settings.local.json"
@@ -81,11 +93,12 @@ sys.exit(1)
 " 2>/dev/null \
     || die "identity '$target' does not hold the pm role — run /onboard $target pm first"
 
-  # Validation: bank exists.
-  local project_basename="$(basename "$META_REPO")"
-  local bank_id="${target}::${project_basename}"
+  # Validation: bank exists. Slug via the shared helper so it matches what
+  # Hindsight binds to (worktree-resolving), making the warning accurate. D3 §1.
+  local project_name="$(project_slug "$META_REPO")"
+  local bank_id="${target}::${project_name}"
   if command -v curl >/dev/null 2>&1; then
-    local api_url="${HINDSIGHT_API_URL:-http://localhost:17006}"
+    local api_url="$(hindsight_api_url)"
     local bank_check
     bank_check="$(curl -s "${api_url}/v1/default/banks" 2>/dev/null || true)"
     if [[ -n "$bank_check" ]] \
@@ -109,12 +122,15 @@ except Exception:
   [[ -f "$SETTINGS" ]] \
     || ioerr "settings file not found at $SETTINGS — create it first"
 
+  # Read the canonical var; fall back to HINDSIGHT_AGENT_NAME for settings files
+  # written before the rename (one-release compatibility read). D3 §6.
   local current
   current="$(python3 -c "
 import json, sys
 with open('$SETTINGS') as f:
     d = json.load(f)
-print((d.get('env') or {}).get('HINDSIGHT_AGENT_NAME') or '')
+env = d.get('env') or {}
+print(env.get('HELIOGRAPH_AGENT_NAME') or env.get('HINDSIGHT_AGENT_NAME') or '')
 ")"
 
   if [[ "$current" == "$target" ]]; then
@@ -129,6 +145,8 @@ import json, sys
 with open('$SETTINGS') as f:
     d = json.load(f)
 d.setdefault('env', {})
+# Canonical identity + derived export, set together so they never drift.
+d['env']['HELIOGRAPH_AGENT_NAME'] = '$target'
 d['env']['HINDSIGHT_AGENT_NAME'] = '$target'
 with open('$tmpfile', 'w') as f:
     json.dump(d, f, indent=2)

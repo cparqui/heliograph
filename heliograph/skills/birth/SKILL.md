@@ -42,9 +42,9 @@ Run `${CLAUDE_PLUGIN_ROOT}/skills/birth/genname.py -n 5 --check-collision .claud
 PM composes a single proposal containing:
 
 - **Selected name** (with the other 4 as alternates)
-- **identity.md** — drafted per the template below. PM imagines a backstory consistent with parhelion's tone and the kind of work the identity is being born to do. Backstory should feel like a character, not a job description.
+- **identity.md** — drafted per the template below. PM imagines a backstory consistent with the project's tone and the kind of work the identity is being born to do. Backstory should feel like a character, not a job description.
 - **Hindsight bank config:**
-  - `bank_id`: `<name>::<project>` — derived from `HINDSIGHT_AGENT_NAME=<name>` + cwd project basename.
+  - `bank_id`: `<name>::<project>` — `<name>` from `HELIOGRAPH_AGENT_NAME` (which heliograph exports to `HINDSIGHT_AGENT_NAME` for Hindsight); `<project>` is the project slug (the worktree-resolving git-common-dir basename — the same rule Hindsight derives, see D3 §1).
   - `reflect_mission`: "I am `<name>`. [Backstory in one paragraph, identity-shaped — NO role-tie.]"
   - `retain_mission`: "Focus on: [identity-shaped patterns — what THIS identity tends to notice, regardless of role]."
   - `observations_mission`: same as `retain_mission` by default.
@@ -133,7 +133,7 @@ h. Commit the new files (PM commits in the meta-repo; this is a coordination art
 Show the user:
 - Name + bank_id + paths
 - The fact that the identity has NO roles yet — next step is `/onboard <name> <role>` if a role grant is needed before dispatch.
-- Memory note: parhelion_identities should be updated (PM follows up via auto-memory).
+- Memory note: the project's `heliograph-identities` auto-memory note should be updated (PM follows up via auto-memory).
 
 ## Safety rules
 
@@ -149,7 +149,7 @@ Show the user:
 
 ## First PM birth — special case
 
-The very first PM identity is born from a generic seed session (no prior identity exists). After birth, update `.claude/settings.local.json`'s `env.HINDSIGHT_AGENT_NAME` to the new PM name, then **immediately** `/onboard <pm-name> pm` to grant the PM role. Future sessions in this project will bind to that identity.
+The very first PM identity is born from a generic seed session (no prior identity exists). After birth, update `.claude/settings.local.json`'s `env.HELIOGRAPH_AGENT_NAME` (and the derived `env.HINDSIGHT_AGENT_NAME`, same value) to the new PM name — `/switch-identity` writes both atomically — then **immediately** `/onboard <pm-name> pm` to grant the PM role. Future sessions in this project will bind to that identity.
 
 ## Out of scope (deferred)
 

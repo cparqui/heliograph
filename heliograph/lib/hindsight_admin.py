@@ -7,7 +7,9 @@
 # disposition, and seed directives — operations the server supports via REST
 # but the MCP layer does not surface. This script bridges that gap.
 #
-# Base URL:  HINDSIGHT_API_URL env (default http://localhost:17006)
+# Base URL:  resolved by the shared resolver in project.py — HINDSIGHT_API_URL
+#            env, else ~/.hindsight/claude-code.json:hindsightApiUrl, else
+#            http://localhost:17006 (single source of truth across heliograph).
 # Auth:      HINDSIGHT_API_TOKEN env (sent as Authorization: Bearer ...) when set
 #
 # Subcommands:
@@ -35,12 +37,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-
-DEFAULT_BASE = "http://localhost:17006"
+# Shared URL resolver lives beside this script in lib/. Import it self-relatively
+# so heliograph has exactly one Hindsight-URL default, not two that drift.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from project import hindsight_api_url  # noqa: E402
 
 
 def _base_url() -> str:
-    return os.environ.get("HINDSIGHT_API_URL", DEFAULT_BASE).rstrip("/")
+    return hindsight_api_url()
 
 
 def _request(method: str, path: str, body: dict | None = None, timeout: int = 15) -> dict:

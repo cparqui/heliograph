@@ -292,7 +292,7 @@ Per build epic, list the identity-and-role needs:
 - Integrator — required if any leaf task is dispatched (engineer→integrator hand-off via `ready_for_merge`).
 - Devops — required if Phase 4 deploy is anticipated this initiative.
 
-If existing identities already hold the needed roles AND have memory affinity for the area, prefer reuse over new births. List the chosen identities in the gate's `design` field. (Use `parhelion_identities` memory + Hindsight bank context.)
+If existing identities already hold the needed roles AND have memory affinity for the area, prefer reuse over new births. List the chosen identities in the gate's `design` field. (Use the project's `heliograph-identities` auto-memory note + Hindsight bank context.)
 
 ### 5. Compose the gate proposal
 

@@ -5,7 +5,7 @@ description: 'Dispatch a worker identity to a br task as a background `claude -p
 
 # Dispatch — heliograph worker launch
 
-This skill is the PM's primary action for putting work in motion. Given a single br task ID, it materializes everything a worker needs (identity, role, worktree, envelope, log path, audit comment) and launches the worker as a detached `claude -p` subprocess with `HINDSIGHT_AGENT_NAME` injected via `--settings`. The worker runs under its own Hindsight bank, independent of the PM's process.
+This skill is the PM's primary action for putting work in motion. Given a single br task ID, it materializes everything a worker needs (identity, role, worktree, envelope, log path, audit comment) and launches the worker as a detached `claude -p` subprocess with its identity (`HELIOGRAPH_AGENT_NAME` plus the derived `HINDSIGHT_AGENT_NAME`) injected via `--settings`. The worker runs under its own Hindsight bank, independent of the PM's process.
 
 Authoritative spec: `designs/heliograph-v1/dispatch-envelope.md`. Worker invocation model: `designs/heliograph-v1/worker-identity-wiring.md`. Worktree layout: `designs/heliograph-v1/worktree-convention.md`. br vocabulary: `designs/heliograph-v1/br-vocabulary.md`.
 
@@ -17,7 +17,7 @@ Authoritative spec: `designs/heliograph-v1/dispatch-envelope.md`. Worker invocat
 | `--dry-run` | no | off | Validate + print envelope; no audit comment, no launch |
 | `--verify` | no | off | Force `ACTION=verify` (read-only audit invocation) |
 | `--action <name>` | no | derived | Override `ACTION` (`start`\|`resume`\|`revise`\|`verify`) |
-| `--pm <name>` | no | env-derived | PM identity for the audit comment (defaults to `$HINDSIGHT_AGENT_NAME`, else first identity holding `pm` role) |
+| `--pm <name>` | no | env-derived | PM identity for the audit comment (defaults to `$HELIOGRAPH_AGENT_NAME`, else first identity holding `pm` role) |
 
 ## Invocation
 
@@ -49,7 +49,7 @@ The PM should call this via the Bash tool in the **foreground** (NOT `run_in_bac
     ```bash
     cd <meta-repo>
     setsid claude -p "$ENVELOPE" \
-      --settings '{"env":{"HINDSIGHT_AGENT_NAME":"<worker>"}}' \
+      --settings '{"env":{"HELIOGRAPH_AGENT_NAME":"<worker>","HINDSIGHT_AGENT_NAME":"<worker>"}}' \
       --allowedTools "<tools>" \
       --output-format text \
       >.claude/dispatch-logs/<DISPATCH_ID>-<WORKER>-<TASK>.log 2>&1 &

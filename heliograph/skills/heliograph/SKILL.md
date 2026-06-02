@@ -17,7 +17,7 @@ This skill is **idempotent**: re-running on an already-configured project update
 | `--prefix=<str>` | yes (new) | from existing `.beads/` if present | br issue ID prefix (e.g. `pl`, `at`, `dp`) |
 | `--project-name=<str>` | yes (new) | derive from `--target` basename if absent | Used in CLAUDE.md, Hindsight bank IDs, dispatch context |
 | `--no-birth` | no | false | Skip the first-PM birth ceremony. Use for partial refresh of existing project where PM already exists |
-| `--starter={smoke-test\|build-heliograph\|none}` | no | `build-heliograph` | Which starter epic to file (smoke-test for clean projects, build-heliograph for parhelion-shaped initial bootstrap, none to skip) |
+| `--starter={smoke-test\|build-heliograph\|none}` | no | `build-heliograph` | Which starter epic to file (smoke-test for clean projects, build-heliograph for the heliograph self-build starter, none to skip) |
 | `--dry-run` | no | false | Print plan, no writes |
 
 If `--prefix` or `--project-name` are missing for a new install, **AskUserQuestion** before continuing.
@@ -66,13 +66,13 @@ Build the action plan. Categories:
 6. **Render `.claude/roles/`**: write all 6 role yamls (pm, architect, product, engineer, reviewer, deployer). These ship with heliograph defaults; user can extend via `.claude/overrides/roles/`.
 7. **Render `.claude/skills/`**: birth, plan-epic, dispatch, supervise, review, close-epic (each from heliograph templates).
 8. **Render `.claude/hooks/`**: session-start, pre-dispatch, enforce-worktree, enforce-no-push, validate-completion.
-9. **Render `.claude/bin/`**: `br` wrapper that injects `--actor` from `$HELIOGRAPH_AGENT_ID`.
+9. **Render `.claude/bin/`**: `br` wrapper that injects `--actor` from `$HELIOGRAPH_AGENT_NAME`.
 10. **Birth first PM identity** unless `--no-birth`:
     Invoke the `/birth` skill (via Skill tool) with role=pm.
     The first-PM birth has no existing PM to run it, so heliograph itself initiates the ceremony.
 11. **File starter epic** if `--starter != none`:
     - `smoke-test`: 1 epic + 2 trivial tasks; one task per inner repo to verify the dispatch loop
-    - `build-heliograph`: the meta-epic for building out the v1 heliograph implementation in parhelion-style projects
+    - `build-heliograph`: the heliograph self-build starter — the meta-epic for building out the v1 heliograph implementation
 
 ### Phase 3 — Confirm
 

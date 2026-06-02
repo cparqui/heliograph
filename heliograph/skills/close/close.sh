@@ -21,7 +21,15 @@
 
 set -euo pipefail
 
-META_REPO="$(git rev-parse --show-toplevel 2>/dev/null)" \
+# Shared helpers (project_slug / project_root). Co-located skill script
+# (skills/<owner>/) reaches the plugin-root lib/ self-relatively (D3 §3.2).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../lib/project.sh
+source "$SCRIPT_DIR/../../lib/project.sh"
+
+# project_root is worktree-resolving (returns the MAIN repo even from a linked
+# worktree), unlike the old `git rev-parse --show-toplevel`. Design D3 §3.3.
+META_REPO="$(project_root)" \
   || { echo "close: not inside a git repo" >&2; exit 2; }
 
 die()   { echo "close: ERROR: $*" >&2; exit 1; }
@@ -39,7 +47,9 @@ ID=""
 REASON=""
 FORCE=0
 GC_MODE="ask"   # ask | auto | skip
-ACTOR="${HINDSIGHT_AGENT_NAME:-}"
+# Canonical identity var; HINDSIGHT_AGENT_NAME read only as a one-release
+# migration fallback for pre-rename settings files (D3 §2 / D4 §D2).
+ACTOR="${HELIOGRAPH_AGENT_NAME:-${HINDSIGHT_AGENT_NAME:-}}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -55,7 +65,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$ID" ]] || die "no id given (usage: close.sh <id>)"
-[[ -n "$ACTOR" ]] || die "no --actor given and HINDSIGHT_AGENT_NAME not set"
+[[ -n "$ACTOR" ]] || die "no --actor given and HELIOGRAPH_AGENT_NAME not set"
 
 # Resolve target.
 TARGET_JSON="$(br show "$ID" --json 2>/dev/null)" \
@@ -244,7 +254,7 @@ offer_worktree_gc() {
         task_id="$(basename "$wt")"
         local slug
         slug="$(basename "$(dirname "$wt")")"
-        [[ "$slug" == "$(basename "$META_REPO")" || "$wt" == *"/.worktrees/"* ]] || continue
+        [[ "$slug" == "$(project_slug "$META_REPO")" || "$wt" == *"/.worktrees/"* ]] || continue
         # Skip non-task worktrees.
         [[ "$task_id" == "pl-"* ]] || continue
         # Check task status.

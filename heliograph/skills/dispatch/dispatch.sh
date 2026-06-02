@@ -10,11 +10,11 @@
 #   dispatch.sh --verify <task-id>         # ACTION=verify (read-only audit invocation)
 #   dispatch.sh --action <name> <task-id>  # override ACTION (start|resume|revise|verify)
 #   dispatch.sh --pm <name> <task-id>      # override PM identity for the audit comment
-#                                          # (default: $HINDSIGHT_AGENT_NAME, then first
+#                                          # (default: $HELIOGRAPH_AGENT_NAME, then first
 #                                          #  identity in .claude/agents/ holding pm role)
 #   dispatch.sh --help                     # this message
 #
-# Invocation context: the PM runs this from the meta-repo root (parhelion/).
+# Invocation context: the PM runs this from the meta-repo root (the consumer project).
 # On success, the script forks `claude -p ...` into the background (setsid + disown),
 # so the PM's foreground Bash call returns quickly with the DISPATCH_ID. Worker logs
 # stream to .claude/dispatch-logs/<DISPATCH_ID>-<WORKER>-<TASK>.log.
@@ -22,15 +22,34 @@
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
-# Locate the meta-repo root (parhelion/), independent of cwd.
-# Script lives at the heliograph plugin (skills/dispatch/dispatch.sh).
+# Shared project-addressing helpers (project_slug / project_root /
+# hindsight_api_url). The plugin ships them at the plugin-root lib/; a
+# co-located skill script (skills/<owner>/) reaches it self-relatively at
+# ../../lib/ — never via the ambient $CLAUDE_PLUGIN_ROOT (unreliable, D3 §3.2).
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../lib/project.sh
+source "$SCRIPT_DIR/../../lib/project.sh"
+
+# ---------------------------------------------------------------------------
+# Locate the meta-repo root (the consumer project), worktree-resolving and
+# independent of where the plugin itself is installed. The PM runs /dispatch
+# from the meta-repo (or a subdir/worktree of it), so derive it from cwd via
+# project_root — NOT relative to the script (which now lives in the plugin
+# cache). HELIOGRAPH_META_REPO is the explicit escape hatch for non-eponymous
+# or out-of-tree checkouts.
+# ---------------------------------------------------------------------------
 if [[ -n "${HELIOGRAPH_META_REPO:-}" ]]; then
   META_REPO="$(cd "$HELIOGRAPH_META_REPO" && pwd)"
 else
-  META_REPO="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+  META_REPO="$(project_root)" || {
+    echo "dispatch.sh: ERROR: not inside a git repo — run /dispatch from the project root, or set HELIOGRAPH_META_REPO" >&2
+    exit 1
+  }
 fi
+# The meta-repo's bank/routing slug (= Hindsight's project dimension). Computed
+# once from META_REPO (the launch cwd), never from a post-cd worktree (D3 OQ4).
+META_SLUG="$(project_slug "$META_REPO")"
 
 # ---------------------------------------------------------------------------
 # NFS-safe uv link mode.
@@ -372,17 +391,17 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Repo slug: default to 'parhelion' for meta-repo if no repo:<x> label found.
+# Repo slug: default to the meta-repo slug if no repo:<x> label found.
 # ---------------------------------------------------------------------------
 if [[ -z "$TASK_REPO_SLUG" ]]; then
-  TASK_REPO_SLUG="parhelion"
-  warn "task has no 'repo:<slug>' label — assuming meta-repo (parhelion)"
+  TASK_REPO_SLUG="$META_SLUG"
+  warn "task has no 'repo:<slug>' label — assuming meta-repo ($META_SLUG)"
 fi
 
 # ---------------------------------------------------------------------------
 # Inner repo path.
 # ---------------------------------------------------------------------------
-if [[ "$TASK_REPO_SLUG" == "parhelion" ]]; then
+if [[ "$TASK_REPO_SLUG" == "$META_SLUG" ]]; then
   INNER_REPO_PATH="$META_REPO"
 else
   INNER_REPO_PATH="$META_REPO/$TASK_REPO_SLUG"
@@ -481,11 +500,14 @@ fi
 # The server's /v1/default/banks/<id>/config endpoint returns defaults for any
 # bank_id (lazy-create-like behavior), so we can't use it for existence checks.
 # Instead, GET /v1/default/banks (list) and check membership.
-# Hindsight API base from $HINDSIGHT_API_URL (default http://localhost:17006).
+# Hindsight API base resolved once via the shared resolver (env →
+# ~/.hindsight/claude-code.json → http://localhost:17006).
 # ---------------------------------------------------------------------------
-BANK_ID="${WORKER}::parhelion"
-HINDSIGHT_BASE="${HINDSIGHT_API_URL:-http://localhost:17006}"
-HINDSIGHT_BASE="${HINDSIGHT_BASE%/}"
+# Bank slug computed from META_REPO (the launch cwd) so it matches what the
+# Hindsight plugin binds the worker to — never from $TASK_REPO_SLUG (which may
+# be an inner repo like 'mirmir') or a post-cd worktree cwd. See D3 OQ4 / D4 §B.
+BANK_ID="${WORKER}::${META_SLUG}"
+HINDSIGHT_BASE="$(hindsight_api_url)"
 BANK_LIST_URL="$HINDSIGHT_BASE/v1/default/banks"
 
 bank_list_body=""
@@ -552,13 +574,16 @@ fi
 
 # ---------------------------------------------------------------------------
 # Resolve PM identity for the audit comment.
-# Priority: --pm flag > $HINDSIGHT_AGENT_NAME > first identity holding pm role.
+# Priority: --pm flag > $HELIOGRAPH_AGENT_NAME (canonical) > first identity
+# holding pm role. HINDSIGHT_AGENT_NAME is read only as a one-release migration
+# fallback for settings files written before the env-var rename (D3 §2 / D4 §D2).
 # ---------------------------------------------------------------------------
 PM_IDENTITY=""
+PM_ENV_IDENTITY="${HELIOGRAPH_AGENT_NAME:-${HINDSIGHT_AGENT_NAME:-}}"
 if [[ -n "$PM_IDENTITY_OVERRIDE" ]]; then
   PM_IDENTITY="$PM_IDENTITY_OVERRIDE"
-elif [[ -n "${HINDSIGHT_AGENT_NAME:-}" ]]; then
-  PM_IDENTITY="$HINDSIGHT_AGENT_NAME"
+elif [[ -n "$PM_ENV_IDENTITY" ]]; then
+  PM_IDENTITY="$PM_ENV_IDENTITY"
 else
   PM_IDENTITY=$(python3 -c "
 import os, yaml, glob
@@ -581,7 +606,7 @@ for d in sorted(glob.glob(os.path.join(agents_dir, '*'))):
 ")
 fi
 [[ -n "$PM_IDENTITY" ]] \
-  || warn "could not resolve a PM identity for the audit comment — set HINDSIGHT_AGENT_NAME or pass --pm"
+  || warn "could not resolve a PM identity for the audit comment — set HELIOGRAPH_AGENT_NAME or pass --pm"
 
 # ---------------------------------------------------------------------------
 # Build allowedTools from role yaml.
@@ -737,7 +762,12 @@ ENVELOPE_EOF
 # UV_LINK_MODE=copy is also exported into this process (see top of script) and
 # thus inherited by the worker; we re-assert it in the worker's --settings env
 # so it survives even if env inheritance through setsid is ever altered.
-SETTINGS_JSON=$(jq -nc --arg n "$WORKER" '{env: {HINDSIGHT_AGENT_NAME: $n, UV_LINK_MODE: "copy"}}')
+#
+# Identity: write BOTH the canonical HELIOGRAPH_AGENT_NAME and the derived
+# HINDSIGHT_AGENT_NAME (= $WORKER). heliograph reads the canonical; Hindsight
+# consumes the derived to scope the worker's bank. Keeping them equal here is
+# what makes `<worker>::<project>` resolve (D3 §2 / D4 §D2).
+SETTINGS_JSON=$(jq -nc --arg n "$WORKER" '{env: {HELIOGRAPH_AGENT_NAME: $n, HINDSIGHT_AGENT_NAME: $n, UV_LINK_MODE: "copy"}}')
 
 # ---------------------------------------------------------------------------
 # Dry-run: print plan + envelope; exit.
@@ -792,9 +822,9 @@ fi
 # ---------------------------------------------------------------------------
 # Launch worker subprocess (background, detached).
 #
-# We cd into the meta-repo so the Hindsight plugin derives project=parhelion
-# at subprocess startup. The worker's first action (per envelope) is to cd
-# into its worktree.
+# We cd into the meta-repo so the Hindsight plugin derives the same project
+# slug ($META_SLUG) at subprocess startup. The worker's first action (per
+# envelope) is to cd into its worktree.
 # ---------------------------------------------------------------------------
 info "Launching $WORKER ($ROLE) on $TASK_ID — log: $LOG_PATH"
 

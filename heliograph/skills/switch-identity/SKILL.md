@@ -1,11 +1,11 @@
 ---
 name: switch-identity
-description: 'Switch the PM session''s bound identity by rewriting .claude/settings.local.json''s env.HINDSIGHT_AGENT_NAME. Trigger phrases: "/switch-identity <name>", "switch to <name>", "become <name>". After the change, the user must restart the session (claude -r) for the new identity to take effect.'
+description: 'Switch the PM session''s bound identity by rewriting .claude/settings.local.json''s env.HELIOGRAPH_AGENT_NAME (and the derived env.HINDSIGHT_AGENT_NAME). Trigger phrases: "/switch-identity <name>", "switch to <name>", "become <name>". After the change, the user must restart the session (claude -r) for the new identity to take effect.'
 ---
 
 # Switch identity — settings.local.json env switcher
 
-This skill rewrites the project-local Claude Code settings so that the next session binds to a different identity. The Hindsight memory plugin reads `HINDSIGHT_AGENT_NAME` from `.claude/settings.local.json`'s `env` block at session start; changing that value swaps which identity's bank the PM uses.
+This skill rewrites the project-local Claude Code settings so that the next session binds to a different identity. heliograph's canonical identity var is `HELIOGRAPH_AGENT_NAME`; it exports the same value to `HINDSIGHT_AGENT_NAME`, which the Hindsight memory plugin reads from `.claude/settings.local.json`'s `env` block at session start to scope the bank. This skill writes **both** keys atomically; changing them swaps which identity's bank the PM uses.
 
 **The change does NOT take effect in the current session** — Claude Code reads settings at session start. After the switch, the user must restart (`claude -r` or fresh `claude`) for the new identity to bind.
 
@@ -33,11 +33,11 @@ This skill rewrites the project-local Claude Code settings so that the next sess
 - Confirm `.claude/agents/<name>/identity.md` exists.
 - Confirm `.claude/agents/<name>/roles.yaml` includes `- name: pm`.
 - Confirm Hindsight bank `<name>::<project>` exists (via `${CLAUDE_PLUGIN_ROOT}/lib/hindsight_admin.py list-banks` or REST `GET /v1/default/banks`).
-- Read current `HINDSIGHT_AGENT_NAME` from `.claude/settings.local.json`. If it already equals `<name>`, report no-op and stop.
+- Read current `HELIOGRAPH_AGENT_NAME` (falling back to `HINDSIGHT_AGENT_NAME` for pre-rename settings files) from `.claude/settings.local.json`. If it already equals `<name>`, report no-op and stop.
 
 ### 3. Rewrite settings
 
-Atomic-edit `.claude/settings.local.json`'s `env.HINDSIGHT_AGENT_NAME` field. Preserve all other settings (permissions, hooks, anything else under `env`).
+Atomic-edit `.claude/settings.local.json`'s `env.HELIOGRAPH_AGENT_NAME` **and** `env.HINDSIGHT_AGENT_NAME` fields (both set to `<name>`, in one rewrite). Preserve all other settings (permissions, hooks, anything else under `env`).
 
 Use the `${CLAUDE_PLUGIN_ROOT}/skills/switch-identity/switch_identity.sh` helper (this skill ships one). It uses `jq` to update the JSON in place via a temp file + rename, so the operation is crash-safe.
 
@@ -68,7 +68,7 @@ Or `--list` to show eligible identities + their last-modified timestamps.
 
 - **Birth:** `/birth <name>` — create a new identity.
 - **Onboard:** `/onboard <name> pm` — grant the pm role to an existing identity if needed.
-- **Memory:** parhelion_identities.md auto-memory tracks the current set.
+- **Memory:** the project's `heliograph-identities` auto-memory note tracks the current set.
 
 ## Out of scope
 

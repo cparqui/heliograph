@@ -12,28 +12,42 @@
 #
 # Usage:
 #   supervise.sh
-#   supervise.sh --user tai --days 14
-#   supervise.sh --initiative heliograph-v1
+#   supervise.sh --user <you> --days 14
+#   supervise.sh --initiative <slug>
 #   supervise.sh --json
 #   supervise.sh --help
 
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
-# Locate the meta-repo root, independent of cwd.
-# Script lives at the heliograph plugin (skills/supervise/supervise.sh).
+# Shared helpers (project_root). Co-located skill script reaches the plugin-root
+# lib/ self-relatively (D3 §3.2) — never via the ambient $CLAUDE_PLUGIN_ROOT.
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../lib/project.sh
+source "$SCRIPT_DIR/../../lib/project.sh"
+
+# ---------------------------------------------------------------------------
+# Locate the meta-repo root (the consumer project), worktree-resolving via
+# project_root — NOT relative to the script (which lives in the plugin cache).
+# HELIOGRAPH_META_REPO is the explicit escape hatch.
+# ---------------------------------------------------------------------------
 if [[ -n "${HELIOGRAPH_META_REPO:-}" ]]; then
   META_REPO="$(cd "$HELIOGRAPH_META_REPO" && pwd)"
 else
-  META_REPO="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+  META_REPO="$(project_root)" || {
+    echo "supervise.sh: not inside a git repo — run from the project root, or set HELIOGRAPH_META_REPO" >&2
+    exit 2
+  }
 fi
 
 # ---------------------------------------------------------------------------
 # Argument parsing.
 # ---------------------------------------------------------------------------
-USER_NAME="tai"
+# Gate-assignee filter. Gates are assigned to the human user; default to the OS
+# user ($USER) as a generic heuristic — override with --user. (No project-name
+# default: the human's br assignee name is not derivable from the project.)
+USER_NAME="${USER:-}"
 DAYS=7
 DISPATCHES=5
 INITIATIVE=""

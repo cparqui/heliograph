@@ -13,7 +13,7 @@ The PM typically invokes /supervise at session start (before deciding what to di
 
 | Flag | Required | Default | Description |
 |---|---|---|---|
-| `--user <name>` | no | `tai` | User identity whose gate inbox to surface (open gates assigned to them). |
+| `--user <name>` | no | `$USER` | User identity whose gate inbox to surface (open gates assigned to them). Defaults to the OS user; override if your br gate-assignee name differs. |
 | `--days <N>` | no | `7` | Window for the recently-closed gates section. |
 | `--dispatches <N>` | no | `5` | How many recent dispatches to surface from `.claude/dispatch-logs/`. |
 | `--initiative <slug>` | no | — | Restrict gate + epic queries to a single initiative. Default surfaces all initiatives. |
@@ -23,8 +23,8 @@ The PM typically invokes /supervise at session start (before deciding what to di
 
 ```bash
 ${CLAUDE_PLUGIN_ROOT}/skills/supervise/supervise.sh
-${CLAUDE_PLUGIN_ROOT}/skills/supervise/supervise.sh --user tai --days 14
-${CLAUDE_PLUGIN_ROOT}/skills/supervise/supervise.sh --initiative heliograph-v1
+${CLAUDE_PLUGIN_ROOT}/skills/supervise/supervise.sh --user <you> --days 14
+${CLAUDE_PLUGIN_ROOT}/skills/supervise/supervise.sh --initiative <slug>
 ${CLAUDE_PLUGIN_ROOT}/skills/supervise/supervise.sh --json
 ```
 

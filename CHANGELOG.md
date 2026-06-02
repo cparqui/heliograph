@@ -15,17 +15,29 @@ still moving).
   plugin self-references use `${CLAUDE_PLUGIN_ROOT}`.
 - `dev/install-local.sh` file:// dev-loop helper.
 - Manifest-validation CI.
-
-### Known gaps (tracked for follow-up build tasks)
-- **Genericization (design D4) not yet applied.** The extracted scripts and
-  skill prose still contain `parhelion`-specific values and the in-tree
-  `META_REPO` discovery hack; the `project_slug`/`project_root`/URL-resolver
-  shared helpers and the `HELIOGRAPH_AGENT_NAME` identity-variable rename are not
-  yet implemented. The plugin bootstraps the project it was extracted from but is
-  not yet a clean generic consumer.
-- **`templates/` contents not yet authored.** The genericized `CLAUDE.md` /
-  `AGENTS.md` / `settings.json` / `.gitignore` templates (design D4 §A) are
-  pending; the directory is a reserved slot.
+- **Genericization pass (design D4) applied.** The plugin is now project-agnostic:
+  - Shared `lib/project.{sh,py}` helpers — `project_slug` (mirrors Hindsight's
+    worktree-resolving `_resolve_project_name` exactly, so banks never orphan),
+    `project_root` (worktree-safe; replaces `git rev-parse --show-toplevel`), and
+    a single `hindsight_api_url` resolver (env → `~/.hindsight/claude-code.json`
+    → `http://localhost:17006`). One slug authority for the whole plugin (D3 §1/§2.1/§3.3).
+  - `dispatch.sh` no longer climbs `$SCRIPT_DIR/../../../..` for the meta-repo
+    (broke under the plugin cache) — it derives it via `project_root` from cwd,
+    keeping the `HELIOGRAPH_META_REPO` escape hatch. The bank slug is computed
+    from the launch cwd (`META_REPO`), per D3 OQ4.
+  - All hardcoded `::parhelion` / `"parhelion"` defaults replaced with the
+    runtime slug; `localhost:17006` lives in exactly one resolver (sh+py twin).
+  - **`HELIOGRAPH_AGENT_NAME` is the canonical identity var** (D3 §2). Scripts
+    read it (with a one-release `HINDSIGHT_AGENT_NAME` fallback); `/dispatch`,
+    `/switch-identity`, and bootstrap write **both** keys (canonical + derived
+    `HINDSIGHT_AGENT_NAME`, same value) so Hindsight bank scoping is unchanged.
+  - Skill prose (`birth`, `plan`, `switch-identity`, `dispatch`, `heliograph`)
+    is project-agnostic; identity-tracking note convention is now
+    `heliograph-identities` (was project-named).
+- **`templates/CLAUDE.md` + `templates/AGENTS.md` authored** (design D4 §A) —
+  reverse-genericized into `{{project_name}}` / `{{prefix}}` form, develop-in-place
+  meta dropped, host-absolute memory-index path replaced with a generic pointer
+  (§E). `settings.json` / `.gitignore` templates remain pending.
 
 ## [0.1.0] — unreleased
 
