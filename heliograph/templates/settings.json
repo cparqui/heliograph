@@ -1,0 +1,9 @@
+{
+  "env": {
+    "HELIOGRAPH_AGENT_NAME": "__PM_IDENTITY__",
+    "HINDSIGHT_AGENT_NAME": "__PM_IDENTITY__"
+  },
+  "permissions": {
+    "allow": []
+  }
+}

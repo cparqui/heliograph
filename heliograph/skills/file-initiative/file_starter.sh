@@ -29,9 +29,12 @@ fi
 [[ -n "$PREFIX" ]] || { echo "file_starter: --prefix required" >&2; exit 2; }
 [[ -n "$PROJECT_NAME" ]] || { echo "file_starter: --project-name required" >&2; exit 2; }
 
+# Generators are co-located beside this script under starters/ (design D1 §1,
+# D3 §3.2 — self-relative, never via the ambient $CLAUDE_PLUGIN_ROOT). The old
+# "$SKILL_DIR/templates/starters/" path climbed a level too high (SKILL_DIR was
+# the parent skills/ dir, and there is no templates/ segment) — see B5.1.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SKILL_DIR="$(dirname "$SCRIPT_DIR")"
-GENERATOR="$SKILL_DIR/templates/starters/${STARTER}.py"
+GENERATOR="$SCRIPT_DIR/starters/${STARTER}.py"
 [[ -f "$GENERATOR" ]] || { echo "file_starter: starter generator not found: $GENERATOR" >&2; exit 2; }
 
 NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)

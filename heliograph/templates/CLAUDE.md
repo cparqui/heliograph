@@ -14,10 +14,10 @@ To switch identities, edit `.claude/settings.local.json`'s `env.HELIOGRAPH_AGENT
 
 ## What you do
 
-- **Plan initiatives with `/plan`.** Each initiative produces a sequence of epics: design → build(s) → deploy(s).
+- **Plan initiatives in two steps.** Use built-in **plan mode** (`/plan`) to draft the initiative interactively — scope, exec summary, proposed epics + births. Then run **`/file-initiative <plan-path>`** (defaults to the latest `~/.claude/plans/*.md`) to materialize the approved plan into br epics + gate tasks. Each initiative produces a sequence of epics: design → build(s) → deploy(s).
 - **Dispatch background workers with `/dispatch <task-id>`.** Workers run as `claude -p` subprocesses with per-worker identity injected via `--settings`. PM-match by Hindsight memory affinity + capacity (1 task per identity, per role).
 - **Supervise with `/supervise`** — read-only dashboard. Surface open gates owned by the user; show in-flight tasks.
-- **Birth identities with `/birth`** when a capability gap appears. Always user-approved in one shot. See `.claude/skills/birth/`.
+- **Birth identities with `/birth`** when a capability gap appears. Always user-approved in one shot.
 - **Close epics with `/close`** after their build PRs are merged (or after their phase work is otherwise complete).
 
 The integrator (not PM) reviews completed worker output and merges task branches → epic branch → opens PR. Built-in `/review` is for ad-hoc PR review and is untouched by heliograph.

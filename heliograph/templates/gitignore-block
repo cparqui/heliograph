@@ -1,0 +1,23 @@
+# ───── BEGIN heliograph ─────
+# Managed by /heliograph. Re-running the skill keeps this block in sync.
+# Edit ABOVE or BELOW the markers; edits between the markers are overwritten.
+
+# Local, per-machine identity + permissions (Hindsight is the durable memory).
+.claude/settings.local.json
+
+# Runtime logs + dispatched-worker artifacts (never tracked).
+.claude/logs/
+.claude/dispatch-logs/
+.claude/worktrees/
+.claude/agents/*/recent.jsonl
+
+# Centralized worktrees for dispatched leaf tasks (engineer-owned, ephemeral).
+/.worktrees/
+
+# Within .beads/: track only the wire protocol + config. The SQLite db,
+# its WAL/SHM, and the lockfiles are local runtime state.
+.beads/*
+!.beads/issues.jsonl
+!.beads/config.yaml
+!.beads/metadata.json
+# ───── END heliograph ─────

@@ -110,7 +110,7 @@ This gives the PM an instant "what worker subprocesses have been launched lately
 
 - **For deep history** — use `br list --all --limit 0` directly. /supervise's recently-closed gates section is a 7-day window, not an archive.
 - **For live worker output** — `tail -f .claude/dispatch-logs/<ID>*.log`. /supervise shows the header only.
-- **For br data manipulation** — read-only by design. Use direct `br` commands or `/dispatch` / `/close` / `/plan` for mutations.
+- **For br data manipulation** — read-only by design. Use direct `br` commands or `/dispatch` / `/close` / `/file-initiative` for mutations.
 
 ## Safety rules
 
@@ -142,7 +142,7 @@ The JSON form is for downstream tooling (e.g. a future Hindsight reflection step
 
 - **/dispatch** — the action this skill observes. `dispatch.sh` writes the sidecars `/supervise` reads.
 - **/close** — the cleanup counterpart. /supervise shows what's live; /close retires what's done.
-- **/plan** — the planning ceremony. Open gates `/supervise` surfaces are usually `/plan`-produced.
+- **/file-initiative** — the planning materializer (drafting is built-in plan mode). Open gates `/supervise` surfaces are usually `/file-initiative`-produced.
 - **br vocabulary:** `designs/heliograph-v1/br-vocabulary.md` — statuses, types, label conventions used in every query.
 - **Gate tasks:** `designs/heliograph-v1/gate-tasks.md` — gate lifecycle and the supervise inbox query design.
 

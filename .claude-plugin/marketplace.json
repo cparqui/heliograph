@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "heliograph",
-      "description": "Bootstrap and run the heliograph supervisor workflow: /heliograph, /birth, /dispatch, /supervise, /close, /onboard, /switch-identity.",
+      "description": "Bootstrap and run the heliograph supervisor workflow: /heliograph, /birth, /onboard, /dispatch, /supervise, /close, /switch-identity, /file-initiative.",
       "source": "./heliograph"
     }
   ]

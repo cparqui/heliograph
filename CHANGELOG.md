@@ -7,6 +7,45 @@ still moving).
 
 ## [Unreleased]
 
+## [0.1.1] — 2026-06-03
+
+Fixes the v0.1.0 bootstrap blocker found by B5 smoke (S1/S2): a clean
+`/heliograph` run could not complete because the project-local template payload
+and the starter-epic generators were absent, and the bootstrap procedure still
+carried the pre-plugin v1 steps. Populates the payload and aligns the bootstrap
+with the gate-approved designs (D1 §1/§5/§8, D2 A.2/B.3, D3 §2/§4).
+
+### Added
+- `templates/settings.json` — `.claude/settings.local.json` scaffold with the
+  `HELIOGRAPH_AGENT_NAME`/`HINDSIGHT_AGENT_NAME` env block (D3 §2 identity
+  contract; `__PM_IDENTITY__` placeholders filled by the birth ceremony).
+- `templates/gitignore-block` — the genericized `.gitignore` heliograph block
+  (merged between `BEGIN/END heliograph` markers, not rendered whole-file).
+- `skills/file-initiative/starters/{smoke-test,dev-workflow}.py` — the
+  starter-epic generators (`file_starter.sh` had none to call). Emit
+  br-importable JSONL (epic + parent-child tasks).
+
+### Changed
+- **`/heliograph` bootstrap procedure rewritten to the plugin model (D2 A.2):**
+  scaffolds project-local state only — `.beads/`, `CLAUDE.md`/`AGENTS.md`
+  (rendered), `.gitignore` block (merged), `.claude/roles/` (verbatim copy that
+  `dispatch.sh` reads at dispatch time), `.claude/settings.local.json` (env
+  contract), `.claude/overrides/` skeleton, birth+onboard, starter epic. Drops
+  the stale v1 steps that rendered roles/skills/**hooks**/**bin** into the
+  project (heliograph ships zero hooks and no `bin/br` wrapper — D3 §4).
+- **`--starter` default `build-heliograph` → `smoke-test`**, accepted set
+  `{smoke-test|dev-workflow|none}` (the doc default was not in `file_starter.sh`'s
+  accepted set).
+- **Renamed the `plan` skill to `file-initiative`** (D2 B.3): drafting moves to
+  built-in plan mode (`/plan`, un-shadowed); `/file-initiative` materializes the
+  approved plan file into epics + gate tasks. CLAUDE.md template + `/supervise`
+  cross-links updated.
+
+### Fixed
+- `file_starter.sh` resolved generators at `$SKILL_DIR/templates/starters/`
+  (one dir too high, with a non-existent `templates/` segment). Now resolves
+  self-relative at `$SCRIPT_DIR/starters/` (D1 OQ5 / D3 §3.2).
+
 ## [0.1.0] — 2026-06-03
 
 First tagged release: public-source install from `cparqui/heliograph`
