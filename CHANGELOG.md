@@ -7,6 +7,14 @@ still moving).
 
 ## [Unreleased]
 
+## [0.1.0] — 2026-06-03
+
+First tagged release: public-source install from `cparqui/heliograph`
+(`claude plugin marketplace add cparqui/heliograph` +
+`claude plugin install heliograph@heliograph`). Surfaces all eight skills
+(`/heliograph`, `/birth`, `/dispatch`, `/supervise`, `/close`, `/onboard`,
+`/switch-identity`, `/plan`).
+
 ### Added
 - Initial extraction of heliograph from in-tree `parhelion/.claude/skills/heliograph/`
   into a standalone Claude Code plugin marketplace repo.
@@ -38,7 +46,3 @@ still moving).
   reverse-genericized into `{{project_name}}` / `{{prefix}}` form, develop-in-place
   meta dropped, host-absolute memory-index path replaced with a generic pointer
   (§E). `settings.json` / `.gitignore` templates remain pending.
-
-## [0.1.0] — unreleased
-
-First tagged release (pending). See the Unreleased section above.
