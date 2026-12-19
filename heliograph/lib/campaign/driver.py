@@ -22,6 +22,12 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                  registry: dict[str, Callable], now: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] | None = None, dry_run: bool = False) -> dict:
     cdir = Path(cdir)
+    if dry_run:  # a dry run must leave the real campaign's state, log and comments untouched: run on a copy
+        import shutil
+        import tempfile
+        scratch = Path(tempfile.mkdtemp(prefix="campaign-dry-")) / cdir.name
+        shutil.copytree(cdir, scratch, ignore=shutil.ignore_patterns(".lock", "PAUSE", "STOP"))
+        cdir = scratch
     camp = store.load_campaign(cdir)
     if not store.is_approved(camp):
         raise SystemExit(f"{camp['id']}: not approved, or items changed since approval (hash mismatch)")
