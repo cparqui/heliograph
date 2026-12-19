@@ -298,3 +298,24 @@ def test_cli_main(tmp_path, capsys):
     rc = ablate_cli.main(["--lab-root", str(lab), "--series", "s1", "--no-holdout"])
     assert rc == 0
     assert "revert-r01" in capsys.readouterr().out
+
+
+def _snapshot(root):
+    return sorted(str(p.relative_to(root)) for p in Path(root).rglob("*"))
+
+
+def test_dry_run_writes_nothing(tmp_path, capsys):
+    lab, sd = four_rounds(tmp_path)
+    # a round with no delta field and no deltas.yaml entry -> listed as skipped
+    (sd / "rounds/00/spec.json").write_text(json.dumps({"name": "r0", "run_cmd": cmd(a=0, c=5), "timeout_s": 1}))
+    before = _snapshot(lab)
+    rc = ablate_cli.main(["--lab-root", str(lab), "--series", "s1", "--dry-run"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert _snapshot(lab) == before
+    assert not (sd / "ablation").exists()
+    assert not (lab / "docs").exists()
+    assert "revert-r01" in out and "revert-r03" in out
+    assert "skipped round 0: no delta" in out
+    # rules-only variants listed before model-calling ones
+    assert out.index("revert-r02") < out.index("revert-r01")

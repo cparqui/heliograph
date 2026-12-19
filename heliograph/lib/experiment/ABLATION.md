@@ -46,6 +46,13 @@ it should dispatch the `ablate` subcommand to `experiment.ablate_cli.main(argv)`
    (`holdout_note: refused`). The code never opens any file with `holdout` in its name; the scorer's stdout (JSON
    if it parses) is stored in `ablation.json`. `--no-holdout` skips this step.
 
+## Dry run
+
+`ablate --dry-run` prints the variant plan (name, rules-only vs model-calling, delta; rules-only first), plus the
+rounds skipped: `non-separable` collisions and rounds with no delta (neither in the spec nor `deltas.yaml`).
+It runs nothing and writes nothing under the lab (no `ablation/`, logbook, or variant specs). Use it first on a
+series, e.g. an older one lacking delta fields, to see what needs a `deltas.yaml` backfill.
+
 ## Outputs
 
 Under `<series>/ablation/`: `revert-rNN/` per variant (`spec.json`, `metrics.json` = seed means, `seed-S/` run dirs

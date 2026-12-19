@@ -341,7 +341,33 @@ def save(ctx: Ctx, results: dict):
 
 # ----------------------------------------------------------------- pipeline
 
-def run_ablation(lab_root: Path, series: str, do_holdout: bool = True, only: list | None = None) -> dict:
+def plan_only(rounds: list, only: list | None = None) -> dict:
+    """--dry-run: the variant plan and the rounds skipped; touches nothing on disk."""
+    variants, skipped = plan_variants(rounds)
+    if only:
+        variants = [v for v in variants if v["round"] in {int(x) for x in only}]
+    on_chain = {r.n for r in lineage(rounds)}
+    no_delta = [{"round": r.n, "reason": "no delta" if r.n in on_chain else "no delta (off final lineage)"}
+                for r in rounds if not r.delta]
+    ordered = [v for v in variants if v["rules_only"]] + [v for v in variants if not v["rules_only"]]
+    return {"dry_run": True, "final_round": rounds[-1].n, "variants": ordered,
+            "non_separable": skipped, "no_delta": no_delta}
+
+
+def render_plan(plan: dict) -> str:
+    lines = [f"[dry-run] final recipe = round {plan['final_round']}; nothing will be run or written"]
+    for v in plan["variants"]:
+        lines.append(f"  {v['name']}: {'rules-only' if v['rules_only'] else 'model'}  "
+                     f"delta={json.dumps(v['delta'])}")
+    for s in plan["non_separable"]:
+        lines.append(f"  skipped round {s['round']}: {s['reason']} ({s['note']})")
+    for s in plan["no_delta"]:
+        lines.append(f"  skipped round {s['round']}: {s['reason']}")
+    return "\n".join(lines)
+
+
+def run_ablation(lab_root: Path, series: str, do_holdout: bool = True, only: list | None = None,
+                 dry_run: bool = False) -> dict:
     lab_root = Path(lab_root).resolve()
     series_dir = find_series_dir(lab_root, series)
     goals = load_goals(series_dir)
@@ -351,6 +377,8 @@ def run_ablation(lab_root: Path, series: str, do_holdout: bool = True, only: lis
         raise SystemExit("no rounds with metrics")
     final = rounds[-1]
     out = series_dir / "ablation"
+    if dry_run:
+        return plan_only(rounds, only)
     ctx = Ctx(lab_root, series, series_dir, goals, cfg, out, final)
     prev = out / "ablation.json"
     results = json.loads(prev.read_text()) if prev.exists() else {}
