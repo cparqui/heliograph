@@ -1,0 +1,95 @@
+"""`campaign tick`: one idempotent step, safe to run from cron every few minutes.
+
+1. a running campaign (live pid) -> nothing to start
+2. an approved, unfinished campaign -> start its runner detached
+3. otherwise, if idle: ensure a draft exists (pull), then ask the continuation policy
+4. if a report is due, write the digest and notify
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+from . import config, policies, report, store
+from .decisions import DecisionLog, iso
+from .pull import pull
+
+
+def spawn_runner(cdir: Path) -> int:
+    """Start `python -m campaign run <id>` detached; its output goes to <cdir>/run.log."""
+    log = open(cdir / "run.log", "a")
+    p = subprocess.Popen([sys.executable, "-m", "campaign", "run", cdir.name], stdout=log, stderr=log,
+                         stdin=subprocess.DEVNULL, start_new_session=True, cwd=str(cdir.parent.parent),
+                         env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])})
+    return p.pid
+
+
+def _tick_state(root: Path) -> dict:
+    p = Path(root) / "tick.json"
+    return json.loads(p.read_text()) if p.exists() else {}
+
+
+def tick(meta_repo: Path, cfg: dict, br: Callable[..., Any], now: float,
+         spawn: Callable[[Path], int] = spawn_runner) -> list[str]:
+    root = config.campaigns_root(meta_repo, cfg)
+    root.mkdir(parents=True, exist_ok=True)
+    notes: list[str] = []
+    with store.lock(root / ".tick.lock"):
+        ids = store.list_ids(root)
+        states = {cid: store.load_state(root / cid) for cid in ids}
+        running = [c for c, s in states.items() if s["status"] == "running" and store.pid_alive(s.get("pid"))]
+        if running:
+            notes.append(f"running: {running[0]}")
+        else:
+            for cid, st in states.items():  # a crashed runner leaves status=running with a dead pid
+                if st["status"] == "running":
+                    st["status"] = "approved"
+                    store.save_state(root / cid, st)
+                    states[cid] = st
+            resumable = [c for c, s in states.items()
+                         if s["status"] in ("approved", "paused") and store.is_approved(store.load_campaign(root / c))
+                         and not store.control(root / c)]
+            if resumable:
+                pid = spawn(root / resumable[0])
+                notes.append(f"started runner for {resumable[0]} (pid {pid})")
+            else:
+                notes += _idle(root, cfg, br, now, states, spawn)
+        ts = _tick_state(root)
+        if report.due(ts, cfg, now):
+            text = report.build_digest(root, ts.get("last_report") or now - 86400, now, br)
+            path = report.write_digest(root, text, now)
+            report.notify(cfg["report"].get("notify_cmd"), path, text)
+            ts["last_report"] = now
+            (root / "tick.json").write_text(json.dumps(ts))
+            notes.append(f"digest written: {path}")
+    return notes
+
+
+def _idle(root, cfg, br, now, states, spawn) -> list[str]:
+    drafts = [c for c, s in states.items() if s["status"] == "draft"]
+    if not drafts:
+        camp = pull(root, cfg, br, now)
+        if camp is None:
+            return ["idle: nothing ready to pull"]
+        drafts = [camp["id"]]
+    cid = drafts[0]
+    cdir = root / cid
+    started_today = sum(1 for c in states if c.startswith("c-" + iso(now)[:10].replace("-", "")))
+    log = DecisionLog(cdir, now=lambda: now)
+    env = policies.Env(root=root, cdir=cdir, cfg=cfg, br=br, now=now, started_today=started_today, log=log)
+    d = policies.get(cfg["continuation"]["policy"]).evaluate(env)
+    if d.action == "start":
+        store.approve(cdir, by=f"policy:{cfg['continuation']['policy']}", at=iso(now))
+        log.decision("approve", f"{cid} approved by {cfg['continuation']['policy']} policy", d.reason)
+        return [f"approved {cid}: {d.reason}", f"started runner (pid {spawn(cdir)})"]
+    if d.action == "reject":
+        st = store.load_state(cdir)
+        st["status"] = "rejected"
+        store.save_state(cdir, st)
+        log.decision("reject", f"{cid} rejected", d.reason)
+        return [f"rejected {cid}: {d.reason}"]
+    return [f"waiting on {cid}: {d.reason}"]

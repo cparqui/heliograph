@@ -1,0 +1,56 @@
+"""Campaign configuration: defaults overlaid with <meta_repo>/.heliograph/campaign.yaml."""
+from __future__ import annotations
+
+import copy
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+DEFAULTS: dict[str, Any] = {
+    "initiative": None,            # only epics labelled initiative:<slug>; None = any
+    "retry_parked": False,         # pull epics again after they parked or failed in an earlier campaign
+    "exclude_labels": ["needs:charter", "needs:plan"],  # a human clears these (charter approved / tasks planned)
+    "require_kind": True,          # epics without a kind:<x> label are never pulled
+    "campaigns_dir": "campaigns",  # relative to the meta repo
+    "campaign": {"max_items": 4, "max_work": 12.0},
+    "work_weights": {"gpu_h": 1.0, "claude": 20.0, "build_h": 1.0, "default": 1.0},
+    "ranking": {"alternate_tracks": True},
+    "continuation": {
+        "policy": "manual",        # manual | gate | timeout | auto
+        "timeout_h": 12,           # timeout policy: auto-approve after this long without a veto
+        "max_campaigns_per_day": 2,
+        "gate_assignee": "tai",
+    },
+    "report": {"every_h": 24, "notify_cmd": None},
+    "budget": {},                  # passed to handlers as ctx.budget
+    "max_wall_h": 48,
+    "max_consecutive_failures": 2,
+    "actor": "campaign",
+}
+
+
+def _merge(base: dict, over: dict) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in (over or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load(meta_repo: Path, overrides: dict | None = None) -> dict:
+    env = os.environ.get("HELIOGRAPH_CAMPAIGN_CONFIG")  # explicit config file, e.g. to keep a trial run out of the project
+    path = Path(env) if env else Path(meta_repo) / ".heliograph" / "campaign.yaml"
+    cfg = copy.deepcopy(DEFAULTS)
+    if path.exists():
+        cfg = _merge(cfg, yaml.safe_load(path.read_text()) or {})
+    if overrides:
+        cfg = _merge(cfg, overrides)
+    return cfg
+
+
+def campaigns_root(meta_repo: Path, cfg: dict) -> Path:
+    return Path(meta_repo) / cfg["campaigns_dir"]
