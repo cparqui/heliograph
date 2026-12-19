@@ -343,3 +343,16 @@ def test_report_digest_sections(tmp_path):
     assert "needs you" in text and "gate:charter open" in text
     assert "Drift from beads" in text and "e1 is open in beads but done" in text
     assert report.due({}, cfg(), NOW) and not report.due({"last_report": NOW}, cfg(), NOW + 60)
+
+
+def test_dry_run_leaves_the_real_campaign_untouched(tmp_path):
+    cdir, _ = drafted(tmp_path)
+    store.approve(cdir, "me", "t")
+    before = (store.load_state(cdir), (cdir / "decisions.jsonl").read_text())
+    b = beads()
+    seen = []
+    st = run_campaign(cdir, tmp_path, cfg(), b, {"experiment": lambda e, c: seen.append((e, c.dry_run)) or Result("done", "plan")},
+                      dry_run=True)
+    assert st["status"] == "done" and seen and all(d for _, d in seen)
+    assert (store.load_state(cdir), (cdir / "decisions.jsonl").read_text()) == before
+    assert not any(c[0] == "comments" for c in b.calls)
