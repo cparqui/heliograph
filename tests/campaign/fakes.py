@@ -89,6 +89,11 @@ class World:
                      parent=opt.get("--parent"), labels=opt.get("--labels", "").split(","))
             self.issues[gid]["title"] = a[1]
             return [self.view(gid)]
+        if cmd == "update":
+            a = list(args)
+            if "--status" in a:
+                self.issues[a[1]]["status"] = a[a.index("--status") + 1]
+            return None
         raise AssertionError(f"unexpected br call {args}")
 
     def dispatch(self, task_id, action=None, dry_run=False):
