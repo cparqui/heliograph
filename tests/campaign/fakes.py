@@ -1,0 +1,155 @@
+"""In-memory fake of br + dispatch.sh + the passage of time."""
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+
+START = 1_800_000_000.0   # fake epoch (2027-01-15T08:00:00Z)
+
+
+class World:
+    def __init__(self, tmp: Path):
+        self.meta = tmp / "meta"
+        self.camp = tmp / "campaign"
+        self.camp.mkdir(parents=True)
+        for role in ("engineer", "integrator"):
+            (self.meta / ".claude" / "roles").mkdir(parents=True, exist_ok=True)
+            (self.meta / ".claude" / "roles" / f"{role}.yaml").write_text("tools: [Bash]\n")
+        for who, role in (("ann", "engineer"), ("bob", "engineer"), ("ivy", "integrator")):
+            d = self.meta / ".claude" / "agents" / who
+            d.mkdir(parents=True)
+            (d / "roles.yaml").write_text(f"roles:\n  - name: {role}\n    granted_at: x\n")
+        (self.meta / ".claude" / "dispatch-logs").mkdir(parents=True)
+        self.t = START
+        self.issues: dict[str, dict] = {}
+        self.parent: dict[str, str] = {}
+        self.deps: dict[str, list[tuple[str, str]]] = {}
+        self.calls: list[tuple] = []            # ("dispatch", id, action, dry) / ("sleep", s) / ("br", args)
+        self.plans: dict[str, list] = {}        # task_id -> list of (delay_s, fn(world, task_id))
+        self.events: list[tuple[float, str, object]] = []
+        self.refuse: list[dict] = []            # queued dispatch refusals (consumed first)
+        self.created: list[list] = []
+        self.logs: list[tuple[str, dict]] = []
+        self.n = 0
+        self.add("E1", "epic", "open", labels=["initiative:demo", "repo:heliograph"])
+
+    # ---- model -----------------------------------------------------------
+    def add(self, id, typ="task", status="open", assignee=None, parent=None, deps=(), labels=(),
+            priority=2, **extra):
+        self.issues[id] = dict(id=id, title=f"title {id}", issue_type=typ, status=status,
+                               assignee=assignee, priority=priority, labels=list(labels),
+                               comments=[], description="", **extra)
+        if parent:
+            self.parent[id] = parent
+        self.deps[id] = list(deps)
+        return self.issues[id]
+
+    def task(self, id, assignee="ann", **kw):
+        return self.add(id, "task", assignee=assignee, parent="E1", **kw)
+
+    def comment(self, id, author, text):
+        self.issues[id]["comments"].append({"id": len(self.issues[id]["comments"]) + 1,
+                                            "author": author, "text": text})
+
+    def view(self, id):
+        i = copy.deepcopy(self.issues[id])
+        i["dependencies"] = [dict(id=d, status=self.issues[d]["status"], dependency_type=t)
+                             for d, t in self.deps.get(id, [])]
+        if id in self.parent:
+            i["parent"] = self.parent[id]
+            i["dependencies"].append(dict(id=self.parent[id], status="open", dependency_type="parent-child"))
+        i["dependents"] = [dict(id=c, status=self.issues[c]["status"], dependency_type="parent-child")
+                           for c, p in self.parent.items() if p == id]
+        return i
+
+    # ---- injected callables ----------------------------------------------
+    def br(self, *args, json=True):
+        self.calls.append(("br", args))
+        cmd = args[0]
+        if cmd == "show":
+            if args[1] not in self.issues:
+                raise RuntimeError("not found")
+            return [self.view(args[1])]
+        if cmd == "list":
+            a = list(args[1:])
+            opt = {a[i]: a[i + 1] for i in range(0, len(a) - 1) if a[i].startswith("--")}
+            out = [i for i in self.issues.values()
+                   if (not opt.get("--type") or i["issue_type"] == opt["--type"])
+                   and (not opt.get("--status") or i["status"] == opt["--status"])
+                   and (not opt.get("--label") or opt["--label"] in i["labels"])]
+            return {"issues": [copy.deepcopy(i) for i in out]}
+        if cmd == "create":
+            self.created.append(list(args))
+            self.n += 1
+            gid = f"G{self.n}"
+            a = list(args)
+            opt = {a[i]: a[i + 1] for i in range(2, len(a) - 1) if a[i].startswith("--")}
+            self.add(gid, opt.get("--type", "task"), assignee=opt.get("--assignee"),
+                     parent=opt.get("--parent"), labels=opt.get("--labels", "").split(","))
+            self.issues[gid]["title"] = a[1]
+            return [self.view(gid)]
+        raise AssertionError(f"unexpected br call {args}")
+
+    def dispatch(self, task_id, action=None, dry_run=False):
+        self.calls.append(("dispatch", task_id, action, dry_run))
+        if dry_run:
+            return {"ok": True, "returncode": 0, "stdout": "plan", "stderr": ""}
+        if self.refuse:
+            return self.refuse.pop(0)
+        t = self.issues[task_id]
+        did = self.stamp()
+        self.comment(task_id, "pm", f"dispatch {action or 'start'} → {t['assignee']}:x. dispatch_id={did}.")
+        log = self.meta / ".claude" / "dispatch-logs" / f"{did}-{t['assignee']}-{task_id}.log"
+        log.write_text("")
+        (log.with_suffix(".meta.json")).write_text(json.dumps(
+            dict(dispatch_id=did, worker=t["assignee"], task_id=task_id, log=str(log))))
+        if t["status"] == "open":
+            t["status"] = "in_progress"
+        plan = self.plans.get(task_id)
+        if plan:
+            delay, fn = plan.pop(0)
+            self.events.append((self.t + delay, task_id, fn))
+        return {"ok": True, "returncode": 0, "dispatch_id": did, "stdout": did, "stderr": ""}
+
+    def stamp(self):
+        import datetime as dt
+        return dt.datetime.fromtimestamp(self.t, dt.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ") + f"-{self.n:04x}"
+
+    def sleep(self, s):
+        self.calls.append(("sleep", s))
+        self.t += s
+        due = [e for e in self.events if e[0] <= self.t]
+        self.events = [e for e in self.events if e[0] > self.t]
+        for _, tid, fn in due:
+            fn(self, tid)
+            for p in (self.meta / ".claude" / "dispatch-logs").glob(f"*-{tid}.log"):
+                p.write_text("worker output\n")        # worker exited
+
+    def now(self):
+        return self.t
+
+    def log(self, event, data):
+        self.logs.append((event, data))
+
+    def ctx(self, **kw):
+        from campaign.types import Ctx
+        budget = {"poll_interval_s": 10, "task_timeout_s": 600, "capacity_backoff_s": 5,
+                  "capacity_backoff_max_s": 20, "capacity_max_wait_s": 100, **kw.pop("budget", {})}
+        return Ctx(meta_repo=self.meta, campaign_id="c1", campaign_dir=self.camp, budget=budget,
+                   br=self.br, dispatch=self.dispatch, log=self.log, sleep=self.sleep, now=self.now, **kw)
+
+    # ---- canned worker outcomes ------------------------------------------
+    @staticmethod
+    def ready(delay=30):
+        return (delay, lambda w, tid: w.issues[tid].update(status="ready_for_merge"))
+
+    @staticmethod
+    def blocked(text, delay=30):
+        def fn(w, tid):
+            w.comment(tid, w.issues[tid]["assignee"], text)
+            w.issues[tid]["status"] = "blocked"
+        return (delay, fn)
+
+    def dispatched(self):
+        return [c[1] for c in self.calls if c[0] == "dispatch" and not c[3]]
