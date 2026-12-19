@@ -33,7 +33,7 @@ def ready_candidates(br: Callable[..., Any], cfg: dict, exclude: set[str]) -> li
             "--label", f"initiative:{cfg['initiative']}"]
     cands = []
     for issue in _issues(br(*args)):
-        if issue.get("id") in exclude:
+        if issue.get("id") in exclude or set(issue.get("labels") or []) & set(cfg.get("exclude_labels") or []):
             continue
         full = _one(br("show", issue["id"]))
         real = lambda deps: [d for d in deps or [] if d.get("dependency_type") != "parent-child"]  # noqa: E731

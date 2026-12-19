@@ -125,6 +125,14 @@ def test_done_and_parked_epics_are_not_pulled_again(tmp_path):
     assert parked in store.excluded_epics(tmp_path) and parked not in store.excluded_epics(tmp_path, retry_parked=True)
 
 
+def test_pull_skips_epics_waiting_for_a_charter_or_plan(tmp_path):
+    b = beads()
+    b.epic("c1", "no charter yet", ["initiative:amoeba", "kind:experiment", "rphase:0", "needs:charter"])
+    b.epic("p1", "no tasks yet", ["initiative:amoeba", "kind:build", "rphase:0", "needs:plan"])
+    ids = [i["epic"] for i in pull(tmp_path, cfg(initiative="amoeba", campaign={"max_items": 9, "max_work": 999}), b, NOW)["items"]]
+    assert "c1" not in ids and "p1" not in ids and "e1" in ids
+
+
 def test_pull_nothing_ready(tmp_path):
     assert pull(tmp_path, cfg(initiative="nope"), beads(), NOW) is None
 
