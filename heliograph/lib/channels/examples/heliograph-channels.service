@@ -1,0 +1,21 @@
+# ~/.config/systemd/user/heliograph-channels.service
+# systemctl --user daemon-reload && systemctl --user enable --now heliograph-channels
+# (loginctl enable-linger $USER to keep it running after logout)
+[Unit]
+Description=heliograph channels (Telegram gate bridge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/project
+Environment=PYTHONPATH=/path/to/heliograph/lib
+Environment=HELIOGRAPH_META_REPO=/path/to/project
+# Token: either put it in channels.yaml `token_file` (chmod 600) or uncomment:
+# EnvironmentFile=%h/.config/heliograph/telegram.env   (contains HELIOGRAPH_TELEGRAM_TOKEN=...)
+ExecStart=/usr/bin/python3 -m channels serve --channel telegram
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
