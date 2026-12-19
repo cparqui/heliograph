@@ -60,6 +60,6 @@ def candidate(issue: dict, weights: dict) -> Candidate:
     return Candidate(
         id=issue["id"], title=issue.get("title", ""), kind=label(labels, "kind:"),
         track=label(labels, "track:"), rphase=rphase, roadmap=label(labels, "roadmap:"),
-        work=work, estimated=est, unblocks=int(issue.get("dependent_count") or 0),
+        work=work, estimated=est, unblocks=int(issue.get("_unblocks", issue.get("dependent_count") or 0)),
         labels=labels, series=block.get("series"),
     )

@@ -121,6 +121,21 @@ def active_item_ids(root: Path) -> set[str]:
     return out
 
 
+def excluded_epics(root: Path, retry_parked: bool = False) -> set[str]:
+    """Epics that must not be pulled: in an unfinished campaign, already done, or parked/failed (unless retrying).
+
+    A done build epic stays open in beads while it waits at its gate, so open != pullable.
+    """
+    out = active_item_ids(root)
+    skip = {"done"} if retry_parked else {"done", "parked", "failed"}
+    for cid in list_ids(root):
+        cdir = Path(root) / cid
+        for epic, rec in load_state(cdir)["items"].items():
+            if rec.get("status") in skip:
+                out.add(epic)
+    return out
+
+
 def history(root: Path, work_of_epic: dict[str, float] | None = None) -> list[dict]:
     """Completed items across campaigns: [{track, work, epic}] for alternation by work share."""
     out: list[dict[str, Any]] = []

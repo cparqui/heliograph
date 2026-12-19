@@ -16,18 +16,31 @@ def _issues(x: Any) -> list[dict]:
     return list(x or [])
 
 
+def _one(x: Any) -> dict:
+    return (x[0] if x else {}) if isinstance(x, list) else (x or {})
+
+
 def ready_candidates(br: Callable[..., Any], cfg: dict, exclude: set[str]) -> list[Candidate]:
+    """Open epics of the initiative whose own (non parent-child) dependencies are all closed.
+
+    `br ready` is not used: br counts an epic's open children as blockers, so an epic that is
+    being worked on never appears there. Parent-child edges are ignored here on purpose.
+    """
     if not cfg.get("initiative"):
         raise SystemExit("campaign: set `initiative: <slug>` in .heliograph/campaign.yaml "
                          "(pulling from every initiative is refused for unattended runs)")
-    args = ["ready", "--type", "epic", "--limit", "0", "--label", f"initiative:{cfg['initiative']}"]
+    args = ["list", "--type", "epic", "--status", "open", "--limit", "0",
+            "--label", f"initiative:{cfg['initiative']}"]
     cands = []
     for issue in _issues(br(*args)):
         if issue.get("id") in exclude:
             continue
-        full = br("show", issue["id"])
-        full = full[0] if isinstance(full, list) else full
-        c = candidate({**issue, **full}, cfg["work_weights"])
+        full = _one(br("show", issue["id"]))
+        real = lambda deps: [d for d in deps or [] if d.get("dependency_type") != "parent-child"]  # noqa: E731
+        if any(d.get("status") != "closed" for d in real(full.get("dependencies"))):
+            continue  # waiting on another epic or a gate
+        unblocks = sum(1 for d in real(full.get("dependents")) if d.get("status") != "closed")
+        c = candidate({**issue, **full, "_unblocks": unblocks}, cfg["work_weights"])
         if c.kind is None and cfg.get("require_kind", True):
             continue  # no kind: label means no handler; a human files these, the campaign does not guess
         cands.append(c)
@@ -36,7 +49,7 @@ def ready_candidates(br: Callable[..., Any], cfg: dict, exclude: set[str]) -> li
 
 def pull(root: Path, cfg: dict, br: Callable[..., Any], now: float, save: bool = True) -> dict | None:
     """Return a draft campaign dict (saved under root unless save=False), or None if nothing is ready."""
-    exclude = store.active_item_ids(root)
+    exclude = store.excluded_epics(root, retry_parked=bool(cfg.get("retry_parked", False)))
     cands = ready_candidates(br, cfg, exclude)
     if not cands:
         return None

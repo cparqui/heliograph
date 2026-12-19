@@ -9,6 +9,7 @@ class FakeBeads:
         self.issues = {i["id"]: {"status": "open", "labels": [], "comments": [], "dependent_count": 0,
                                  "description": "", **copy.deepcopy(i)} for i in (issues or [])}
         self.calls: list[tuple] = []
+        self.deps: list[tuple[str, str, str]] = []   # (issue, depends_on, type)
         self.n = 0
 
     def epic(self, id, title="t", labels=(), status="open", description="", unblocks=0):
@@ -17,6 +18,15 @@ class FakeBeads:
                            "dependent_count": unblocks}
         return self
 
+    def depends(self, a, b, type="blocks"):
+        self.deps.append((a, b, type))
+        return self
+
+    def child(self, task, epic, status="open"):
+        self.issues[task] = {"id": task, "title": task, "issue_type": "task", "status": status, "labels": [],
+                             "comments": [], "description": "", "dependent_count": 0}
+        return self.depends(task, epic, "parent-child")
+
     def close(self, id, text):
         self.issues[id]["status"] = "closed"
         self.issues[id]["comments"].append({"text": text})
@@ -24,6 +34,13 @@ class FakeBeads:
     def __call__(self, *args, json=True):
         self.calls.append(args)
         cmd = args[0]
+        if cmd == "list":
+            want = [args[i + 1] for i, a in enumerate(args) if a == "--label"]
+            typ = args[args.index("--type") + 1] if "--type" in args else None
+            st = args[args.index("--status") + 1] if "--status" in args else None
+            return {"issues": [copy.deepcopy(i) for i in self.issues.values()
+                               if all(w in i["labels"] for w in want)
+                               and (typ is None or i["issue_type"] == typ) and (st is None or i["status"] == st)]}
         if cmd == "ready":
             want = [args[i + 1] for i, a in enumerate(args) if a == "--label"]
             typ = args[args.index("--type") + 1] if "--type" in args else None
@@ -31,7 +48,11 @@ class FakeBeads:
                     if i["status"] == "open" and all(w in i["labels"] for w in want)
                     and (typ is None or i["issue_type"] == typ)]
         if cmd == "show":
-            return [copy.deepcopy(self.issues[args[1]])]
+            out = copy.deepcopy(self.issues[args[1]])
+            ref = lambda i, t: {"id": i, "dependency_type": t, "status": self.issues[i]["status"]}  # noqa: E731
+            out["dependencies"] = [ref(b, t) for a, b, t in self.deps if a == args[1]]
+            out["dependents"] = [ref(a, t) for a, b, t in self.deps if b == args[1]]
+            return [out]
         if cmd == "create":
             self.n += 1
             iid = f"g-{self.n}"

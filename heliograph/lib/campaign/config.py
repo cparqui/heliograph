@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import os
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +10,7 @@ import yaml
 
 DEFAULTS: dict[str, Any] = {
     "initiative": None,            # only epics labelled initiative:<slug>; None = any
+    "retry_parked": False,         # pull epics again after they parked or failed in an earlier campaign
     "require_kind": True,          # epics without a kind:<x> label are never pulled
     "campaigns_dir": "campaigns",  # relative to the meta repo
     "campaign": {"max_items": 4, "max_work": 12.0},
@@ -39,7 +41,8 @@ def _merge(base: dict, over: dict) -> dict:
 
 
 def load(meta_repo: Path, overrides: dict | None = None) -> dict:
-    path = Path(meta_repo) / ".heliograph" / "campaign.yaml"
+    env = os.environ.get("HELIOGRAPH_CAMPAIGN_CONFIG")  # explicit config file, e.g. to keep a trial run out of the project
+    path = Path(env) if env else Path(meta_repo) / ".heliograph" / "campaign.yaml"
     cfg = copy.deepcopy(DEFAULTS)
     if path.exists():
         cfg = _merge(cfg, yaml.safe_load(path.read_text()) or {})

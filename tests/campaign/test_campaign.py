@@ -28,7 +28,10 @@ def cfg(**over):
 def beads():
     b = FakeBeads()
     b.epic("e1", "A0.0.1 vote", ["initiative:amoeba", "kind:experiment", "track:A", "rphase:0", "roadmap:A0.0.1"],
-           description="```campaign\nseries: e0.0.1-vote\ncost: {gpu_h: 4, claude: 0.1}\n```", unblocks=2)
+           description="```campaign\nseries: e0.0.1-vote\ncost: {gpu_h: 4, claude: 0.1}\n```")
+    b.epic("d1", "waits for e1", ["initiative:other", "kind:build"]).depends("d1", "e1")
+    b.epic("d2", "also waits for e1", ["initiative:other", "kind:build"]).depends("d2", "e1")
+    b.child("e1.1", "e1")
     b.epic("e2", "B0 latent scorer", ["initiative:amoeba", "kind:experiment", "track:B", "rphase:0", "roadmap:B0"],
            description="```campaign\ncost: {gpu_h: 30}\n```")
     b.epic("e3", "A1.1 curve", ["initiative:amoeba", "kind:experiment", "track:A", "rphase:1"])
@@ -76,6 +79,50 @@ def test_pull_respects_work_cap_and_excludes_active(tmp_path):
     assert [i["epic"] for i in first["items"]] == ["e1", "e3"]     # e2 (30) would exceed the cap
     second = pull(tmp_path, c, beads(), NOW + 1)                   # draft still active: its items are excluded
     assert [i["epic"] for i in second["items"]] == ["e2"]
+
+
+def test_epic_with_open_children_is_pullable_and_blocked_epics_are_not(tmp_path):
+    b = beads()
+    b.epic("blocked", "waits", ["initiative:amoeba", "kind:build", "rphase:0"]).depends("blocked", "e1")
+    b.epic("gated", "waits for a gate", ["initiative:amoeba", "kind:experiment", "rphase:0"])
+    b.issues["g"] = {"id": "g", "issue_type": "gate", "status": "open", "labels": [], "comments": [], "title": "g"}
+    b.depends("gated", "g")
+    c = cfg(initiative="amoeba", campaign={"max_items": 9, "max_work": 999})
+    ids = [i["epic"] for i in pull(tmp_path, c, b, NOW)["items"]]
+    assert "e1" in ids and "blocked" not in ids and "gated" not in ids     # e1 has an open child task: still pullable
+    b.close("g", "approved: ok")
+    ids2 = [i["epic"] for i in pull(tmp_path, c, b, NOW + 1)["items"]]
+    assert ids2 == ["gated"]                                               # e1 etc. already in the draft
+    b.close("e1", "done")
+    assert "blocked" in [i["epic"] for i in pull(tmp_path, c, b, NOW + 2)["items"]]
+
+
+def test_unblocks_counts_real_dependents_not_children():
+    b = beads()
+    from campaign.pull import ready_candidates
+    cands = {c.id: c for c in ready_candidates(b, cfg(initiative="amoeba"), set())}
+    # e1 has dependents d1, d2 (blocks) and a child e1.1 (parent-child): only the two real ones count
+    assert cands["e1"].unblocks == 2
+    full = b("show", "e1")[0]
+    assert len(full["dependents"]) == 3
+
+
+def test_done_and_parked_epics_are_not_pulled_again(tmp_path):
+    c = cfg(initiative="amoeba", campaign={"max_items": 1, "max_work": 100})
+    b = beads()
+    first = pull(tmp_path, c, b, NOW)
+    cdir = tmp_path / first["id"]
+    store.approve(cdir, "me", "t")
+    run_campaign(cdir, tmp_path, cfg(), b, {"experiment": lambda e, x: Result("done", "ok")})
+    second = pull(tmp_path, c, b, NOW + 10)
+    assert second["items"][0]["epic"] != first["items"][0]["epic"]         # e1 is open in beads but already done
+    assert store.excluded_epics(tmp_path) >= {first["items"][0]["epic"]}
+    # parked epics: excluded unless retry_parked
+    cdir2 = tmp_path / second["id"]
+    store.approve(cdir2, "me", "t")
+    run_campaign(cdir2, tmp_path, cfg(), b, {"experiment": lambda e, x: Result("parked", "needs human", reason="r")})
+    parked = second["items"][0]["epic"]
+    assert parked in store.excluded_epics(tmp_path) and parked not in store.excluded_epics(tmp_path, retry_parked=True)
 
 
 def test_pull_nothing_ready(tmp_path):
