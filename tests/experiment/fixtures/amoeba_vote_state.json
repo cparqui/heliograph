@@ -1,0 +1,700 @@
+{
+  "round": 10,
+  "step": "run",
+  "failures": 0,
+  "usage": {
+    "five_hour": 0.69,
+    "seven_day": 0.16,
+    "resets": {
+      "five_hour": 1797686400,
+      "seven_day": 1798228800
+    },
+    "read_at": 1797676764.898598
+  },
+  "baseline_weekly": 0.02,
+  "shortfalls": [
+    0.246,
+    0.2826,
+    0.2371,
+    0.7325,
+    0.3063,
+    0.23,
+    0.5926,
+    1.4415,
+    0.2925,
+    0.2251
+  ],
+  "calls": [
+    {
+      "at": "2026-12-18T20:32:26-07:00",
+      "round": 0,
+      "step": "probe",
+      "model": "haiku",
+      "usd_est": 0.0047662,
+      "seconds": 3.7,
+      "turns": 1,
+      "in_tokens": 2,
+      "out_tokens": 4,
+      "cache_read": 11120,
+      "cache_write": 23264,
+      "five_hour": 0.03,
+      "weekly": 0.02
+    },
+    {
+      "at": "2026-12-18T20:35:30-07:00",
+      "round": 0,
+      "step": "baseline",
+      "model": "opus",
+      "usd_est": 1.5157111999999997,
+      "seconds": 183.8,
+      "turns": 43,
+      "in_tokens": 60,
+      "out_tokens": 20837,
+      "cache_read": 1965256,
+      "cache_write": 88210,
+      "five_hour": 0.11,
+      "weekly": 0.03
+    },
+    {
+      "at": "2026-12-18T20:37:12-07:00",
+      "round": 1,
+      "step": "plan",
+      "model": "opus",
+      "usd_est": 0.6866555999999999,
+      "seconds": 101.9,
+      "turns": 11,
+      "in_tokens": 18,
+      "out_tokens": 11201,
+      "cache_read": 406898,
+      "cache_write": 47648,
+      "five_hour": 0.15,
+      "weekly": 0.03
+    },
+    {
+      "at": "2026-12-18T20:38:58-07:00",
+      "round": 1,
+      "step": "implement",
+      "model": "sonnet",
+      "usd_est": 0.5256517,
+      "seconds": 104.7,
+      "turns": 25,
+      "in_tokens": 38,
+      "out_tokens": 14284,
+      "cache_read": 1200637,
+      "cache_write": 65668,
+      "five_hour": 0.19,
+      "weekly": 0.03
+    },
+    {
+      "at": "2026-12-18T20:52:56-07:00",
+      "round": 2,
+      "step": "probe",
+      "model": "haiku",
+      "usd_est": 0.004662370000000001,
+      "seconds": 3.2,
+      "turns": 1,
+      "in_tokens": 2,
+      "out_tokens": 4,
+      "cache_read": 13897,
+      "cache_write": 22606,
+      "five_hour": 0.19,
+      "weekly": 0.03
+    },
+    {
+      "at": "2026-12-18T20:56:44-07:00",
+      "round": 2,
+      "step": "plan",
+      "model": "opus",
+      "usd_est": 1.4689318,
+      "seconds": 227.5,
+      "turns": 23,
+      "in_tokens": 40,
+      "out_tokens": 26562,
+      "cache_read": 1330179,
+      "cache_write": 83937,
+      "five_hour": 0.27,
+      "weekly": 0.04
+    },
+    {
+      "at": "2026-12-18T20:59:03-07:00",
+      "round": 2,
+      "step": "implement",
+      "model": "sonnet",
+      "usd_est": 0.6031011999999999,
+      "seconds": 138.1,
+      "turns": 40,
+      "in_tokens": 42,
+      "out_tokens": 18971,
+      "cache_read": 1308392,
+      "cache_write": 70617,
+      "five_hour": 0.31,
+      "weekly": 0.04
+    },
+    {
+      "at": "2026-12-18T21:10:29-07:00",
+      "round": 3,
+      "step": "plan",
+      "model": "opus",
+      "usd_est": 2.1167186,
+      "seconds": 326.2,
+      "turns": 40,
+      "in_tokens": 64,
+      "out_tokens": 35847,
+      "cache_read": 2510973,
+      "cache_write": 112166,
+      "five_hour": 0.43,
+      "weekly": 0.05
+    },
+    {
+      "at": "2026-12-18T21:12:40-07:00",
+      "round": 3,
+      "step": "implement",
+      "model": "sonnet",
+      "usd_est": 0.6547573,
+      "seconds": 129.9,
+      "turns": 44,
+      "in_tokens": 48,
+      "out_tokens": 19711,
+      "cache_read": 1584153,
+      "cache_write": 74784,
+      "five_hour": 0.47,
+      "weekly": 0.06
+    },
+    {
+      "at": "2026-12-18T21:20:50-07:00",
+      "round": 4,
+      "step": "plan",
+      "model": "opus",
+      "usd_est": 1.4971040000000004,
+      "seconds": 239.2,
+      "turns": 20,
+      "in_tokens": 34,
+      "out_tokens": 27354,
+      "cache_read": 1209000,
+      "cache_write": 88511,
+      "five_hour": 0.56,
+      "weekly": 0.06
+    },
+    {
+      "at": "2026-12-18T21:25:19-07:00",
+      "round": 4,
+      "step": "implement",
+      "model": "sonnet",
+      "usd_est": 1.1341727000000004,
+      "seconds": 268.6,
+      "turns": 54,
+      "in_tokens": 68,
+      "out_tokens": 37789,
+      "cache_read": 3161987,
+      "cache_write": 109987,
+      "five_hour": 0.64,
+      "weekly": 0.07
+    },
+    {
+      "at": "2026-12-18T21:29:24-07:00",
+      "round": 5,
+      "step": "plan",
+      "model": "opus",
+      "usd_est": 1.088848,
+      "seconds": 140.8,
+      "turns": 13,
+      "in_tokens": 26,
+      "out_tokens": 15175,
+      "cache_read": 852420,
+      "cache_write": 76845,
+      "five_hour": 0.7,
+      "weekly": 0.08
+    },
+    {
+      "at": "2026-12-18T22:01:29-07:00",
+      "round": 5,
+      "step": "probe",
+      "model": "haiku",
+      "usd_est": 0.0051795999999999995,
+      "seconds": 3.5,
+      "turns": 1,
+      "in_tokens": 2,
+      "out_tokens": 4,
+      "cache_read": 11120,
+      "cache_write": 25331,
+      "five_hour": 0.7,
+      "weekly": 0.08
+    },
+    {
+      "at": "2026-12-18T22:05:55-07:00",
+      "round": 5,
+      "step": "implement",
+      "model": "sonnet",
+      "usd_est": 1.0932484,
+      "seconds": 266.7,
+      "turns": 58,
+      "in_tokens": 68,
+      "out_tokens": 39885,
+      "cache_read": 2844384,
+      "cache_write": 102456,
+      "five_hour": 0.78,
+      "weekly": 0.08
+    },
+    {
+      "at": "2026-12-18T23:21:22-07:00",
+      "round": 6,
+      "step": "probe",
+      "model": "haiku",
+      "usd_est": 0.0035804,
+      "seconds": 2.7,
+      "turns": 1,
+      "in_tokens": 2,
+      "out_tokens": 4,
+      "cache_read": 11120,
+      "cache_write": 17335,
+      "five_hour": 0.84,
+      "weekly": 0.09
+    },
+    {
+      "at": "2026-12-19T00:21:26-07:00",
+      "round": 6,
+      "step": "probe",
+      "model": "haiku",
+      "usd_est": 0.00396751,
+      "seconds": 3.8,
+      "turns": 1,
+      "in_tokens": 2,
+      "out_tokens": 4,
+      "cache_read": 17451,
+      "cache_write": 18954,
+      "five_hour": 0.84,
+      "weekly": 0.09
+    },
+    {
+      "at": "2026-12-19T00:24:38-07:00",
+      "round": 6,
+      "step": "plan",
+      "model": "opus",
+      "usd_est": 1.4991505999999999,
+      "seconds": 191.7,
+      "turns": 16,
+      "in_tokens": 32,
+      "out_tokens": 22579,
+      "cache_read": 1260413,
+      "cache_write": 99420,
+      "five_hour": 0.92,
+      "weekly": 0.1
+    },
+    {
+      "at": "2026-12-19T01:21:13-07:00",
+      "round": 6,
+      "step": "probe",
+      "model": "haiku",
+      "usd_est": 0.0046381700000000005,
+      "seconds": 3.6,
+      "turns": 1,
+      "in_tokens": 2,
+      "out_tokens": 4,
+      "cache_read": 13897,
+      "cache_write": 22485,
+      "five_hour": 0,
+      "weekly": 0.1
+    },
+    {
+      "at": "2026-12-19T01:23:32-07:00",
+      "round": 6,
+      "step": "implement",
+      "model": "sonnet",
+      "usd_est": 0.7450594000000001,
+      "seconds": 139.2,
+      "turns": 30,
+      "in_tokens": 44,
+      "out_tokens": 21650,
+      "cache_read": 1552474,
+      "cache_write": 93306,
+      "five_hour": 0.05,
+      "weekly": 0.1
+    },
+    {
+      "at": "2026-12-19T01:27:30-07:00",
+      "round": 7,
+      "step": "plan",
+      "model": "opus",
+      "usd_est": 1.8791948000000003,
+      "seconds": 218.3,
+      "turns": 31,
+      "in_tokens": 54,
+      "out_tokens": 23930,
+      "cache_read": 2492094,
+      "cache_write": 112745,
+      "five_hour": 0.15,
+      "weekly": 0.11
+    },
+    {
+      "at": "2026-12-19T01:32:36-07:00",
+      "round": 7,
+      "step": "implement",
+      "model": "sonnet",
+      "usd_est": 1.0417291000000002,
+      "seconds": 305.0,
+      "turns": 37,
+      "in_tokens": 66,
+      "out_tokens": 33615,
+      "cache_read": 2943071,
+      "cache_write": 102785,
+      "five_hour": 0.23,
+      "weekly": 0.12
+    },
+    {
+      "at": "2026-12-19T03:00:21-07:00",
+      "round": 8,
+      "step": "probe",
+      "model": "haiku",
+      "usd_est": 0.005162,
+      "seconds": 3.8,
+      "turns": 1,
+      "in_tokens": 2,
+      "out_tokens": 4,
+      "cache_read": 11120,
+      "cache_write": 25243,
+      "five_hour": 0.23,
+      "weekly": 0.12
+    },
+    {
+      "at": "2026-12-19T03:05:10-07:00",
+      "round": 8,
+      "step": "plan",
+      "model": "opus",
+      "usd_est": 2.4573128,
+      "seconds": 289.0,
+      "turns": 48,
+      "in_tokens": 82,
+      "out_tokens": 31325,
+      "cache_read": 4150424,
+      "cache_write": 125050,
+      "five_hour": 0.35,
+      "weekly": 0.13
+    },
+    {
+      "at": "2026-12-19T03:07:54-07:00",
+      "round": 8,
+      "step": "implement",
+      "model": "sonnet",
+      "usd_est": 0.7039626999999998,
+      "seconds": 161.9,
+      "turns": 34,
+      "in_tokens": 54,
+      "out_tokens": 21719,
+      "cache_read": 1820367,
+      "cache_write": 76157,
+      "five_hour": 0.4,
+      "weekly": 0.13
+    },
+    {
+      "at": "2026-12-19T03:25:29-07:00",
+      "round": 9,
+      "step": "probe",
+      "model": "haiku",
+      "usd_est": 0.004633970000000001,
+      "seconds": 3.5,
+      "turns": 1,
+      "in_tokens": 2,
+      "out_tokens": 4,
+      "cache_read": 13897,
+      "cache_write": 22464,
+      "five_hour": 0.4,
+      "weekly": 0.13
+    },
+    {
+      "at": "2026-12-19T03:28:47-07:00",
+      "round": 9,
+      "step": "plan",
+      "model": "opus",
+      "usd_est": 1.6940414000000004,
+      "seconds": 197.8,
+      "turns": 23,
+      "in_tokens": 38,
+      "out_tokens": 22999,
+      "cache_read": 1693707,
+      "cache_write": 111896,
+      "five_hour": 0.49,
+      "weekly": 0.14
+    },
+    {
+      "at": "2026-12-19T03:31:44-07:00",
+      "round": 9,
+      "step": "implement",
+      "model": "sonnet",
+      "usd_est": 0.9162021999999999,
+      "seconds": 176.0,
+      "turns": 41,
+      "in_tokens": 64,
+      "out_tokens": 25685,
+      "cache_read": 2584162,
+      "cache_write": 100202,
+      "five_hour": 0.56,
+      "weekly": 0.14
+    },
+    {
+      "at": "2026-12-19T03:36:54-07:00",
+      "round": 10,
+      "step": "plan",
+      "model": "opus",
+      "usd_est": 1.4224526000000002,
+      "seconds": 210.1,
+      "turns": 22,
+      "in_tokens": 38,
+      "out_tokens": 24697,
+      "cache_read": 1242243,
+      "cache_write": 84989,
+      "five_hour": 0.63,
+      "weekly": 0.15
+    },
+    {
+      "at": "2026-12-19T03:39:24-07:00",
+      "round": 10,
+      "step": "implement",
+      "model": "sonnet",
+      "usd_est": 0.7510289,
+      "seconds": 149.3,
+      "turns": 43,
+      "in_tokens": 52,
+      "out_tokens": 21096,
+      "cache_read": 1869129,
+      "cache_write": 88263,
+      "five_hour": 0.69,
+      "weekly": 0.16
+    }
+  ],
+  "halted": {
+    "reason": "reached max_rounds (10)",
+    "at": "2026-12-19T03:39:48-07:00"
+  },
+  "protected": {
+    "workflows/experiment/series/e0.0.1-vote/protected/README.md": "4345163ff9d752dd425ed77cf13b5a308e9962111256a02016718b707f0181a8",
+    "workflows/experiment/series/e0.0.1-vote/protected/data.sha256": "39762de828a53e3cd65eddffcfdfe4f526106351a0998c3354c7d51ddca03988",
+    "workflows/experiment/series/e0.0.1-vote/protected/score.py": "c086930541c0dc6b7bd5c3f3f33f8e8059d9eed2b6c8782c6c217da851f9fa01"
+  },
+  "week_reset": 1798228800,
+  "steps": [
+    {
+      "at": "2026-12-18T20:32:26-07:00",
+      "round": 0,
+      "step": "baseline",
+      "outcome": "ok",
+      "seconds": 184.4
+    },
+    {
+      "at": "2026-12-18T20:35:30-07:00",
+      "round": 1,
+      "step": "plan",
+      "outcome": "ok",
+      "seconds": 102.8
+    },
+    {
+      "at": "2026-12-18T20:37:13-07:00",
+      "round": 1,
+      "step": "implement",
+      "outcome": "ok",
+      "seconds": 105.5
+    },
+    {
+      "at": "2026-12-18T20:38:59-07:00",
+      "round": 1,
+      "step": "run",
+      "outcome": "ok",
+      "seconds": 834.4
+    },
+    {
+      "at": "2026-12-18T20:52:56-07:00",
+      "round": 2,
+      "step": "plan",
+      "outcome": "ok",
+      "seconds": 228.6
+    },
+    {
+      "at": "2026-12-18T20:56:45-07:00",
+      "round": 2,
+      "step": "implement",
+      "outcome": "ok",
+      "seconds": 139.1
+    },
+    {
+      "at": "2026-12-18T20:59:04-07:00",
+      "round": 2,
+      "step": "run",
+      "outcome": "ok",
+      "seconds": 358.8
+    },
+    {
+      "at": "2026-12-18T21:05:03-07:00",
+      "round": 3,
+      "step": "plan",
+      "outcome": "ok",
+      "seconds": 327.1
+    },
+    {
+      "at": "2026-12-18T21:10:30-07:00",
+      "round": 3,
+      "step": "implement",
+      "outcome": "ok",
+      "seconds": 131.4
+    },
+    {
+      "at": "2026-12-18T21:12:41-07:00",
+      "round": 3,
+      "step": "run",
+      "outcome": "ok",
+      "seconds": 248.9
+    },
+    {
+      "at": "2026-12-18T21:16:50-07:00",
+      "round": 4,
+      "step": "plan",
+      "outcome": "ok",
+      "seconds": 240.4
+    },
+    {
+      "at": "2026-12-18T21:20:51-07:00",
+      "round": 4,
+      "step": "implement",
+      "outcome": "ok",
+      "seconds": 270.1
+    },
+    {
+      "at": "2026-12-18T21:25:21-07:00",
+      "round": 4,
+      "step": "run",
+      "outcome": "ok",
+      "seconds": 102.1
+    },
+    {
+      "at": "2026-12-18T21:27:03-07:00",
+      "round": 5,
+      "step": "plan",
+      "outcome": "ok",
+      "seconds": 142.3
+    },
+    {
+      "at": "2026-12-18T22:01:29-07:00",
+      "round": 5,
+      "step": "implement",
+      "outcome": "ok",
+      "seconds": 268.1
+    },
+    {
+      "at": "2026-12-18T22:05:57-07:00",
+      "round": 5,
+      "step": "run",
+      "outcome": "ok",
+      "seconds": 82.7
+    },
+    {
+      "at": "2026-12-19T00:21:26-07:00",
+      "round": 6,
+      "step": "plan",
+      "outcome": "ok",
+      "seconds": 192.7
+    },
+    {
+      "at": "2026-12-19T01:21:13-07:00",
+      "round": 6,
+      "step": "implement",
+      "outcome": "ok",
+      "seconds": 140.1
+    },
+    {
+      "at": "2026-12-19T01:23:33-07:00",
+      "round": 6,
+      "step": "run",
+      "outcome": "ok",
+      "seconds": 19.1
+    },
+    {
+      "at": "2026-12-19T01:23:52-07:00",
+      "round": 7,
+      "step": "plan",
+      "outcome": "ok",
+      "seconds": 219.3
+    },
+    {
+      "at": "2026-12-19T01:27:31-07:00",
+      "round": 7,
+      "step": "implement",
+      "outcome": "ok",
+      "seconds": 306.2
+    },
+    {
+      "at": "2026-12-19T01:32:38-07:00",
+      "round": 7,
+      "step": "run",
+      "outcome": "failed: Command '['uv', 'run', 'python', '-m', 'lab.ontology.split_orders', '--config', '/media/nfs/projects/parhelion/amoeba-ag",
+      "seconds": 3600.0
+    },
+    {
+      "at": "2026-12-19T02:32:38-07:00",
+      "round": 7,
+      "step": "run",
+      "outcome": "ok",
+      "seconds": 1659.8
+    },
+    {
+      "at": "2026-12-19T03:00:21-07:00",
+      "round": 8,
+      "step": "plan",
+      "outcome": "ok",
+      "seconds": 290.4
+    },
+    {
+      "at": "2026-12-19T03:05:12-07:00",
+      "round": 8,
+      "step": "implement",
+      "outcome": "ok",
+      "seconds": 162.8
+    },
+    {
+      "at": "2026-12-19T03:07:55-07:00",
+      "round": 8,
+      "step": "run",
+      "outcome": "ok",
+      "seconds": 1051.2
+    },
+    {
+      "at": "2026-12-19T03:25:29-07:00",
+      "round": 9,
+      "step": "plan",
+      "outcome": "ok",
+      "seconds": 198.7
+    },
+    {
+      "at": "2026-12-19T03:28:48-07:00",
+      "round": 9,
+      "step": "implement",
+      "outcome": "ok",
+      "seconds": 177.2
+    },
+    {
+      "at": "2026-12-19T03:31:45-07:00",
+      "round": 9,
+      "step": "run",
+      "outcome": "ok",
+      "seconds": 98.8
+    },
+    {
+      "at": "2026-12-19T03:33:24-07:00",
+      "round": 10,
+      "step": "plan",
+      "outcome": "ok",
+      "seconds": 211.1
+    },
+    {
+      "at": "2026-12-19T03:36:55-07:00",
+      "round": 10,
+      "step": "implement",
+      "outcome": "ok",
+      "seconds": 150.7
+    },
+    {
+      "at": "2026-12-19T03:39:26-07:00",
+      "round": 10,
+      "step": "run",
+      "outcome": "halted",
+      "seconds": 22.2
+    }
+  ]
+}
