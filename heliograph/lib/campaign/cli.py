@@ -1,0 +1,105 @@
+"""campaign CLI: pull | approve | run | tick | report | status | pause | resume | stop"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+from . import config, report, store
+from .decisions import DecisionLog, iso
+from .driver import run_campaign
+from .handlers import REGISTRY
+from .handlers.build import default_br
+from .pull import pull
+from .tick import tick
+
+
+def meta_repo_path() -> Path:
+    if os.environ.get("HELIOGRAPH_META_REPO"):
+        return Path(os.environ["HELIOGRAPH_META_REPO"]).resolve()
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import project  # heliograph/lib/project.py
+    root = project.project_root()
+    if not root:
+        raise SystemExit("campaign: not inside a git repo; run from the project root or set HELIOGRAPH_META_REPO")
+    return Path(root)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="campaign")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("pull", help="draft the next campaign from ready epics")
+    p.add_argument("--dry-run", action="store_true", help="print the draft without saving it")
+    p = sub.add_parser("approve", help="freeze and approve a draft campaign")
+    p.add_argument("id")
+    p.add_argument("--by", default=os.environ.get("USER", "owner"))
+    p = sub.add_parser("run", help="run an approved campaign in the foreground")
+    p.add_argument("id")
+    p.add_argument("--dry-run", action="store_true", help="handlers validate and plan only")
+    sub.add_parser("tick", help="one idempotent step for cron: start, continue, draft, report")
+    sub.add_parser("report", help="write the digest now")
+    p = sub.add_parser("status")
+    p.add_argument("--json", action="store_true")
+    for name in ("pause", "resume", "stop"):
+        p = sub.add_parser(name)
+        p.add_argument("id")
+    a = ap.parse_args(argv)
+
+    meta = meta_repo_path()
+    cfg = config.load(meta)
+    root = config.campaigns_root(meta, cfg)
+    br = default_br(meta)
+    now = time.time()
+
+    if a.cmd == "pull":
+        camp = pull(root, cfg, br, now, save=not a.dry_run)
+        print(json.dumps(camp, indent=2) if camp else "nothing ready to pull")
+    elif a.cmd == "approve":
+        cdir = root / a.id
+        store.approve(cdir, a.by, iso(now))
+        DecisionLog(cdir).decision("approve", f"{a.id} approved by {a.by}", "manual approval")
+        print(f"approved {a.id}")
+    elif a.cmd == "run":
+        st = run_campaign(root / a.id, meta, cfg, br, REGISTRY, dry_run=a.dry_run)
+        print(f"{a.id}: {st['status']}")
+    elif a.cmd == "tick":
+        try:
+            for n in tick(meta, cfg, br, now):
+                print(n)
+        except store.Busy:
+            print("another tick is running")
+    elif a.cmd == "report":
+        root.mkdir(parents=True, exist_ok=True)
+        text = report.build_digest(root, now - cfg["report"]["every_h"] * 3600, now, br)
+        path = report.write_digest(root, text, now)
+        report.notify(cfg["report"].get("notify_cmd"), path, text)
+        print(path)
+    elif a.cmd == "status":
+        rows = []
+        for cid in store.list_ids(root):
+            st = store.load_state(root / cid)
+            camp = store.load_campaign(root / cid)
+            rows.append({"id": cid, "status": st["status"], "items": {i["epic"]: st["items"].get(i["epic"], {}).get("status", "pending")
+                                                                      for i in camp["items"]}})
+        if a.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            for r in rows:
+                print(f"{r['id']}  {r['status']}")
+                for e, s in r["items"].items():
+                    print(f"    {e}  {s}")
+            if not rows:
+                print("no campaigns")
+    else:  # pause / resume / stop: control files
+        cdir = root / a.id
+        flag = {"pause": "PAUSE", "stop": "STOP"}.get(a.cmd)
+        if flag:
+            (cdir / flag).write_text(iso(now))
+        else:
+            for f in ("PAUSE", "STOP"):
+                (cdir / f).unlink(missing_ok=True)
+        print(f"{a.cmd}: {a.id}")
+    return 0
