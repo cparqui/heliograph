@@ -1,0 +1,7 @@
+# <project>/.heliograph/channels.yaml
+channel: telegram
+owner: tai                  # br assignee whose open gates are sent
+allowed_chats: [123456789]  # numeric chat ids; everything else is ignored
+token_env: HELIOGRAPH_TELEGRAM_TOKEN   # optional: env var name
+# token_file: ~/.config/heliograph/telegram.token   # chmod 600
+# campaigns_dir: campaigns
