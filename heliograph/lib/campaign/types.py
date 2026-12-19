@@ -1,0 +1,25 @@
+from __future__ import annotations
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Literal
+
+@dataclass
+class Ctx:
+    meta_repo: Path                      # parhelion root (where .beads and dispatch.sh's meta-repo live)
+    campaign_id: str
+    campaign_dir: Path                   # contains PAUSE / STOP files, decisions.jsonl
+    budget: dict[str, Any] = field(default_factory=dict)
+    dry_run: bool = False
+    br: Callable[..., Any] | None = None        # injectable: br(*args, json=True) -> parsed output
+    dispatch: Callable[..., Any] | None = None  # injectable: dispatch(task_id, action=None, dry_run=False) -> dict
+    log: Callable[[str, dict], None] = lambda event, data: None  # decision/event logger
+    sleep: Callable[[float], None] | None = None  # injectable for tests
+    now: Callable[[], float] | None = None
+
+@dataclass
+class Result:
+    status: Literal["done", "parked", "failed"]
+    summary: str
+    reason: str | None = None            # why parked/failed
+    artifacts: list[str] = field(default_factory=list)  # PR/branch/gate ids, log paths
+    cost: dict[str, Any] = field(default_factory=dict)  # e.g. {"dispatches": 3, "wall_s": 5400}
