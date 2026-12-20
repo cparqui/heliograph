@@ -549,6 +549,11 @@ class _Build:
         if self.epic.get("status") == "closed":
             raise _Exit(Result("done", f"epic {self.epic_id} already closed", None, [], self.cost()))
         eng, integ = self.engineer_tasks(), self.integrator_tasks()
+        if not eng:      # an umbrella epic: no engineer task of its own, only child epics (see handlers/plan.py)
+            from . import plan as plan_stage
+            umbrella = plan_stage.umbrella_result(self.br, self.epic, self.pm)
+            if umbrella:
+                raise _Exit(umbrella)
         unassigned = [t["id"] for t in self.leaf_tasks() if not self.role(t)
                       and t.get("status") not in SKIP_STATUSES]
         if not self.leaf_tasks():
