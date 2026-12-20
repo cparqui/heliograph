@@ -230,7 +230,7 @@ def test_commands(tmp_path):
     b.handle(Reply("text", "/gates", "42"))            # forced resend
     assert len(outbox(tmp_path)) == 2
     b.handle(Reply("text", "/status", "42"))
-    assert runs == [["campaign", "status", "--json"]] and "c1  running" in outbox(tmp_path)[-1]["text"]
+    assert outbox(tmp_path)[-1]["text"] == "No campaign running."      # /status reads campaigns/ (see test_status.py)
     b.handle(Reply("text", "/pause c1", "42"))
     assert (tmp_path / "campaigns" / "c1" / "PAUSE").exists()
     b.handle(Reply("text", "/pause ../etc", "42"))

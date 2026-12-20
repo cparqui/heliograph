@@ -95,3 +95,30 @@ is re-checked on press via `gh pr view N --json state`; if `gh` is unavailable i
 `Approve campaign` then `Start campaign` (detached `campaign run`, log in `<campaign>/run.log`), running `Status`/`Pause`,
 paused `Resume`, parked `Retry next campaign`. After a press the message is edited to show the outcome and next step.
 Buttons never merge, push or delete, and no message contains the bot token.
+
+## Plain-language status (`describe.py`)
+
+`/status` (and the campaign's Status button) reads `campaigns/` directly and never prints beads ids in the body:
+
+- A campaign that is running, waiting on gates, paused, or halted "awaiting human" is shown **alone**: a headline
+  (`Amoeba campaign, 20 Dec 16:05: running 3h20m, 2 of 4 done, waiting on you for 2 approvals`), then one line per
+  item (`E3: Round runner: running round 6 of 10`), and a final `(c-...)` suffix.
+- Otherwise: `No campaign running.` and the last 3 campaigns as one short paragraph each (when it ended, items
+  finished/stopped, the one thing that needs you).
+- Campaigns are named by initiative + start time. `Bridge(now=...)` injects the clock for tests.
+
+`describe.describe_item(item, beads_lookup)` returns `"<title>: <what it is doing now>"` and is meant to be reused by the
+watcher's PARKED / FAILED / DONE messages (the watcher, `campaigns/notify_watch.py`, lives outside this repo):
+
+```python
+from channels.describe import describe_item, failure_text
+line = describe_item({**node, **state["items"][node_id]}, lambda i: issue_dict_or_None(i))
+```
+
+- `item` is the campaign node (`id`, `kind`, `stage`, `epic`, `title`, `roadmap`) merged with its state record
+  (`status`, `reason`, `awaiting`, optional `round`/`max_rounds`/`worker`/`blocked_by`). Stage suffixes `#plan`,
+  `#plan-gate`, `#charter`, `#charter-gate` map to `plan being drafted by <worker>`, `waiting for your approval of the
+  plan`, `drafting its charter`, `waiting for your approval of the charter`.
+- `beads_lookup(id) -> {"title", "labels"} | None` supplies the epic title and its `roadmap:<id>` label; a lookup that
+  raises is treated as unknown.
+- `failure_text(reason, log_path)` gives the last exception line plus `details: <log path>`; a traceback is never sent.
