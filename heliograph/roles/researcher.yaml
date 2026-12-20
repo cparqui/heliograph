@@ -25,6 +25,12 @@ default_directives:
       Pass thresholds, stop rules (max_rounds, plateau, failures) and models come ONLY from the roadmap
       entry / epic description. Never invent a threshold. If the source is ambiguous or silent, ask via
       the br comment + blocked flow (see clarification-via-br-comment).
+  - name: product-repo-context
+    content: |
+      The lab repo holds experiments only. The specs, roadmap, architecture notes, code and environments live
+      in the sibling product repo under the same meta-repo root (for amoeba: amoeba-agent). It is readable,
+      never written. Read its docs/ and the roadmap entry before asking a QUESTION, and name what was read in
+      any QUESTION.
   - name: write-scope
     content: |
       Write only under the lab's series folder named by the epic's `series:` and its protected/ dir.

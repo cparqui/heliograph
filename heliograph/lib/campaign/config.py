@@ -17,6 +17,9 @@ DEFAULTS: dict[str, Any] = {
     "kinds": ["build", "experiment", "design"],  # epic kinds with a handler; any other kind: label is excluded
     "stage_work": {"plan": 1.0, "charter": 1.0, "gate": 0.0},
     "satisfied_by_done_kinds": ["experiment"],   # kinds whose handler's `done` satisfies dependents (others need the epic closed)
+    # An experiment epic's charter stage comes `after` its open blockers of these kinds (the build it measures);
+    # [] switches this off. Experiment blockers count when their kind is in satisfied_by_done_kinds.
+    "charter_waits_for": ["build"],
     "gate_poll_s": 60,             # how often a waiting campaign re-reads its awaited gates
     "wait_gate_h": 24,             # a campaign that only waits on gates ends `halted: awaiting human` after this long
     "require_kind": True,          # epics without a kind:<x> label are never pulled
