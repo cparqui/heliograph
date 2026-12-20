@@ -57,13 +57,27 @@ def roadmap_of(item: dict, issue: dict) -> str | None:
     return item.get("roadmap") or None
 
 
+def norm_rm(rm: str) -> str:
+    """Roadmap ids read 'A0.3', but the beads label may say 'A0-3': one spelling, dots."""
+    return re.sub(r"(?<=\d)-(?=\d)", ".", rm.strip())
+
+
+def roadmap_id(item: dict, issue: dict | None = None) -> str | None:
+    rm = roadmap_of(item, issue or {})
+    return norm_rm(rm) if rm else None
+
+
+def _has_id(title: str, rm: str) -> bool:
+    return bool(re.match(rf"\s*[\[(]?{re.escape(rm)}(?![\w.])", title, re.I)) or rm.lower() in title.lower()
+
+
 def item_title(item: dict, beads_lookup: Lookup | None = None) -> str:
     """The epic's title (from beads, else the node title), prefixed with its roadmap id: 'E3: Charter drafting'."""
     epic = item.get("epic") or split_id(str(item.get("id", "")))[0]
     issue = _lookup(beads_lookup, epic)
     title = clean_title(issue.get("title") or item.get("title") or epic)
-    rm = roadmap_of(item, issue)
-    if rm and rm.lower() not in title.lower():
+    rm = roadmap_id(item, issue)
+    if rm and not _has_id(title, rm):
         title = f"{rm}: {title}"
     return title
 
@@ -108,6 +122,8 @@ def describe_words(item: dict, beads_lookup: Lookup | None = None) -> str:
     is_gate = kind == "gate" or str(item.get("id", "")).endswith("-gate")
     what = STAGE_WORDS.get(stage or "", "it")
 
+    if status == "done" and stage in ("plan", "charter") and not is_gate:
+        return f"{stage} drafted, not the same as built"
     if status == "done":
         return "done" if not (item.get("awaiting") and kind not in ("gate",) and not item.get("stage")) else "done, waiting for you to approve it"
     if status in ("parked", "failed"):
@@ -190,10 +206,97 @@ def _views(camp: dict, st: dict) -> list[dict]:
     return [{**n, **(st.get("items") or {}).get(n.get("id") or n["epic"], {})} for n in camp.get("items") or []]
 
 
+def _epics(views: list[dict]) -> list[list[dict]]:
+    """Nodes grouped by epic, in campaign order."""
+    groups: dict[str, list[dict]] = {}
+    for v in views:
+        groups.setdefault(v.get("epic") or split_id(str(v.get("id", "")))[0], []).append(v)
+    return list(groups.values())
+
+
+def _stage_of(v: dict) -> str | None:
+    return (v.get("stage") or split_id(str(v.get("id", "")))[1] or "").replace("-gate", "") or None
+
+
+def _is_gate(v: dict) -> bool:
+    return v.get("kind") == "gate" or str(v.get("id", "")).endswith("-gate")
+
+
+def _parts(vs: list[dict]) -> tuple[str | None, dict | None, dict | None, dict | None]:
+    """(stage name, stage node, its gate node, the epic's own node) of one epic."""
+    main = next((v for v in vs if not _stage_of(v) and not _is_gate(v)), None)
+    for st in ("plan", "charter"):
+        n = next((v for v in vs if _stage_of(v) == st and not _is_gate(v)), None)
+        g = next((v for v in vs if _stage_of(v) == st and _is_gate(v)), None)
+        if n or g:
+            return st, n, g, main
+    return None, None, None, main
+
+
+def _status(v: dict | None) -> str:
+    return (v or {}).get("status") or "pending"
+
+
+def _epic_done(vs: list[dict]) -> bool:
+    st, n, g, main = _parts(vs)
+    if main:
+        return _status(main) == "done" and not (main.get("awaiting") and not st)
+    return bool(n) and _status(n) == "done" and (not g or _status(g) == "done")
+
+
+def _epic_stopped(vs: list[dict]) -> bool:
+    return any(_status(v) in ("parked", "failed") for v in vs)
+
+
 def _counts(views: list[dict]) -> tuple[int, int, int]:
-    """(done, stopped, total) over the real work items: stage nodes count, gate nodes do not."""
-    work = [v for v in views if v.get("kind") != "gate"]
-    return (sum(v.get("status") == "done" for v in work), sum(v.get("status") in ("parked", "failed") for v in work), len(work))
+    """(done, stopped, total) over epics: stage and gate nodes of one epic are one epic."""
+    eps = _epics(views)
+    return sum(_epic_done(e) for e in eps), sum(_epic_stopped(e) for e in eps), len(eps)
+
+
+def _epic_words(vs: list[dict]) -> str | None:
+    """The furthest stage the epic has reached, in words; None when nothing has started (it is waiting)."""
+    st, n, g, main = _parts(vs)
+    bad = next((v for v in vs if _status(v) in ("parked", "failed")), None)
+    if bad:
+        return describe_words(bad, None)
+    mk = (main or {}).get("kind")
+    if main and _status(main) == "done":
+        return "done"
+    if st and g and _status(g) == "done":
+        word = "experiment" if mk == "experiment" else "build"
+        ms = _status(main)
+        if ms == "in_progress":
+            rnd, mx = main.get("round"), main.get("max_rounds")
+            run = f"running round {rnd}" + (f" of {mx}" if mx else "") if (mk == "experiment" and rnd) else "running"
+            return f"{st} approved, {word} {run}" if run == "running" else f"{st} approved, {run}"
+        if ms == "paused":
+            return f"{st} approved, {word} paused"
+        return f"{st} approved, {word} not started yet" if main else f"{st} approved"
+    if st:
+        gs, ns = _status(g), _status(n)
+        if gs in ("waiting", "in_progress") or (g or {}).get("awaiting") or ns == "done" or (n or {}).get("awaiting"):
+            return f"{st} waiting for your approval"
+        if ns == "in_progress":
+            return f"{st} being drafted"
+        return None
+    ms = _status(main)
+    if ms == "in_progress":
+        rnd, mx = main.get("round"), main.get("max_rounds")
+        return (f"running round {rnd}" + (f" of {mx}" if mx else "")) if (mk == "experiment" and rnd) else \
+            "running" if mk == "experiment" else "being built" if mk == "build" else "in progress"
+    return "paused" if ms == "paused" else None
+
+
+def _epic_label(vs: list[dict], beads_lookup: Lookup | None) -> str:
+    _, _, _, main = _parts(vs)
+    return item_title(main or vs[0], beads_lookup)
+
+
+def _waiting_id(vs: list[dict], beads_lookup: Lookup | None) -> str:
+    v = vs[0]
+    rm = roadmap_id(v, _lookup(beads_lookup, v.get("epic") or split_id(str(v.get("id", "")))[0]))
+    return rm or _epic_label(vs, beads_lookup)
 
 
 def render_current(camp: dict, st: dict, beads_lookup: Lookup | None, now: float) -> str:
@@ -210,8 +313,15 @@ def render_current(camp: dict, st: dict, beads_lookup: Lookup | None, now: float
         head += f", {stopped} stopped"
     if asks:
         head += f", waiting on you for {asks} approval{'s' if asks != 1 else ''}"
-    lines = [head] + [f"- {describe_item(v, beads_lookup)}" for v in views
-                      if v.get("kind") != "gate" or v.get("status") in ("waiting", "in_progress", "parked", "failed")]
+    lines, waiting = [head], []
+    for vs in _epics(views):
+        words = _epic_words(vs)
+        if words is None:
+            waiting.append(_waiting_id(vs, beads_lookup))
+        else:
+            lines.append(f"- {_epic_label(vs, beads_lookup)}: {words}")
+    if waiting:
+        lines.append(f"- Waiting for earlier steps ({len(waiting)}): {', '.join(waiting)}")
     lines.append(f"({camp['id']})")
     return "\n".join(lines)
 

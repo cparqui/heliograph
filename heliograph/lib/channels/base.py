@@ -40,6 +40,10 @@ class Channel:
         """Send ``text`` (with optional buttons). ``ref`` = message to reply to. Returns the new message ref."""
         raise NotImplementedError
 
+    def send_document(self, filename: str, text: str, ref: str | None = None) -> str:
+        """Send ``text`` as a file called ``filename``. Default: a message (clipped)."""
+        return self.send(f"{filename}\n\n{text}", ref=ref)
+
     def poll(self) -> list[Reply]:
         raise NotImplementedError
 
@@ -73,6 +77,17 @@ class FileChannel(Channel):
             btn = "".join(f"\n  [{a.label}] {a.id}" for a in actions or [])
             sys.stdout.write(f"[{mid}] {clip(text)}{btn}\n")
             sys.stdout.flush()
+        return mid
+
+    def send_document(self, filename, text, ref=None):
+        self._n += 1
+        mid = f"f{self._n}"
+        rec = {"ref": mid, "document": filename, "text": text, "actions": [], "reply_to": ref}
+        if self.out:
+            with self.out.open("a") as f:
+                f.write(json.dumps(rec) + "\n")
+        else:
+            sys.stdout.write(f"[{mid}] (document {filename}, {len(text)} chars)\n")
         return mid
 
     def edit(self, ref, text, actions=None):

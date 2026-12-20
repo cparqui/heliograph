@@ -66,11 +66,11 @@ def test_running_campaign_shows_only_itself_without_ids(tmp_path):
     b, say = bridge(tmp_path)
     t = say()
     lines = t.splitlines()
-    assert lines[0] == "Amoeba campaign, 20 Dec 16:05: running 3h20m, 2 of 4 done, waiting on you for 2 approvals"
+    assert lines[0] == "Amoeba campaign, 20 Dec 16:05: running 3h20m, 1 of 4 done, waiting on you for 2 approvals"
     assert "E1: Phase 0 build: done" in t
-    assert "E2: Charter drafting: done" in t and "waiting for your approval of the charter" in t
+    assert "E2: Charter drafting: charter waiting for your approval" in t
     assert "E3: Round runner: running round 6 of 10" in t
-    assert "Late experiment: blocked until E1: Phase 0 build is done" in t
+    assert "Waiting for earlier steps (1): Late experiment" in t
     assert lines[-1] == "(c-20251220-1)"
     import re
     assert not re.search(r"pl-amoeba|c-2025120[01]-1\b(?!\))", "\n".join(lines[:-1])), t   # no ids in the body
@@ -134,3 +134,37 @@ def test_status_button_uses_same_wording(tmp_path):
     b, say = bridge(tmp_path)
     t = b._status("c-1")
     assert t.startswith("Amoeba campaign, 20 Dec 16:05: paused") and t.endswith("(c-1)")
+
+
+def test_collapsed_status_one_line_per_epic_and_waiting_group(tmp_path):
+    b = FakeBeads()
+    b.epic("pl-p0", "P0 Phase 0 build", ["initiative:amoeba-roadmap", "roadmap:P0"])
+    b.epic("pl-p1", "P1 Second build", ["initiative:amoeba-roadmap", "roadmap:P1"])
+    b.epic("pl-a3", "A0.3 Scoring cost versus generation cost", ["initiative:amoeba-roadmap", "roadmap:A0-3"])
+    b.epic("pl-a4", "A0.4 Judge drift", ["initiative:amoeba-roadmap", "roadmap:A0-4"])
+    b.epic("pl-w1", "Later one", ["initiative:amoeba-roadmap", "roadmap:A0-1"])
+    b.epic("pl-w2", "Later two", ["initiative:amoeba-roadmap", "roadmap:A0-2"])
+    items = [node("pl-p0#plan", "plan", "plan", "pl-p0"), node("pl-p0#plan-gate", "gate", "plan", "pl-p0"), node("pl-p0", "build"),
+             node("pl-p1#plan", "plan", "plan", "pl-p1"), node("pl-p1#plan-gate", "gate", "plan", "pl-p1"), node("pl-p1", "build"),
+             node("pl-a3#charter", "charter", "charter", "pl-a3"), node("pl-a3#charter-gate", "gate", "charter", "pl-a3"),
+             node("pl-a3", "experiment"),
+             node("pl-a4#charter", "charter", "charter", "pl-a4"), node("pl-a4#charter-gate", "gate", "charter", "pl-a4"),
+             node("pl-a4", "experiment", round=2, max_rounds=5),
+             node("pl-w1", "experiment"), node("pl-w2#plan", "plan", "plan", "pl-w2"), node("pl-w2", "build")]
+    recs = {"pl-p0#plan": {"status": "done", "awaiting": "g1"}, "pl-p0#plan-gate": {"status": "waiting", "awaiting": "g1"},
+            "pl-p1#plan": {"status": "done"}, "pl-p1#plan-gate": {"status": "done"}, "pl-p1": {"status": "in_progress"},
+            "pl-a3#charter": {"status": "in_progress"},
+            "pl-a4#charter": {"status": "done"}, "pl-a4#charter-gate": {"status": "done"},
+            "pl-a4": {"status": "in_progress", "round": 2, "max_rounds": 5}}
+    mk(tmp_path / "campaigns", "c-1", "waiting", items, recs, awaited=[{"gate": "g1", "node": "x"}])
+    _, say = bridge(tmp_path, br=b)
+    t = say()
+    lines = t.splitlines()
+    assert lines[0].endswith(", 0 of 6 done, waiting on you for 1 approval")           # epics, not nodes
+    assert "- P0 Phase 0 build: plan waiting for your approval" in lines
+    assert "- P1 Second build: plan approved, build running" in lines
+    assert "- A0.3 Scoring cost versus generation cost: charter being drafted" in lines
+    assert "- A0.4 Judge drift: charter approved, running round 2 of 5" in lines
+    assert lines[-2] == "- Waiting for earlier steps (2): A0.1, A0.2"
+    assert "A0-3" not in t and "A0.3: A0.3" not in t and "done" not in "\n".join(lines[1:-2])
+    assert len(lines) == 1 + 4 + 1 + 1                                                 # head, 4 epics, waiting, id

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from campaign import guide, store as cstore
-from . import describe
+from . import describe, view
 from .base import Action, Channel, Reply
 
 log = logging.getLogger("channels.bridge")
@@ -21,6 +21,7 @@ MAX_CB = 64
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 HELP = ("/todo - everything waiting on you, with numbered steps and buttons\n"
         "/gates - list open gates assigned to you (with buttons)\n"
+        "/view <gate-id> - read what a gate is asking you to approve\n"
         "/status - campaign status\n"
         "/pause <campaign-id> - pause a campaign\n"
         "/help - this text\n"
@@ -81,7 +82,8 @@ class Bridge:
     def __init__(self, channel: Channel, br: Callable[..., Any], owner: str, state_path: str | Path,
                  campaigns_dir: str | Path | None = None, run: Callable[[list[str]], str] | None = None,
                  actor: str = "channels", gh: Callable[[list[str]], str | None] | None = None,
-                 meta: str | Path | None = None, launch: Callable[[str], None] | None = None,
+                 meta: str | Path | None = None, lab_root: str | Path | None = None,
+                 git: view.GitFn | None = None, launch: Callable[[str], None] | None = None,
                  retry_parked: Callable[[], bool] | None = None, now: Callable[[], float] = time.time,
                  *, initiatives: list[str] | tuple[str, ...]):
         if not initiatives:
@@ -90,6 +92,8 @@ class Bridge:
         self.ch, self.br, self.owner, self.actor = channel, br, owner, actor
         self.now = now
         self.gh = gh or guide.default_gh
+        self.git = git or view.default_git
+        self._lab_root_arg = Path(lab_root) if lab_root else None
         self.meta = Path(meta) if meta else (Path(campaigns_dir).parent if campaigns_dir else Path("."))
         self._launch = launch or self._default_launch
         self._retry_parked = retry_parked or self._cfg_retry_parked
@@ -159,6 +163,30 @@ class Bridge:
     def _cb(self, gid: str, verb: str, h: str) -> str:
         return f"g:{gid}:{verb}:{h}"
 
+    @staticmethod
+    def _gate_kind(g: dict) -> str | None:
+        labels = g.get("labels") or []
+        for kind, lab in (("plan", "gate:plan"), ("charter", "gate:charter"), ("build", "gate:build-to-deploy")):
+            if lab in labels:
+                return kind
+        return "build" if "build-to-deploy" in (g.get("title") or "") else None
+
+    def _lab_root(self) -> Path:
+        """Lab repo: explicit arg, else `lab_root` in a campaign budget (newest first), else $HELIOGRAPH_LAB_ROOT / sibling."""
+        if self._lab_root_arg:
+            return self._lab_root_arg
+        root = self._root()
+        for cid in sorted(cstore.list_ids(root) if root.is_dir() else [], reverse=True):
+            try:
+                camp = cstore.load_campaign(root / cid)
+            except Exception:  # noqa: BLE001
+                continue
+            for b in [camp.get("budget")] + [i.get("budget") for i in camp.get("items") or []]:
+                if isinstance(b, dict) and b.get("lab_root"):
+                    return Path(str(b["lab_root"])).expanduser()
+        from experiment.driver import resolve_lab_root
+        return resolve_lab_root(None, self.meta)
+
     def _gate_item(self, g: dict) -> guide.Item:
         return guide.gate_item(g, self.meta, self.owner, self.gh)
 
@@ -166,6 +194,9 @@ class Bridge:
         """Message text + buttons for a gate: Approve only once its PR is merged (or when that cannot be checked)."""
         gid, ex = g["id"], it.extra
         text = f"Gate {gid}\n{g.get('title', '')}\n\n" + guide.render_item(it, steps_only=True)
+        kind = self._gate_kind(g)
+        if kind in ("plan", "charter"):
+            text += "\n\nTap View to read it before you approve."
         acts: list[Action] = []
         approve = Action(self._cb(gid, "a", h), "Approve")
         if ex.get("pr"):
@@ -180,6 +211,8 @@ class Bridge:
         else:
             acts.append(approve)
         acts.append(Action(self._cb(gid, "r", h), "Revise"))
+        if kind in ("plan", "charter"):
+            acts.append(Action(self._cb(gid, "view", h), "View"))
         return text, acts
 
     def _send_gate(self, g: dict) -> None:
@@ -226,14 +259,55 @@ class Bridge:
         self.ch.send("This gate changed, see the new message.", ref=r.ref)
 
     def _action(self, r: Reply) -> None:
-        m = re.fullmatch(r"g:(.+):([A-Za-z]):([0-9a-f]{8})", r.payload)
+        m = re.fullmatch(r"g:(.+):([A-Za-z]+):([0-9a-f]{8})", r.payload)
         if not m:
             self.ch.ack(r, "unknown action")
             return
         gid, verb, h = m.groups()
+        if verb == "view":
+            return self._view_action(r, gid, h)
         if verb in ("a", "r", "c"):
             return self._gate_action(r, gid, verb, h)
         return self._item_action(r, gid, verb, h)
+
+    def _view_action(self, r: Reply, gid: str, h: str) -> None:
+        g = self._get(gid, scoped=False)
+        if g and not in_scope(g, self.initiatives):
+            self.ch.ack(r, "not a campaign gate")
+            self.ch.send("not a campaign gate", ref=r.ref)
+            return
+        if not g or g.get("status") != "open" or gate_hash(g) != h:
+            return self._stale(r)
+        self.ch.ack(r, "sending")
+        self._send_view(g, r.ref)
+
+    def _send_view(self, g: dict, ref: str | None) -> None:
+        kind = self._gate_kind(g)
+        try:
+            if kind == "plan":
+                docs = view.plan_view(g, self.meta)
+            elif kind == "charter":
+                docs = view.charter_view(g, self._lab_root(), self.git)
+            elif kind == "build":
+                ex = self._gate_item(g).extra
+                if not ex.get("pr"):
+                    raise view.ViewError("No PR is recorded on this gate, so there is nothing to show.")
+                t = ""
+                try:
+                    t = str((_json.loads(self.gh(["pr", "view", str(ex["pr"]), "--json", "title", "-R", ex["pr_repo"]]) or "{}") or {}).get("title") or "")
+                except (ValueError, AttributeError):
+                    pass
+                title = f"PR #{ex['pr']}" + (f": {t}" if t else "")
+                docs = [view.Doc("pr.txt", f"{title}\n{ex['pr_url']}")]
+            else:
+                raise view.ViewError("This gate has no deliverable to show; read it with: br show " + g["id"])
+        except view.ViewError as e:
+            self.ch.send(str(e), ref=ref)
+            return
+        except OSError as e:
+            self.ch.send(f"Could not read the deliverable ({type(e).__name__}).", ref=ref)
+            return
+        view.deliver(self.ch, docs, ref)
 
     def _gate_action(self, r: Reply, gid: str, verb: str, h: str) -> None:
         g = self._get(gid, scoped=False)
@@ -409,6 +483,15 @@ class Bridge:
             self.ch.send(HELP)
         elif cmd == "/todo":
             self.todo()
+        elif cmd == "/view":
+            if not arg or not ID_RE.match(arg):
+                self.ch.send("usage: /view <gate-id>")
+            else:
+                g = self._get(arg)
+                if not g or g.get("status") != "open":
+                    self.ch.send(f"No open gate {arg}.")
+                else:
+                    self._send_view(g, r.ref)
         elif cmd == "/gates":
             if not self.push_gates(force=True):
                 self.ch.send("No open gates.")
