@@ -116,6 +116,8 @@ class World:
             for tok in a[2:]:
                 if tok.startswith("--design="):
                     self.issues[a[1]]["design"] = tok[len("--design="):]
+            if "--assignee" in a:
+                self.issues[a[1]]["assignee"] = a[a.index("--assignee") + 1]
             if "--status" in a:
                 self.issues[a[1]]["status"] = a[a.index("--status") + 1]
             labels = self.issues[a[1]]["labels"]

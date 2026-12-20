@@ -69,6 +69,51 @@ def approve(br: Callable[..., Any], epic_id: str, actor: str | None = None) -> N
     br(*args, json=False)
 
 
+def identities_with(meta_repo: Path, role: str) -> list[str]:
+    """Identities under .claude/agents/ whose roles.yaml holds `role`, sorted by name."""
+    root = Path(meta_repo) / ".claude" / "agents"
+    return [d.name for d in sorted(root.iterdir()) if d.is_dir() and role in _roles_of(Path(meta_repo), d.name)] \
+        if root.is_dir() else []
+
+
+def assign_children(br: Callable[..., Any], meta_repo: Path, epic_id: str, known: list[dict] | None = None,
+                    actor: str | None = None, log: Callable[..., Any] | None = None) -> list[tuple[str, str, str]]:
+    """Give every unassigned role:engineer / role:integrator task of the child epics an identity holding that role.
+
+    Engineers go round-robin across all children (sibling epics get different identities while more than one
+    exists); integrators likewise but may repeat. Assigned and closed tasks are untouched, so it is idempotent.
+    Returns [(task, role, identity)] for the assignments made.
+    """
+    pools = {r: identities_with(meta_repo, r) for r in ("engineer", "integrator")}
+    nxt = {"engineer": 0, "integrator": 0}
+    done: list[tuple[str, str, str]] = []
+    for kid in child_epics(br, epic_id, known):
+        if kid.get("status") == "closed":
+            continue
+        ids = [d["id"] for d in kid.get("dependents") or [] if d.get("dependency_type") == "parent-child"]
+        for tid in sorted(ids, key=_natkey):
+            t = _one(br("show", tid))
+            if not t or t.get("status") == "closed" or t.get("issue_type") in ("gate", "epic") or t.get("assignee"):
+                continue
+            labels = t.get("labels") or []
+            for role in ("engineer", "integrator"):
+                if f"role:{role}" not in labels:
+                    continue
+                pool = pools[role]
+                if not pool:
+                    if log:
+                        log("assign_skipped", task=tid, role=role, reason=f"no identity holds {role}")
+                    break
+                who = pool[nxt[role] % len(pool)]
+                nxt[role] += 1
+                br("update", tid, "--assignee", who, *(["--actor", actor] if actor else []), json=False)
+                done.append((tid, role, who))
+                if log:
+                    log("task_assigned", task=tid, child=kid["id"], role=role, identity=who)
+                break
+    return done
+
+
 def close_umbrella(br: Callable[..., Any], epic_id: str, actor: str | None = None) -> None:
     args = ["close", epic_id, "--reason", "all child epics closed"] + (["--actor", actor] if actor else [])
     try:
@@ -144,6 +189,9 @@ class _Plan(_Build):
                   f"plan calls for it), a `repo:` label, and the label `{plan_label(self.epic_id)}`. Each child gets exactly one engineer "
                   "task and one integrator task (heliograph allows one engineer task per epic: split work into epics), each with a "
                   "`--design=` definition of done. Order children with `br dep add`. Put a ```campaign``` cost block in each child's description.",
+                  "Child tasks may be left unassigned: when the owner approves the plan the handler assigns each "
+                  "role:engineer task an engineer identity and each role:integrator task an integrator identity "
+                  "(label them `role:engineer` / `role:integrator`; do not guess identities).",
                   "3. Ask load-bearing questions as `QUESTION:` comments and set the task blocked.",
                   f"4. When done: `br update <task> --status ready_for_merge`. The handler then files {PLAN_GATE} for the owner."]
         return "\n".join(parts)
@@ -229,6 +277,8 @@ class _Plan(_Build):
                 if state == "open":
                     raise self.awaiting(g["id"])
                 if state == "approved":
+                    # before approve(): a crash in between leaves needs:plan on, so the next run repeats this (idempotent)
+                    assign_children(self.br, self.ctx.meta_repo, self.epic_id, list(self.tasks.values()), self.pm, self.log)
                     approve(self.br, self.epic_id, self.pm)
                     self.log("plan_approved", gate=g["id"])
                     return Result("done", f"plan of {self.epic_id} approved ({g['id']})", None, [f"gate:{g['id']}"], self.cost())

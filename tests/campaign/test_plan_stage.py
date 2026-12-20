@@ -266,3 +266,47 @@ def test_fake_br_rejects_unknown_and_bare_design_flags(tmp_path):
         w.br("update", "E1", "--design", "d")
     w.br("update", "E1", "--design=-starts with dash", "--actor", "pm", json=False)
     assert w.issues["E1"]["design"] == "-starts with dash"
+
+
+# ---- child task assignment on approval -------------------------------------------------------
+def kid_tasks(w, kid, eng_assignee=None):
+    w.add(f"{kid}.1", "task", assignee=eng_assignee, parent=kid, labels=["role:engineer"])
+    w.add(f"{kid}.2", "task", parent=kid, labels=["role:integrator"])
+
+
+def test_approval_assigns_unassigned_child_tasks_round_robin(tmp_path):
+    w = setup(tmp_path)
+    run(w)
+    kid_tasks(w, "C1")
+    kid_tasks(w, "C2")
+    w.add("C2.3", "task", assignee="zed", parent="C2", labels=["role:engineer"])   # already assigned: untouched
+    (g,) = gates(w)
+    g.update(status="closed", close_reason="approved: ship it")
+    run(w)
+    assert (w.issues["C1.1"]["assignee"], w.issues["C2.1"]["assignee"]) == ("ann", "bob")
+    assert w.issues["C1.2"]["assignee"] == w.issues["C2.2"]["assignee"] == "ivy"
+    assert w.issues["C2.3"]["assignee"] == "zed"
+    ev = [d for e, d in w.logs if e == "task_assigned"]
+    assert {(d["task"], d["identity"]) for d in ev} == {("C1.1", "ann"), ("C2.1", "bob"), ("C1.2", "ivy"), ("C2.2", "ivy")}
+
+
+def test_assignment_is_idempotent(tmp_path):
+    w = setup(tmp_path)
+    run(w)
+    kid_tasks(w, "C1")
+    kid_tasks(w, "C2", eng_assignee="bob")
+    (g,) = gates(w)
+    g.update(status="closed", close_reason="approved: ok")
+    run(w)
+    snap = {k: v["assignee"] for k, v in w.issues.items()}
+    assert snap["C1.1"] == "ann" and snap["C2.1"] == "bob"
+    assert h.assign_children(w.br, w.meta, "E1") == []
+    run(w)
+    assert {k: v["assignee"] for k, v in w.issues.items()} == snap
+
+
+def test_architect_task_says_children_may_be_unassigned(tmp_path):
+    w = setup(tmp_path)
+    run(w)
+    create = next(c for c in w.created if "role:architect" in c[c.index("--labels") + 1])
+    assert "may be left unassigned" in create[create.index("--description") + 1]
