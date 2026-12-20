@@ -7,6 +7,13 @@ still moving).
 
 ## [Unreleased]
 
+- campaign: parks carry a `kind` (transient | question | review | crash | other). Transient parks retry in the same
+  campaign with backoff (`retry.transient`, default 1/5/15 min, max 3), a handler crash retries once; the owner is
+  notified only when retries run out. A stopped item is no longer terminal: the running campaign resumes it on a
+  `retry` comment, an answer on the blocked task (question kind), or an assignee/label change; `drop` ends it and
+  blocks its dependents; a closed epic marks it `resolved`. A campaign ends `done` only when every item is done or
+  dropped, else `halted: awaiting human`. Channels: Retry / Drop / Answer buttons on stopped items.
+
 ## [0.1.1] — 2026-06-03
 
 Fixes the v0.1.0 bootstrap blocker found by B5 smoke (S1/S2): a clean

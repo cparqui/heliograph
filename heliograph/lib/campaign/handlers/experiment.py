@@ -187,7 +187,7 @@ def run_charter(epic_id: str, ctx: Ctx) -> Result:
     lab = xd.resolve_lab_root(cfg.get("lab_root"), ctx.meta_repo)
     series = xd.Series(lab, name, cfg.get("branch"))
     if not lab.is_dir():
-        return Result("parked", f"lab root not found: {lab}", reason=f"lab root not found: {lab}")
+        return Result("parked", f"lab root not found: {lab}", reason=f"lab root not found: {lab}", kind="transient")
     res = _Charter(epic_id, ctx, series, awaiting_ok=True).execute()
     if res is not None:
         return res

@@ -309,7 +309,7 @@ def test_blocker_parks_dependents_are_blocked_not_dispatched_not_counted(tmp_pat
     st = drive(cdir, b, rec, max_consecutive_failures=1)
     assert rec.ran == ["A", "D"]
     assert st["items"]["B"]["reason"] == "blocked-by A" and st["items"]["C"]["reason"] == "blocked-by B"
-    assert st["status"] == "done"
+    assert st["status"] == "halted" and store.awaiting_human(st)      # A is stopped, never hidden: the owner is awaited
 
 
 def test_failed_blocker_counts_once_dependents_do_not(tmp_path):
@@ -317,7 +317,8 @@ def test_failed_blocker_counts_once_dependents_do_not(tmp_path):
     items = [node("A", "build"), node("B", "build", ["A"]), node("C", "build", ["B"]), node("D", "build")]
     rec = Recorder({"A": Result("failed", "boom", reason="r")})
     st = drive(mk(tmp_path, items), b, rec, max_consecutive_failures=2)
-    assert rec.ran == ["A", "D"] and st["status"] == "done"      # blocked B, C are not failures
+    assert rec.ran[:2] == ["A", "D"] and "B" not in rec.ran
+    assert st["status"] == "halted" and store.awaiting_human(st)   # blocked B, C are not failures
 
 
 def test_build_blocker_at_gate_waits_until_the_epic_is_closed(tmp_path):

@@ -1,6 +1,8 @@
 """Run one approved campaign: each item's handler in order, results recorded to beads and the log."""
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 import traceback
 from pathlib import Path
@@ -147,10 +149,114 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
 
         def put(nid: str, rec: dict) -> None:
             old = st["items"].get(nid, {})
-            if old.get("revisions"):
-                rec.setdefault("revisions", old["revisions"])
+            for k in ("revisions", "attempts", "resumes"):
+                if old.get(k):
+                    rec.setdefault(k, old[k])
             st["items"][nid] = rec
             store.save_state(cdir, st)
+
+        retry_cfg = cfg.get("retry") or {}
+        poll_s = float(cfg.get("gate_poll_s", 60))
+        last_poll: list[float | None] = [None]
+
+        def retry_delay(kind: str, attempts: int) -> tuple[float, int] | None:
+            """(seconds to wait, max attempts) for the next automatic retry of a park of this kind, or None."""
+            pol = retry_cfg.get(kind) or {}
+            back = pol.get("backoff_min") or []
+            mx = int(pol.get("max", len(back)))
+            if not back or attempts >= mx:
+                return None
+            return float(back[min(attempts, len(back) - 1)]) * 60, mx
+
+        def n_comments(issue: str) -> int:
+            try:
+                return len(_one(br("show", issue)).get("comments") or [])
+            except Exception:  # noqa: BLE001
+                return 0
+
+        def epic_sig(epic: str) -> str:
+            """Fingerprint of what the owner can change by hand: assignee + labels of the epic and its tasks."""
+            try:
+                full = _one(br("show", epic))
+                parts: list[Any] = [full.get("assignee"), sorted(full.get("labels") or [])]
+                for d in full.get("dependents") or []:
+                    if d.get("dependency_type") == "parent-child":
+                        t = _one(br("show", d["id"]))
+                        parts.append([d["id"], t.get("assignee"), sorted(t.get("labels") or [])])
+                return hashlib.sha1(json.dumps(parts, default=str).encode()).hexdigest()[:12]
+            except Exception:  # noqa: BLE001
+                return ""
+
+        def task_of(rec: dict) -> str | None:
+            return next((a[5:] for a in rec.get("artifacts") or [] if a.startswith("task:")), None)
+
+        def baseline(n: dict, rec: dict) -> dict:
+            """What the owner has not yet acted on: comment counts and a fingerprint, taken once the item stopped."""
+            t = task_of(rec)
+            return {"epic": n_comments(n["epic"]), "task": n_comments(t) if t else 0, "sig": epic_sig(n["epic"])}
+
+        def word(text: str) -> str:
+            w = (text or "").strip().lower().split(None, 1)
+            return w[0].rstrip(":.!,") if w else ""
+
+        def owner_action(n: dict, rec: dict) -> tuple[str, str] | None:
+            """(what, detail) when the owner acted on a stopped item: resolved | drop | retry | answer | changed."""
+            if epic_closed(n["epic"]):
+                return "resolved", f"epic {n['epic']} closed"
+            seen = rec.get("seen")
+            if seen is None:                  # a stop recorded before this existed: start watching from now
+                rec["seen"] = baseline(n, rec)
+                put(store.nid(n), rec)
+                return None
+            def fresh(issue: str, skip: int) -> list[str]:
+                try:
+                    cs = _one(br("show", issue)).get("comments") or []
+                except Exception:  # noqa: BLE001
+                    return []
+                return [(c.get("text") or "") for c in cs[skip:] if isinstance(c, dict)
+                        and (c.get("author") or "") != actor and not (c.get("text") or "").startswith("campaign ")]
+            new = fresh(n["epic"], int(seen.get("epic", 0)))
+            if any(word(t) == "drop" for t in new):
+                return "drop", "owner asked to drop it"
+            if any(word(t) == "retry" for t in new):
+                return "retry", "retry marker on the epic"
+            t = task_of(rec)
+            if rec.get("kind") == "question" and t:
+                ans = fresh(t, int(seen.get("task", 0)))
+                if ans:
+                    return "answer", ans[-1][:200]
+            if seen.get("sig") and epic_sig(n["epic"]) != seen["sig"]:
+                return "changed", "epic or task assignee/labels changed"
+            return None
+
+        def poll_stopped() -> bool:
+            """Re-read stopped items: resume (or resolve / drop) the ones the owner acted on. True if any changed."""
+            changed_any = False
+            for n in nodes:
+                nid, rec = store.nid(n), rec_of(n)
+                if rec.get("status") not in store.STOPPED_ITEM:
+                    continue
+                act = owner_action(n, rec)
+                if not act:
+                    continue
+                what, detail = act
+                changed_any = True
+                if what == "resolved":
+                    put(nid, {"status": "resolved", "summary": f"epic {n['epic']} closed meanwhile", "finished": iso(now())})
+                    log.decision("item_resolved", f"{nid}: stopped, but epic {n['epic']} closed meanwhile; marked resolved", detail)
+                elif what == "drop":
+                    put(nid, {"status": "dropped", "summary": "dropped by the owner", "finished": iso(now())})
+                    log.decision("item_dropped", f"{nid}: dropped by the owner", detail)
+                    if not dry_run:
+                        _comment(br, n["epic"], actor, f"campaign {camp['id']}: {nid} dropped; dependents are blocked.")
+                else:
+                    log.decision("item_resumed", f"{nid}: owner acted ({what}); resuming in {camp['id']}", detail)
+                    st["items"][nid] = {"resumes": rec.get("resumes", 0) + 1}
+                    store.save_state(cdir, st)
+                st.pop("wait_since", None)
+                if isinstance(st.get("notified"), list) and f"stopped:{nid}" in st["notified"]:
+                    st["notified"].remove(f"stopped:{nid}")
+            return changed_any
 
         closed_cache: dict[str, bool] = {}
 
@@ -164,7 +270,7 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
 
         def satisfied(nid: str) -> bool:
             n, rec = by_id.get(nid), rec_of(nid)
-            if n is None or rec.get("status") != "done":
+            if n is None or rec.get("status") not in ("done", "resolved"):
                 return False
             if n["kind"] == "gate" or n.get("stage"):
                 return True          # an approved gate; a finished stage (its gate node waits for the human)
@@ -250,6 +356,9 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                 halted = ctl or "wall-clock cap reached"
                 break
             closed_cache.clear()
+            if last_poll[0] is None or now() - last_poll[0] >= poll_s:
+                last_poll[0] = now()
+                poll_stopped()
             for n in nodes:            # a done node at its gate may have been sent back for revision
                 if rec_of(n).get("status") == "done" and n["kind"] != "gate" and not n.get("stage") and rec_of(n).get("awaiting") \
                         and any(store.nid(n) in m["after"] for m in nodes):
@@ -257,18 +366,22 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
             for n in nodes:            # an umbrella epic that ran while its child epics were open: close it once they are
                 if rec_of(n).get("status") == "done" and any(a.startswith("child:") for a in rec_of(n).get("artifacts") or []):
                     satisfied(store.nid(n))
-            ready, live, changed = [], [], False
+            ready, live, changed, timers = [], [], False, []
             for n in nodes:
                 nid, rec = store.nid(n), rec_of(n)
-                if rec.get("status") in store.TERMINAL_ITEM:
+                if rec.get("status") in store.TERMINAL_ITEM or rec.get("status") in store.STOPPED_ITEM:
                     continue
-                dead = next((a for a in n["after"] if rec_of(a).get("status") in ("parked", "failed", "blocked")), None)
+                dead = next((a for a in n["after"] if rec_of(a).get("status") in ("parked", "failed", "blocked", "dropped")), None)
                 if dead:
-                    if rec.get("status") != "blocked" or rec.get("reason") != f"blocked-by {dead}":
-                        put(nid, {"status": "blocked", "summary": f"blocked-by {dead}", "reason": f"blocked-by {dead}"})
-                        log.decision("item_blocked", f"{nid}: blocked-by {dead}", "a node it depends on parked or failed")
+                    why = f"blocked-by {dead}" + (" (dropped by the owner)" if rec_of(dead).get("status") == "dropped" else "")
+                    if rec.get("status") != "blocked" or rec.get("reason") != why:
+                        put(nid, {"status": "blocked", "summary": why, "reason": why})
+                        log.decision("item_blocked", f"{nid}: {why}", "a node it depends on stopped or was dropped")
                     continue
                 live.append(n)
+                if rec.get("status") == "retry_wait" and now() < float(rec.get("retry_at", 0)):
+                    timers.append(float(rec["retry_at"]))
+                    continue
                 if all(satisfied(a) for a in n["after"]):
                     if n["kind"] == "gate":
                         out = eval_gate(n)
@@ -302,12 +415,23 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                     except UsageInterrupted as exc:
                         res = Result("parked", exc.reason, reason=exc.reason, retry=True)
                     except Exception as exc:  # noqa: BLE001
-                        res = Result("failed", f"handler crashed: {exc}", reason=traceback.format_exc(limit=3))
+                        res = Result("failed", f"handler crashed: {exc}", reason=traceback.format_exc(limit=3), kind="crash")
                 status = "paused" if res.retry and res.status == "parked" else res.status
                 rec = {"status": status, "summary": res.summary, "reason": res.reason,
                        "artifacts": res.artifacts, "cost": res.cost, "finished": iso(now())}
                 if res.awaiting and res.status == "done":
                     rec["awaiting"] = res.awaiting
+                if status in store.STOPPED_ITEM:
+                    rec["kind"] = res.kind or "other"
+                    attempts = int(rec_of(nid).get("attempts", 0))
+                    nxt = retry_delay(rec["kind"], attempts)
+                    if nxt is not None:       # transient / crash: try again in this campaign, quietly
+                        rec.update(status="retry_wait", attempts=attempts + 1, retry_at=now() + nxt[0])
+                        put(nid, rec)
+                        log.decision("item_retry", f"{nid}: {rec['kind']} {res.status} ({res.summary[:120]}); retry "
+                                     f"{attempts + 1}/{nxt[1]} in {nxt[0] / 60:g} min", res.reason or "", evidence=res.artifacts)
+                        continue
+                    rec["parked_at"] = iso(now())
                 put(nid, rec)
                 log.decision("item_" + res.status, f"{nid} ({item.get('roadmap') or item.get('kind')}): {res.summary}",
                              res.reason or "", evidence=res.artifacts)
@@ -315,6 +439,15 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                     _comment(br, item["epic"], actor, f"campaign {camp['id']}: {res.status}"
                              + (f" ({nid})" if nid != item["epic"] else "") + f". {res.summary}"
                              + (f" Reason: {res.reason}" if res.reason else ""))
+                if status in store.STOPPED_ITEM:
+                    st["items"][nid].update(seen=baseline(item, st["items"][nid]))   # after our own comment above
+                    store.save_state(cdir, st)
+                    if not dry_run:
+                        tried = st["items"][nid].get("attempts", 0)
+                        report.notify((cfg.get("report") or {}).get("notify_cmd"), cdir / "log.md",
+                                      f"{nid} stopped ({st['items'][nid]['kind']})" + (f" after {tried} automatic retries" if tried else "")
+                                      + f": {res.summary[:300]}\nRetry: br comments add {item['epic']} --message \"retry\"")
+                        st.setdefault("notified", []).append(f"stopped:{nid}")
                 if status == "paused":
                     halted, retry_halt = res.reason or "paused", True
                     break
@@ -323,8 +456,9 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                     halted = f"{fails} failures in a row"
                     break
                 continue
-            if not live:
-                break                                   # everything finished, parked, failed or blocked
+            stopped = [store.nid(n) for n in nodes if rec_of(n).get("status") in store.STOPPED_ITEM]
+            if not live and not stopped:
+                break                                   # everything finished, dropped or blocked
             # nothing can run: what are we waiting for?
             ids = {store.nid(n) for n in live}
             awaited: dict[str, dict] = {}
@@ -339,13 +473,15 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                     e = awaited.setdefault(key, {"gate": r.get("awaiting"), "node": a, "epic": by_id[a]["epic"],
                                                  "label": gate_label(br, r.get("awaiting")), "unblocks": []})
                     e["unblocks"].append(store.nid(n))
-            if not awaited:
+            if not awaited and not timers and not stopped:
                 halted = "stuck: " + ", ".join(sorted(ids)) + " cannot run and nothing is awaited"
                 break
             awaited_list = list(awaited.values())
             st["awaited"] = awaited_list
+            st["stopped"] = stopped
             if dry_run:
-                halted = "dry run: would wait on " + ", ".join(e["gate"] or e["epic"] for e in awaited_list)
+                halted = "dry run: would wait on " + ", ".join([e["gate"] or e["epic"] for e in awaited_list] + stopped
+                                                               + ["retry timers"] * bool(timers))
                 break
             st["status"] = "waiting"
             since = st.setdefault("wait_since", now())
@@ -358,7 +494,7 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                 seen += [e["gate"] for e in fresh]
                 report.notify((cfg.get("report") or {}).get("notify_cmd"), cdir / "log.md", text)
             store.save_state(cdir, st)
-            if now() - since > float(cfg.get("wait_gate_h", 24)) * 3600:
+            if not timers and now() - since > float(cfg.get("wait_gate_h", 24)) * 3600:
                 halted = "awaiting human"
                 break
             try:
@@ -367,7 +503,7 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
             except (UsageHalt, UsageInterrupted) as exc:
                 halted, retry_halt = f"usage: {getattr(exc, 'reason', exc)}", True
                 break
-            sleep_fn(float(cfg.get("gate_poll_s", 60)))
+            sleep_fn(min(poll_s, max(1.0, min(timers) - now())) if timers else poll_s)
         pending = [n for n in nodes if rec_of(n).get("status") not in store.TERMINAL_ITEM | {"blocked"}]
         if halted:
             st["status"] = "paused" if retry_halt or halted == "paused" else "halted"
