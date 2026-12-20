@@ -14,6 +14,7 @@ A campaign is a static *subgraph* of the beads graph (see `lib/campaign/USAGE.md
 ${CLAUDE_PLUGIN_ROOT}/skills/campaign/campaign.sh pull [--dry-run]
 ${CLAUDE_PLUGIN_ROOT}/skills/campaign/campaign.sh approve <id>
 ${CLAUDE_PLUGIN_ROOT}/skills/campaign/campaign.sh run <id> [--dry-run]
+${CLAUDE_PLUGIN_ROOT}/skills/campaign/campaign.sh run-epic <epic-id> [--dry-run]   # one epic, no campaign
 ${CLAUDE_PLUGIN_ROOT}/skills/campaign/campaign.sh tick          # for cron: idempotent
 ${CLAUDE_PLUGIN_ROOT}/skills/campaign/campaign.sh report
 ${CLAUDE_PLUGIN_ROOT}/skills/campaign/campaign.sh status [--json]
@@ -31,5 +32,7 @@ series: e0.0.1-vote
 cost: {gpu_h: 6, claude: 0.1}
 ```
 ````
+
+`run-epic` runs one epic's handler in the foreground (usage gate, PAUSE/STOP files and logs under `campaigns/epic-<id>/`) and comments the result on the epic. It refuses an epic with no `kind:` or any `needs:*` label. Exit 0 done, 2 parked (retryable), 1 failed.
 
 The driver never pushes, merges, or closes a gate. Build epics end at `gate:build-to-deploy`.

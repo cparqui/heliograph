@@ -1,4 +1,4 @@
-"""campaign CLI: pull | approve | run | tick | report | status | pause | resume | stop"""
+"""campaign CLI: pull | approve | run | run-epic | tick | report | status | pause | resume | stop"""
 from __future__ import annotations
 
 import argparse
@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import config, guide, report, store
 from .decisions import DecisionLog, iso
-from .driver import run_campaign
+from .driver import run_campaign, run_epic
 from .handlers import REGISTRY
 from .handlers.build import default_br
 from .pull import pull
@@ -39,6 +39,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("run", help="run an approved campaign in the foreground")
     p.add_argument("id")
     p.add_argument("--dry-run", action="store_true", help="handlers validate and plan only")
+    p = sub.add_parser("run-epic", help="run one epic through its handler, no campaign; exit 0 done, 2 parked, 1 failed")
+    p.add_argument("epic")
+    p.add_argument("--dry-run", action="store_true", help="handler validates and plans only")
     p = sub.add_parser("show", help="print a campaign: items, approval, state")
     p.add_argument("id")
     p = sub.add_parser("todo", help="everything waiting on the owner, as numbered steps")
@@ -79,6 +82,10 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "run":
         st = run_campaign(root / a.id, meta, cfg, br, REGISTRY, dry_run=a.dry_run)
         print(f"{a.id}: {st['status']}")
+    elif a.cmd == "run-epic":
+        code, res = run_epic(a.epic, root, meta, cfg, br, REGISTRY, dry_run=a.dry_run)
+        print(f"{a.epic}: {res.status}. {res.summary}" + (f" ({res.reason})" if res.reason else ""))
+        return code
     elif a.cmd == "tick":
         try:
             for n in tick(meta, cfg, br, now):
