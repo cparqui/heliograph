@@ -8,7 +8,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable
 
-from . import report, store
+from . import report, reposync, store
 from .decisions import DecisionLog, iso
 from .types import Ctx, Result
 from usage import UsageGate, UsageHalt, UsageInterrupted
@@ -40,6 +40,13 @@ def gate_verdict(br: Callable[..., Any], gid: str) -> tuple[str, str, int]:
     why = (g.get("close_reason") or g.get("reason") or "").strip() or (texts[-1] if texts else "")
     low = why.lower()
     return ("approved" if low.startswith("approved") else "revise-closed" if low.startswith("revise") else "other"), why, len(revs)
+
+
+def _safe_show(br: Callable[..., Any], issue: str) -> Any:
+    try:
+        return br("show", issue)
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 def gate_label(br: Callable[..., Any], gid: str | None) -> str:
@@ -143,6 +150,10 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
         usage_gate = (lambda: gate.wait_for_room(lambda: store.control(cdir))) if gate else None
         halted: str | None = None
         retry_halt = False
+        do_sync = reposync.enabled(cfg) and not dry_run
+        if do_sync:
+            reposync.sync_repos(meta_repo, list(cfg.get("repos") or []) + [r for r in (reposync.epic_repo(_one(_safe_show(br, n["epic"])))
+                                for n in nodes if n["kind"] != "gate" and n.get("epic")) if r], log.decision)
 
         def rec_of(n: dict | str) -> dict:
             return st["items"].get(n if isinstance(n, str) else store.nid(n), {})
@@ -321,6 +332,10 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                     extend_after_plan(n["epic"], gid, text)
                 put(nid, {"status": "done", "summary": f"gate {gid} {text[:120]}", "awaiting": gid, "finished": iso(now())})
                 log.decision("gate_approved", f"{nid}: gate {gid} approved", text[:200])
+                if do_sync:   # the owner merged the PR: bring that checkout up to date so nobody has to pull
+                    g = _one(_safe_show(br, gid))
+                    if "gate:build-to-deploy" in (g.get("labels") or []):
+                        reposync.sync_repos(meta_repo, [r for r in [reposync.epic_repo(g)] if r], log.decision)
                 return "done"
             if state.startswith("revise") and of and revisions < 1:
                 log.decision("gate_revise", f"{nid}: gate {gid} asks for a revision; re-running {of} once", text[:200])
@@ -406,10 +421,19 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                                     dry_run=dry_run, log=log.event, sleep=sleep, now=now,
                                     usage_gate=usage_gate, awaiting_ok=True)
                     put(nid, {"status": "in_progress", "started": iso(now())})
+                    stuck = None
+                    if do_sync:   # refresh the repos this stage needs; local changes park it transiently, offline is only logged
+                        need = [r for r in [reposync.epic_repo(_one(_safe_show(br, item["epic"])))] if r]
+                        synced = reposync.sync_repos(meta_repo, list(cfg.get("repos") or []) + need, log.decision)
+                        stuck = reposync.blocked(synced, need)
                     try:
-                        if usage_gate:
-                            usage_gate()
-                        res = handler(item["epic"], ctx)
+                        if stuck:
+                            res = Result("parked", f"{stuck}: {reposync.PARK_REASON}", reason=reposync.PARK_REASON,
+                                         kind="transient")
+                        else:
+                            if usage_gate:
+                                usage_gate()
+                            res = handler(item["epic"], ctx)
                     except UsageHalt as exc:
                         res = Result("parked", f"usage ceiling: {exc}", reason=f"usage ceiling: {exc}", retry=True)
                     except UsageInterrupted as exc:
