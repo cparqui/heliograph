@@ -66,7 +66,7 @@ def test_running_campaign_shows_only_itself_without_ids(tmp_path):
     b, say = bridge(tmp_path)
     t = say()
     lines = t.splitlines()
-    assert lines[0] == "Amoeba campaign, 20 Dec 16:05: running 3h20m, 1 of 4 done, waiting on you for 2 approvals"
+    assert lines[0] == "Amoeba campaign, 20 Dec 16:05: running 3h20m, 1 of 4 done, 2 things need you"
     assert "E1: Phase 0 build: done" in t
     assert "E2: Charter drafting: charter waiting for your approval" in t
     assert "E3: Round runner: running round 6 of 10" in t
@@ -160,7 +160,7 @@ def test_collapsed_status_one_line_per_epic_and_waiting_group(tmp_path):
     _, say = bridge(tmp_path, br=b)
     t = say()
     lines = t.splitlines()
-    assert lines[0].endswith(", 0 of 6 done, waiting on you for 1 approval")           # epics, not nodes
+    assert lines[0].endswith(", 0 of 6 done, 1 thing needs you")           # epics, not nodes
     assert "- P0 Phase 0 build: plan waiting for your approval" in lines
     assert "- P1 Second build: plan approved, build running" in lines
     assert "- A0.3 Scoring cost versus generation cost: charter being drafted" in lines

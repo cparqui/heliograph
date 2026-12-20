@@ -99,7 +99,7 @@ def test_draft_parked_and_control_cases(tmp_path):
     assert "PAUSE file present" in text and "rm campaigns/c-2/PAUSE" in text
     assert items[0].kind == "draft"                       # unblocks 1 item... ordering is by unblocks desc
     top = guide.top(items, 3)
-    assert top.count("\n") >= 3 and "more: `campaign todo`" in top
+    assert top.count("\n") >= 3 and "more, 1 hold: `campaign todo`" in top
 
 
 def test_gates_ordered_by_unblocks_and_listed(tmp_path):

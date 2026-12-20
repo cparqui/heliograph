@@ -104,12 +104,17 @@ def done_elsewhere(root: Path, epic: str, here: str) -> bool:
 
 
 def question_of(rec: dict) -> str | None:
-    """The agent's question when the stop reason is a QUESTION: comment, else None."""
+    """The agent's question, IN FULL (line breaks kept), when the stop reason is a QUESTION comment, else None.
+    The leading `QUESTION:` / `QUESTION (...):` preamble is stripped; the numbered list and proposed defaults stay."""
     for text in (rec.get("reason"), rec.get("summary")):
-        m = re.search(r"QUESTION:\s*(.+)", str(text or ""), re.S)
-        if m:
-            return _clip(m.group(1), 600)
+        m = re.search(r"QUESTION\b(?:[ \t]*\([^)\n]*\))?[ \t]*:?[ \t]*(.+)", str(text or ""), re.S)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
     return None
+
+
+def is_question(rec: dict) -> bool:
+    return rec.get("kind") == "question"
 
 
 @dataclass
@@ -374,11 +379,16 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
                 q = question_of(rec)
                 task = next((a[5:] for a in arts if a.startswith("task:")), "")
                 label = describe.item_label({**it, **rec}, beads.lookup)
-                why = describe.short_reason(q and "The agent asks: " + q or rec.get("reason") or rec.get("summary")) or meaning
+                asked = rec.get("kind") == "question"
+                if asked:
+                    q = q or str(rec.get("reason") or rec.get("summary") or "").strip() or "The agent asked a question (no text recorded)."
+                why = "waiting for your answer" if asked else \
+                    describe.short_reason(rec.get("reason") or rec.get("summary")) or meaning
                 items.append(Item("parked", store.nid(it), f"{label}: {why}",
-                                  [f"Why: {_clip(rec.get('reason') or rec.get('summary') or '', 200)}"] + steps,
+                                  ([f"The agent asks:\n{q}"] if asked else
+                                   [f"Why: {_clip(rec.get('reason') or rec.get('summary') or '', 200)}"]) + steps,
                                   extra={"campaign": cid, "retryable": retry, "epic": epic, "current": current, "status": rec["status"],
-                                         "reason_line": why, "question": q, "label": label, "meaning": meaning,
+                                         "reason_line": why, "question": q if asked else None, "label": label, "meaning": meaning,
                                          "task": task, "pkind": rec.get("kind") or "other", "pstatus": rec["status"]}))
         for e in st.get("awaited") or []:   # gates a waiting / halted campaign is held up by, with what each unblocks
             if e.get("gate"):
@@ -492,7 +502,9 @@ def sections(items: list[Item], has_current: bool) -> Todo:
                 needs.append(i)
             else:
                 other += 1
-    stopped = [i for i in items if i.kind == "parked" and i.extra.get("current")]
+    asked = [i for i in items if i.kind == "parked" and i.extra.get("current") and i.extra.get("question")]
+    needs += asked                       # a question is the owner's to answer, not a stopped item
+    stopped = [i for i in items if i.kind == "parked" and i.extra.get("current") and not i.extra.get("question")]
     old = [i for i in items if i.kind == "parked" and not i.extra.get("current")]
     return Todo(needs, stopped, old, other, has_current)
 
@@ -501,6 +513,39 @@ def build_todo(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, 
                retry_parked: bool = False, gate_ok: Callable[[dict], bool] | None = None) -> Todo:
     items = collect(root, meta, br, gh, owner, None, retry_parked, False, gate_ok, initiatives)
     return sections(items, bool(current_campaigns(root, br, initiatives)))
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}" + ("" if n == 1 else "s")
+
+
+def _epic_kinds(views: list[dict], lookup: Callable[..., Any], lines: list[str]) -> str:
+    """What the epics after the first are, by kind: `2 builds, 1 plan` (never a bare number)."""
+    kinds: dict[str, int] = {}
+    seen = 0
+    for vs in describe._epics(views):
+        w = describe._epic_words(vs, views, lookup)
+        if not w or w == "done":
+            continue
+        seen += 1
+        if seen == 1:
+            continue
+        st, _, _, main = describe._parts(vs)
+        k = st or (main or {}).get("kind") or "epic"
+        kinds[k] = kinds.get(k, 0) + 1
+    return ", ".join(_plural(n, k) for k, n in kinds.items())
+
+
+def kind_counts(items: list[Item]) -> str:
+    """`2 gates, 1 question`: what a list of items is made of."""
+    names: dict[str, int] = {}
+    for i in items:
+        if i.kind == "parked":
+            k = "question" if i.extra.get("question") else "stopped epic"
+        else:
+            k = {"gate": "gate", "draft": "draft campaign", "control": "hold"}.get(i.kind, i.kind)
+        names[k] = names.get(k, 0) + 1
+    return ", ".join(_plural(n, k) for k, n in names.items())
 
 
 def doing_line(root: Path, br: Callable[..., Any], initiatives: list[str] | None = None) -> str:
@@ -518,7 +563,7 @@ def doing_line(root: Path, br: Callable[..., Any], initiatives: list[str] | None
         w = describe._epic_words(vs, views, beads.lookup)
         if w and w != "done":
             lines.append(f"{describe._epic_label(vs, beads.lookup)}: {w}")
-    more = f" (and {len(lines) - 1} more)" if len(lines) > 1 else ""
+    more = f" (and {len(lines) - 1} more: {_epic_kinds(views, beads.lookup, lines)})" if len(lines) > 1 else ""
     head = lines[0] if lines else ("paused" if st.get("status") == "paused" else "waiting for earlier steps to finish")
     return f"The campaign is {head}{more}."
 
@@ -581,4 +626,4 @@ def top(items: list[Item], k: int = 3) -> str:
         act = next((x for x in it.steps if x.startswith(("Merge", "Approve", "Nothing"))), it.steps[0]) if it.kind == "gate" else it.steps[0]
         lines.append(f"{n}. {it.title}\n   next: {act}")
     more = len(items) - k
-    return "\n".join(lines) + (f"\n(+{more} more: `campaign todo`)" if more > 0 else "")
+    return "\n".join(lines) + (f"\n(+{more} more, {kind_counts(items[k:])}: `campaign todo`)" if more > 0 else "")

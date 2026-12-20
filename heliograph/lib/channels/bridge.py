@@ -18,6 +18,7 @@ from .base import Action, Channel, Reply
 
 log = logging.getLogger("channels.bridge")
 MAX_CB = 64
+ACCEPT_DEFAULTS = "OWNER ANSWER: accept the proposed defaults as listed"
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 HELP = ("/todo - what needs you in the current campaign, with steps and buttons\n"
         "/parked - epics stopped in earlier campaigns that are still open\n"
@@ -358,7 +359,7 @@ class Bridge:
     def _icb(self, ref: str, verb: str, h: str) -> Action | None:
         data = self._cb(ref, verb, h)
         return Action(data, {"A": "Approve campaign", "S": "Start campaign", "s": "Status", "p": "Pause",
-                             "u": "Resume", "t": "Retry next campaign", "R": "Retry", "D": "Drop", "W": "Answer"}[verb])
+                             "u": "Resume", "t": "Retry next campaign", "R": "Retry", "D": "Drop", "W": "Answer", "K": "Accept defaults"}[verb])
 
     def item_actions(self, it: guide.Item) -> list[Action]:
         root, ref = self._root(), it.ref
@@ -370,7 +371,10 @@ class Bridge:
         elif it.kind == "control" and it.extra.get("control") == "paused":
             verbs = ["u"]
         elif it.kind == "parked" and it.extra.get("pstatus") in ("parked", "failed"):
-            verbs = ["R", "D"] + (["W"] if it.extra.get("pkind") == "question" and it.extra.get("task") else [])
+            if it.extra.get("pkind") == "question" and it.extra.get("task"):
+                verbs = ["W", "K", "D"]
+            else:
+                verbs = ["R", "D"]
         elif it.kind == "parked" and it.extra.get("retryable"):
             verbs = ["t"]
         out = []
@@ -381,7 +385,7 @@ class Bridge:
         return out
 
     def _item_hash(self, root: Path, ref: str, verb: str) -> str | None:
-        if verb in ("t", "R", "D", "W"):
+        if verb in ("t", "R", "D", "W", "K"):
             sig = guide.park_sig(root, ref)
         elif (root / ref).is_dir() and (root / ref / "campaign.yaml").exists():
             sig = guide.camp_sig(root / ref, verb)
@@ -403,9 +407,9 @@ class Bridge:
 
     def _item_action(self, r: Reply, ref: str, verb: str, h: str) -> None:
         root = self._root()
-        if verb not in "ASspSutRDW" or not ID_RE.match(ref) or self._item_hash(root, ref, verb) != h:
+        if verb not in "ASspSutRDWK" or not ID_RE.match(ref) or self._item_hash(root, ref, verb) != h:
             return self._stale(r)
-        if verb in "RDW":
+        if verb in ("R", "D", "W", "K"):
             return self._park_action(r, ref, verb)
         if not self.run and verb in "AuS":
             self.ch.ack(r, "unavailable")
@@ -465,12 +469,15 @@ class Bridge:
             return
         if kind != "question" or not task:
             return self._stale(r)
+        if verb == "K":
+            self.ch.ack(r, "accepting defaults")
+            return self._answer(r, {"answer": task, "item": ref, "epic": epic}, ACCEPT_DEFAULTS)
         self.ch.ack(r, "send your answer")
         msg = self.ch.send("What is your answer?", ref=r.ref, force_reply=True)
         self.state["prompts"][msg] = {"answer": task, "item": ref, "epic": epic}
 
     def _answer(self, r: Reply, p: dict, text: str) -> None:
-        del self.state["prompts"][r.ref]
+        self.state["prompts"].pop(r.ref, None)
         task = p["answer"]
         self.br("comments", "add", task, "--actor", self.owner, "--message", text, json=False)
         run = self.run
@@ -493,7 +500,16 @@ class Bridge:
         return guide.build_todo(self._root(), self.meta, self.br, self.gh, self.owner, list(self.initiatives),
                                 self._retry_parked(), gate_ok=lambda g: in_scope(g, self.initiatives))
 
+    def _send_question(self, n: int, it: guide.Item, head: str = "") -> None:
+        """A question in full as its own message(s), split on line breaks; the buttons go on the last one."""
+        chunks = view.split_lines(f"{head}{n}. {it.title}\n\n{it.extra['question']}")
+        acts = self.item_actions(it) or None
+        for i, c in enumerate(chunks):
+            self.ch.send(c, acts if i == len(chunks) - 1 else None)
+
     def _send_item(self, n: int, it: guide.Item, head: str = "") -> None:
+        if it.kind == "parked" and it.extra.get("question"):
+            return self._send_question(n, it, head)
         if it.kind == "gate":
             g = self._get(it.ref) or {"id": it.ref, "title": it.title}
             text, acts = self._gate_ui(g, it, gate_hash(g))
@@ -502,8 +518,6 @@ class Bridge:
             return
         if it.kind == "parked":
             text = f"{head}{n}. {it.title}"
-            if it.extra.get("question"):
-                text += f"\n\nThe agent asked: {it.extra['question']}"
         else:
             text = f"{head}{n}. {it.title}\n" + guide.render_item(it, steps_only=True)
         self.ch.send(text, self.item_actions(it) or None)
