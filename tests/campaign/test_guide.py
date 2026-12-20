@@ -83,7 +83,7 @@ def mk_campaign(root, cid="c-1", status="draft", items=("e1",)):
 def test_draft_parked_and_control_cases(tmp_path):
     root = tmp_path / "campaigns"
     mk_campaign(root, "c-1", "draft")
-    cdir = mk_campaign(root, "c-2", "halted", ("e2", "e3", "e4"))
+    cdir = mk_campaign(root, "c-2", "paused", ("e2", "e3", "e4"))
     st = store.load_state(cdir)
     st["items"] = {"e2": {"status": "paused", "reason": "usage ceiling: 5h at 70%"},
                    "e3": {"status": "parked", "reason": "integrator finished but no PR url and no gate recorded"},
@@ -93,7 +93,7 @@ def test_draft_parked_and_control_cases(tmp_path):
     items = guide.collect(root, tmp_path, FakeBeads(), fake_gh(), "tai")
     text = guide.render(items)
     assert "`campaign show c-1`" in text and "`campaign approve c-1 --by tai`" in text and "`campaign run c-1`" in text
-    assert "Nothing to do: it resumes by itself" in text
+    assert "usage ceiling" not in text                    # a usage pause resumes by itself: not a stopped epic
     assert 'br comments add e3 --message "PR https://github.com/<owner>/<repo>/pull/<N>" --actor tai' in text
     assert "`br comments list e4`" in text and "retry_parked: true" in text
     assert "PAUSE file present" in text and "rm campaigns/c-2/PAUSE" in text

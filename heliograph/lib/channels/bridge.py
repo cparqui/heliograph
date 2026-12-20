@@ -19,7 +19,8 @@ from .base import Action, Channel, Reply
 log = logging.getLogger("channels.bridge")
 MAX_CB = 64
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-HELP = ("/todo - everything waiting on you, with numbered steps and buttons\n"
+HELP = ("/todo - what needs you in the current campaign, with steps and buttons\n"
+        "/parked - epics stopped in earlier campaigns that are still open\n"
         "/gates - list open gates assigned to you (with buttons)\n"
         "/view <gate-id> - read what a gate is asking you to approve\n"
         "/status - campaign status\n"
@@ -61,15 +62,8 @@ def gate_hash(g: dict) -> str:
     return hashlib.sha256(s.encode()).hexdigest()[:8]
 
 
-def gate_initiatives(g: dict) -> set[str]:
-    return {str(l)[len("initiative:"):] for l in (g.get("labels") or []) if str(l).startswith("initiative:")}
-
-
-def in_scope(g: dict, initiatives: Any) -> bool:
-    """The one scope predicate: a gate counts only if it carries `initiative:<x>` with x in the set ("*" = all)."""
-    if "*" in initiatives:
-        return True
-    return bool(gate_initiatives(g) & set(initiatives))
+gate_initiatives = guide.gate_initiatives
+in_scope = guide.in_scope
 
 
 def _issues(res: Any) -> list[dict]:
@@ -188,12 +182,14 @@ class Bridge:
         return resolve_lab_root(None, self.meta)
 
     def _gate_item(self, g: dict) -> guide.Item:
-        return guide.gate_item(g, self.meta, self.owner, self.gh)
+        it = guide.gate_item(g, self.meta, self.owner, self.gh)
+        it.title = guide.gate_title(g, guide._epic_of(g), guide.Beads(self.br))
+        return it
 
     def _gate_ui(self, g: dict, it: guide.Item, h: str, merged_now: bool = False) -> tuple[str, list[Action]]:
         """Message text + buttons for a gate: Approve only once its PR is merged (or when that cannot be checked)."""
         gid, ex = g["id"], it.extra
-        text = f"Gate {gid}\n{g.get('title', '')}\n\n" + guide.render_item(it, steps_only=True)
+        text = f"{it.title}\n\n" + self._delivers(it) + guide.render_item(it, steps_only=True)
         kind = self._gate_kind(g)
         if kind in ("plan", "charter"):
             text += "\n\nTap View to read it before you approve."
@@ -215,13 +211,18 @@ class Bridge:
             acts.append(Action(self._cb(gid, "view", h), "View"))
         return text, acts
 
+    @staticmethod
+    def _delivers(it: guide.Item) -> str:
+        d = it.extra.get("delivers")
+        return f"It delivers: {d}\n\n" if d and not it.steps[0].startswith("Read what it delivers") else ""
+
     def _send_gate(self, g: dict) -> None:
         h = gate_hash(g)
         it = self._gate_item(g)
         text, acts = self._gate_ui(g, it, h)
         if any(len(a.id.encode()) > MAX_CB for a in acts):
             log.warning("gate id %s too long for button data; sending without buttons", g["id"])
-            ref = self.ch.send(text + f"\n\n(id too long for buttons; run: br close {g['id']} --reason \"approved: ...\")")
+            ref = self.ch.send(text + f"\n\n(too long for buttons; run: br close {g['id']} --reason \"approved: ...\")")
         else:
             ref = self.ch.send(text, acts)
         self.state["gates"][g["id"]] = h
@@ -348,7 +349,7 @@ class Bridge:
         self.state["gates"].pop(gid, None)
         self.ch.ack(r, "approved")
         nxt = f" Next: git -C {ex['local_repo']} pull --ff-only" if ex.get("pr") else ""
-        self.ch.edit(r.ref, f"Approved {gid}.{nxt}{warn}")
+        self.ch.edit(r.ref, f"Approved: {it.title}.{nxt}{warn}")
 
     # -- campaign / parked-epic buttons -------------------------------------
     def _root(self) -> Path:
@@ -357,7 +358,7 @@ class Bridge:
     def _icb(self, ref: str, verb: str, h: str) -> Action | None:
         data = self._cb(ref, verb, h)
         return Action(data, {"A": "Approve campaign", "S": "Start campaign", "s": "Status", "p": "Pause",
-                             "u": "Resume", "t": "Retry next campaign"}[verb])
+                             "u": "Resume", "R": "Retry", "D": "Drop", "Q": "Answer"}[verb])
 
     def item_actions(self, it: guide.Item) -> list[Action]:
         root, ref = self._root(), it.ref
@@ -368,8 +369,9 @@ class Bridge:
             verbs = ["s", "p"]
         elif it.kind == "control" and it.extra.get("control") == "paused":
             verbs = ["u"]
-        elif it.kind == "parked" and it.extra.get("retryable"):
-            verbs = ["t"]
+        elif it.kind == "parked":
+            verbs = ["R", "D"] + (["Q"] if it.extra.get("question") else [])
+            ref = it.extra.get("epic") or ref
         out = []
         for v in verbs:
             h = self._item_hash(root, ref, v)
@@ -378,7 +380,7 @@ class Bridge:
         return out
 
     def _item_hash(self, root: Path, ref: str, verb: str) -> str | None:
-        if verb == "t":
+        if verb in ("R", "D", "Q"):
             sig = guide.park_sig(root, ref)
         elif (root / ref).is_dir() and (root / ref / "campaign.yaml").exists():
             sig = guide.camp_sig(root / ref, verb)
@@ -400,7 +402,7 @@ class Bridge:
 
     def _item_action(self, r: Reply, ref: str, verb: str, h: str) -> None:
         root = self._root()
-        if verb not in "ASspSut" or not ID_RE.match(ref) or self._item_hash(root, ref, verb) != h:
+        if verb not in "ASspuRDQ" or not ID_RE.match(ref) or self._item_hash(root, ref, verb) != h:
             return self._stale(r)
         if not self.run and verb in "AuS":
             self.ch.ack(r, "unavailable")
@@ -425,38 +427,85 @@ class Bridge:
             self.run(["campaign", "resume", ref])
             self.ch.ack(r, "resumed")
             self._edit_with(r, f"Resumed {ref}. The next tick continues it (or: campaign run {ref}).", ref, "s", "p")
-        elif verb == "t":
-            on = self._retry_parked()
-            self.ch.ack(r, "retry on" if on else "retry is off")
-            self.ch.edit(r.ref, f"{ref}: " + ("retry_parked is on, so the next campaign pulls it again. Nothing else to do." if on else
-                                               "retry_parked is OFF in .heliograph/campaign.yaml; set `retry_parked: true` to retry it."))
+        elif verb in ("R", "D"):
+            name = self._epic_name(ref)
+            cstore.mark_epic(root, ref, "retry" if verb == "R" else "drop")
+            self.ch.ack(r, "retry queued" if verb == "R" else "dropped")
+            self.ch.edit(r.ref, f"{name}: " + ("will be tried again: the next campaign pulls it." if verb == "R" else
+                                               "dropped. It will not be pulled again and is gone from your lists."))
+        elif verb == "Q":
+            self.ch.ack(r, "send your answer")
+            q = self.ch.send(f"Answer for {self._epic_name(ref)}: reply to this message with your answer. "
+                             "It is added as a comment and the epic is retried.", ref=r.ref, force_reply=True)
+            self.state["prompts"][q] = {"epic": ref, "hash": h}
+
+    def _epic_name(self, epic: str) -> str:
+        return describe.item_label({"id": epic, "epic": epic}, self._lookup)
 
     def _edit_with(self, r: Reply, text: str, ref: str, *verbs: str) -> None:
         acts = [a for a in (self._icb(ref, v, self._item_hash(self._root(), ref, v)) for v in verbs
                             if self._item_hash(self._root(), ref, v)) if a]
         self.ch.edit(r.ref, text, acts)
 
+    def _todo_data(self) -> guide.Todo:
+        return guide.build_todo(self._root(), self.meta, self.br, self.gh, self.owner, list(self.initiatives),
+                                self._retry_parked(), gate_ok=lambda g: in_scope(g, self.initiatives))
+
+    def _send_item(self, n: int, it: guide.Item, head: str = "") -> None:
+        if it.kind == "gate":
+            g = self._get(it.ref) or {"id": it.ref, "title": it.title}
+            text, acts = self._gate_ui(g, it, gate_hash(g))
+            ref = self.ch.send(f"{head}{n}. {text}", acts)
+            self.state["refs"][ref] = it.ref
+            return
+        if it.kind == "parked":
+            text = f"{head}{n}. {it.title}"
+            if it.extra.get("question"):
+                text += f"\n\nThe agent asked: {it.extra['question']}"
+        else:
+            text = f"{head}{n}. {it.title}\n" + guide.render_item(it, steps_only=True)
+        self.ch.send(text, self.item_actions(it) or None)
+
     def todo(self) -> int:
-        items = guide.collect(self._root(), self.meta, self.br, self.gh, self.owner, include_running=True,
-                              gate_ok=lambda g: in_scope(g, self.initiatives))
-        if not items:
-            self.ch.send("Nothing is waiting on you.")
-        for n, it in enumerate(items, 1):
-            if it.kind == "gate":
-                g = self._get(it.ref) or {"id": it.ref, "title": it.title}
-                text, acts = self._gate_ui(g, it, gate_hash(g))
-            else:
-                text, acts = f"{n}. [{it.kind}] {it.title}\n" + guide.render_item(it, steps_only=True), self.item_actions(it)
-            ref = self.ch.send(text, acts or None)
-            if it.kind == "gate":
-                self.state["refs"][ref] = it.ref
-        return len(items)
+        """Campaign-first: what needs you now, what stopped in this campaign, one line about earlier ones."""
+        t = self._todo_data()
+        if t.needs:
+            for n, it in enumerate(t.needs, 1):
+                self._send_item(n, it, "Needs you now\n\n" if n == 1 else "")
+        else:
+            running = next((c["id"] for c, st in guide.current_campaigns(self._root(), self.br, list(self.initiatives))
+                            if st.get("status") in ("running", "waiting")), None)
+            acts = self.item_actions(guide.Item("running", running, "", [])) if running else []
+            self.ch.send(f"Nothing needs you. {guide.doing_line(self._root(), self.br, list(self.initiatives))}", acts or None)
+        for n, it in enumerate(t.stopped, 1):
+            self._send_item(n, it, "Stopped in this campaign\n\n" if n == 1 else "")
+        if t.old:
+            self.ch.send(guide.old_line(t))
+        if t.other_gates:
+            self.ch.send(f"{t.other_gates} other open gate{'s' if t.other_gates != 1 else ''} not tied to this campaign. /gates to see them")
+        return len(t.needs) + len(t.stopped)
+
+    def parked(self) -> int:
+        old = self._todo_data().old
+        for chunk in view.split_text(guide.render_parked(old)):
+            self.ch.send(chunk)
+        return len(old)
 
     def _text(self, r: Reply) -> None:
         t = r.payload.strip()
         if t.startswith("/"):
             return self._command(t, r)
         p = self.state["prompts"].get(r.ref or "")
+        if p and p.get("epic"):
+            guide_ok = guide.park_sig(self._root(), p["epic"]) is not None
+            del self.state["prompts"][r.ref]
+            if not guide_ok:
+                self.ch.send("That epic moved on, see /todo.", ref=r.ref)
+                return
+            self.br("comments", "add", p["epic"], "--actor", self.actor, "--message", f"ANSWER: {t}", json=False)
+            cstore.mark_epic(self._root(), p["epic"], "retry")
+            self.ch.send(f"Answer recorded for {self._epic_name(p['epic'])}. It will be retried in the next campaign.", ref=r.ref)
+            return
         if p:
             g = self._get(p["gate"])
             if not g or g.get("status") != "open" or gate_hash(g) != p["hash"]:
@@ -466,12 +515,12 @@ class Bridge:
             self.br("close", p["gate"], "--reason", f"revise: {t}", json=False)
             del self.state["prompts"][r.ref]
             self.state["gates"].pop(p["gate"], None)
-            self.ch.send(f"Closed {p['gate']} with revise.", ref=r.ref)
+            self.ch.send(f"Sent back for revision: {guide.gate_title(g, guide._epic_of(g), guide.Beads(self.br))}.", ref=r.ref)
             return
         tid = self.state["refs"].get(r.ref or "")
         if tid:
             self.br("comments", "add", tid, "--actor", self.actor, "--message", f"[via telegram] {t}", json=False)
-            self.ch.send(f"Comment added to {tid}.", ref=r.ref)
+            self.ch.send(f"Comment added to {self._epic_name(tid)}.", ref=r.ref)
             return
         self.ch.send("Reply to a gate message to comment on it, or /help.")
 
@@ -483,6 +532,8 @@ class Bridge:
             self.ch.send(HELP)
         elif cmd == "/todo":
             self.todo()
+        elif cmd == "/parked":
+            self.parked()
         elif cmd == "/view":
             if not arg or not ID_RE.match(arg):
                 self.ch.send("usage: /view <gate-id>")
@@ -525,11 +576,11 @@ class Bridge:
             loaded = [(c, st) for c, st in loaded if c.get("id") == only]
             if not loaded:
                 return f"No such campaign ({only})."
-            return "\n\n".join(describe.render_current(c, st, self._lookup, self.now()) if describe.is_current(st)
+            return "\n\n".join(describe.render_current(c, st, self._lookup, self.now(), self.owner) if describe.is_current(st)
                                 else describe.render_recent(c, st, self._lookup) for c, st in loaded)
         cur = [(c, st) for c, st in loaded if describe.is_current(st)]
         if cur:
-            return "\n\n".join(describe.render_current(c, st, self._lookup, self.now()) for c, st in cur)
+            return "\n\n".join(describe.render_current(c, st, self._lookup, self.now(), self.owner) for c, st in cur)
         last = sorted(loaded, key=lambda cs: cs[0].get("created") or cs[0].get("id", ""))[-3:][::-1]
         if not last:
             return "No campaign running."
