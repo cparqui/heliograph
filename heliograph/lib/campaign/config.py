@@ -11,9 +11,14 @@ import yaml
 DEFAULTS: dict[str, Any] = {
     "initiative": None,            # only epics labelled initiative:<slug>; None = any
     "retry_parked": False,         # pull epics again after they parked or failed in an earlier campaign
-    "exclude_labels": ["needs:plan"],  # a human clears this (tasks planned)
-    # needs:charter epics are pulled only once a charter task exists (label charter:drafted or a role:researcher task)
-    "charter_required_label": "needs:charter",
+    # Epics carrying one of these labels are never pulled. needs:plan / needs:charter are NOT here: such epics are
+    # pulled with plan / charter stage nodes in front of them (see USAGE.md, "Campaign subgraph").
+    "exclude_labels": ["hold"],
+    "kinds": ["build", "experiment", "design"],  # epic kinds with a handler; any other kind: label is excluded
+    "stage_work": {"plan": 1.0, "charter": 1.0, "gate": 0.0},
+    "satisfied_by_done_kinds": ["experiment"],   # kinds whose handler's `done` satisfies dependents (others need the epic closed)
+    "gate_poll_s": 60,             # how often a waiting campaign re-reads its awaited gates
+    "wait_gate_h": 24,             # a campaign that only waits on gates ends `halted: awaiting human` after this long
     "require_kind": True,          # epics without a kind:<x> label are never pulled
     "campaigns_dir": "campaigns",  # relative to the meta repo
     "campaign": {"max_items": 4, "max_work": 12.0},

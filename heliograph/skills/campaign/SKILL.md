@@ -5,7 +5,7 @@ description: 'Run a campaign: a frozen, human-approved list of epics (experiment
 
 # Campaign — unattended execution of approved epics
 
-A campaign is a static slice of the beads graph. `pull` ranks ready epics (labelled `initiative:<slug>`,
+A campaign is a static *subgraph* of the beads graph (see `lib/campaign/USAGE.md`, "Campaign subgraph"). `pull` ranks epics (labelled `initiative:<slug>`,
 `kind:<experiment|build|design>`, `track:`, `rphase:`) and freezes the top few into
 `campaigns/<id>/campaign.yaml`. Once approved, the driver runs each item through the handler for its
 `kind`, writes results back to beads as comments, and logs every decision to `decisions.jsonl` and `log.md`.

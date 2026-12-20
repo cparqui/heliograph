@@ -41,17 +41,17 @@ def tick(meta_repo: Path, cfg: dict, br: Callable[..., Any], now: float,
     with store.lock(root / ".tick.lock"):
         ids = store.list_ids(root)
         states = {cid: store.load_state(root / cid) for cid in ids}
-        running = [c for c, s in states.items() if s["status"] == "running" and store.pid_alive(s.get("pid"))]
+        running = [c for c, s in states.items() if s["status"] in ("running", "waiting") and store.pid_alive(s.get("pid"))]
         if running:
             notes.append(f"running: {running[0]}")
         else:
             for cid, st in states.items():  # a crashed runner leaves status=running with a dead pid
-                if st["status"] == "running":
+                if st["status"] in ("running", "waiting"):
                     st["status"] = "approved"
                     store.save_state(root / cid, st)
                     states[cid] = st
             resumable = [c for c, s in states.items()
-                         if s["status"] in ("approved", "paused") and store.is_approved(store.load_campaign(root / c))
+                         if (s["status"] in ("approved", "paused") or _gate_answered(s, br)) and store.is_approved(store.load_campaign(root / c))
                          and not store.control(root / c)]
             if resumable:
                 pid = spawn(root / resumable[0])
@@ -68,6 +68,21 @@ def tick(meta_repo: Path, cfg: dict, br: Callable[..., Any], now: float,
             (root / "tick.json").write_text(json.dumps(ts))
             notes.append(f"digest written: {path}")
     return notes
+
+
+def _gate_answered(st: dict, br: Callable[..., Any]) -> bool:
+    """A campaign that ended `halted: awaiting human` restarts once one of its awaited gates is no longer open."""
+    if st["status"] != "halted" or not store.awaiting_human(st):
+        return False
+    for e in st.get("awaited") or []:
+        try:
+            g = br("show", e["gate"]) if e.get("gate") else None
+            g = (g[0] if isinstance(g, list) else g) or {}
+            if g.get("status") == "closed":
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
 
 
 def _idle(root, cfg, br, now, states, spawn) -> list[str]:

@@ -124,7 +124,35 @@ def charter_beads():
     return b
 
 
-def test_needs_charter_filter():
-    ids = pulled(charter_beads())
-    assert "none" not in ids
-    assert {"drafted", "task", "closedtask"} <= set(ids)
+def test_needs_charter_epics_are_pulled_with_a_charter_stage():
+    camp = pull(Path("/tmp/unused-charter-test"), config.load(Path("/nonexistent"), {
+        "initiative": "amoeba", "campaign": {"max_items": 9, "max_work": 999}}), charter_beads(), 1_800_000_000.0, save=False)
+    ids = [i["id"] for i in camp["items"]]
+    assert {"none", "none#charter", "none#charter-gate", "drafted#charter"} <= set(ids)
+
+
+# ---- campaign charter stage node: the gate is awaited, not parked --------------------------
+def run_stage(w, lab):
+    ctx = w.ctx(budget={"series": "s1", "lab_root": str(lab), "gate_assignee": "tai", "pm_identity": "pm1"})
+    return h.run_charter("E1", ctx)
+
+
+def test_charter_stage_returns_awaiting_gate_and_is_idempotent(tmp_path):
+    w, series = setup(tmp_path)
+    w.plans["E1.1"] = [World.ready()]
+    r = run_stage(w, series.lab_root)
+    (g,) = gates(w)
+    assert r.status == "done" and r.awaiting == g["id"] and not r.retry
+    r2 = run_stage(w, series.lab_root)                       # open gate: same gate, nothing re-dispatched
+    assert r2.awaiting == g["id"] and w.dispatched() == ["E1.1"] and len(gates(w)) == 1
+
+
+def test_charter_stage_done_without_gate_when_charter_exists(tmp_path):
+    w, series = setup(tmp_path, charter=True)
+    r = run_stage(w, series.lab_root)
+    assert r.status == "done" and r.awaiting is None and not gates(w)
+
+
+def test_charter_registered_for_stage_nodes():
+    from campaign.handlers import REGISTRY
+    assert REGISTRY["charter"] is h.run_charter and REGISTRY["plan"]

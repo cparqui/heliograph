@@ -519,9 +519,12 @@ class _Build:
             self.log("gate_assignee_differs", gate=gate["id"], assignee=gate["assignee"])
         self.log("gate_verified", gate=gate["id"], pr=pr)
         arts = [f"branch:{branch}"] + ([f"pr:{pr}"] if pr else []) + [f"gate:{gate['id']}"]
-        return Result("done", f"build epic {self.epic_id} at integration: {branch}"
-                      + (f", PR {pr}" if pr else ", PR url not recorded")
-                      + f", awaiting {GATE_LABEL} {gate['id']}", None, arts, self.cost())
+        res = Result("done", f"build epic {self.epic_id} at integration: {branch}"
+                     + (f", PR {pr}" if pr else ", PR url not recorded")
+                     + f", awaiting {GATE_LABEL} {gate['id']}", None, arts, self.cost())
+        if self.ctx.awaiting_ok:   # in a campaign: dependents wait on this gate (and on the epic being closed)
+            res.awaiting = gate["id"]
+        return res
 
     def file_gate(self, pr: str) -> dict:
         slug = _label(self.epic, "initiative") or "unknown"
