@@ -22,8 +22,22 @@ Stdlib only. Outbound HTTPS long-polling (`getUpdates`): no webhook, no open por
    token_env: HELIOGRAPH_TELEGRAM_TOKEN   # optional
    token_file: ~/.config/heliograph/telegram.token  # optional
    campaigns_dir: campaigns   # optional; used by /pause
+   initiatives: [campaign-driver, amoeba-roadmap]   # required (see Scope)
    ```
-   `allowed_chats` must be non-empty or the bot refuses to start.
+   `allowed_chats` must be non-empty or the bot refuses to start. So must `initiatives` (or a campaign config to
+   derive it from, see Scope).
+
+## Scope
+
+Only gates labelled `initiative:<slug>` with `<slug>` in `initiatives` are handled. Every other gate is ignored
+everywhere: not sent, not in `/gates`, not counted in `/todo`, no button works on it (a press on an old message
+for such a gate answers "not a campaign gate"). One predicate (`bridge.in_scope`) is applied wherever open gates
+are read, so the paths cannot drift.
+
+- Key missing: the set is derived from the `initiative:` values of `<project>/.heliograph/campaign*.yaml`.
+- Key missing and no campaign config has one: the bot **refuses to start**, naming `initiatives`.
+- `initiatives: ["*"]` is the explicit opt-in for every gate.
+- On start, entries in `channels-state.json` for gates outside the set are dropped.
 
 ## Usage
 

@@ -140,7 +140,7 @@ def bridge(tmp_path, br=None, ch=None, run=None):
     br = br or FakeBr()
     ch = ch or FileChannel(tmp_path / "out.jsonl")
     (tmp_path / "campaigns" / "c1").mkdir(parents=True, exist_ok=True)
-    return Bridge(ch, br, "tai", tmp_path / "state.json", tmp_path / "campaigns", run), br, ch
+    return Bridge(ch, br, "tai", tmp_path / "state.json", tmp_path / "campaigns", run, initiatives=["*"]), br, ch
 
 
 def outbox(tmp_path):
@@ -156,7 +156,7 @@ def test_gate_sent_once_and_resent_on_change(tmp_path):
     msgs = outbox(tmp_path)
     assert len(msgs) == 1 and [a["label"] for a in msgs[0]["actions"]] == ["Approve", "Revise"]
     assert all(len(a["id"].encode()) <= 64 for a in msgs[0]["actions"])
-    b2 = Bridge(FileChannel(tmp_path / "out.jsonl"), br, "tai", tmp_path / "state.json")
+    b2 = Bridge(FileChannel(tmp_path / "out.jsonl"), br, "tai", tmp_path / "state.json", initiatives=["*"])
     assert b2.push_gates() == 0            # state survives restart
     br.issues["pl-g.1"]["description"] = "changed"
     assert b2.push_gates() == 1
@@ -282,7 +282,7 @@ def test_cli_send_and_gates(tmp_path, monkeypatch, capsys):
     assert "summary text" in outbox_path(tmp_path / "o.jsonl")[0]["text"]
     br = FakeBr()
     br.gate("pl-g.1")
-    b = Bridge(ch, br, "tai", tmp_path / "s.json")
+    b = Bridge(ch, br, "tai", tmp_path / "s.json", initiatives=["*"])
     assert cli.main(["--project", str(tmp_path), "gates"], channel=ch, bridge=b) == 0
     assert "sent 1" in capsys.readouterr().out
 
