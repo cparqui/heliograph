@@ -357,7 +357,7 @@ class Bridge:
     def _icb(self, ref: str, verb: str, h: str) -> Action | None:
         data = self._cb(ref, verb, h)
         return Action(data, {"A": "Approve campaign", "S": "Start campaign", "s": "Status", "p": "Pause",
-                             "u": "Resume", "t": "Retry next campaign"}[verb])
+                             "u": "Resume", "t": "Retry next campaign", "R": "Retry", "D": "Drop", "W": "Answer"}[verb])
 
     def item_actions(self, it: guide.Item) -> list[Action]:
         root, ref = self._root(), it.ref
@@ -368,6 +368,8 @@ class Bridge:
             verbs = ["s", "p"]
         elif it.kind == "control" and it.extra.get("control") == "paused":
             verbs = ["u"]
+        elif it.kind == "parked" and it.extra.get("pstatus") in ("parked", "failed"):
+            verbs = ["R", "D"] + (["W"] if it.extra.get("pkind") == "question" and it.extra.get("task") else [])
         elif it.kind == "parked" and it.extra.get("retryable"):
             verbs = ["t"]
         out = []
@@ -378,7 +380,7 @@ class Bridge:
         return out
 
     def _item_hash(self, root: Path, ref: str, verb: str) -> str | None:
-        if verb == "t":
+        if verb in ("t", "R", "D", "W"):
             sig = guide.park_sig(root, ref)
         elif (root / ref).is_dir() and (root / ref / "campaign.yaml").exists():
             sig = guide.camp_sig(root / ref, verb)
@@ -400,8 +402,10 @@ class Bridge:
 
     def _item_action(self, r: Reply, ref: str, verb: str, h: str) -> None:
         root = self._root()
-        if verb not in "ASspSut" or not ID_RE.match(ref) or self._item_hash(root, ref, verb) != h:
+        if verb not in "ASspSutRDW" or not ID_RE.match(ref) or self._item_hash(root, ref, verb) != h:
             return self._stale(r)
+        if verb in "RDW":
+            return self._park_action(r, ref, verb)
         if not self.run and verb in "AuS":
             self.ch.ack(r, "unavailable")
             self.ch.send("No campaign runner configured.", ref=r.ref)
@@ -431,6 +435,51 @@ class Bridge:
             self.ch.edit(r.ref, f"{ref}: " + ("retry_parked is on, so the next campaign pulls it again. Nothing else to do." if on else
                                                "retry_parked is OFF in .heliograph/campaign.yaml; set `retry_parked: true` to retry it."))
 
+    def _stopped(self, ref: str) -> tuple[str, str, str] | None:
+        """(epic, task, kind) of a stopped campaign item, from the campaign's state."""
+        for cid in cstore.list_ids(self._root()):
+            cdir = self._root() / cid
+            rec = cstore.load_state(cdir)["items"].get(ref)
+            if rec and rec.get("status") in ("parked", "failed"):
+                it = next((i for i in cstore.load_campaign(cdir)["items"] if cstore.nid(i) == ref), None)
+                task = next((a[5:] for a in rec.get("artifacts") or [] if a.startswith("task:")), "")
+                return (it["epic"] if it else ref), task, rec.get("kind") or "other"
+        return None
+
+    def _park_action(self, r: Reply, ref: str, verb: str) -> None:
+        """Retry / Drop / Answer on a stopped item: the running campaign sees the owner's marker and resumes it."""
+        found = self._stopped(ref)
+        if not found:
+            return self._stale(r)
+        epic, task, kind = found
+        if verb in "RD":
+            word = "retry" if verb == "R" else "drop"
+            self.br("comments", "add", epic, "--actor", self.owner, "--message", word, json=False)
+            self.ch.ack(r, word)
+            self.ch.edit(r.ref, f"{ref}: {word} recorded on {epic}. The running campaign picks it up within a minute"
+                                f" (if it already ended, `campaign run <id>` continues it).")
+            return
+        if kind != "question" or not task:
+            return self._stale(r)
+        self.ch.ack(r, "send your answer")
+        msg = self.ch.send("What is your answer?", ref=r.ref, force_reply=True)
+        self.state["prompts"][msg] = {"answer": task, "item": ref, "epic": epic}
+
+    def _answer(self, r: Reply, p: dict, text: str) -> None:
+        del self.state["prompts"][r.ref]
+        task = p["answer"]
+        self.br("comments", "add", task, "--actor", self.owner, "--message", text, json=False)
+        run = self.run
+        if run is None:
+            self.ch.send(f"Answer posted on {task}; no runner configured to re-dispatch the worker.", ref=r.ref)
+            return
+        script = Path(__file__).resolve().parents[2] / "skills" / "dispatch" / "dispatch.sh"
+        try:
+            run(["bash", str(script), "--action", "revise", task])
+            self.ch.send(f"Answer posted on {task} and the worker re-dispatched (--action revise). The campaign resumes {p['item']}.", ref=r.ref)
+        except Exception as e:  # noqa: BLE001
+            self.ch.send(f"Answer posted on {task}, but the re-dispatch failed: {str(e)[:200]}. The campaign still resumes {p['item']}.", ref=r.ref)
+
     def _edit_with(self, r: Reply, text: str, ref: str, *verbs: str) -> None:
         acts = [a for a in (self._icb(ref, v, self._item_hash(self._root(), ref, v)) for v in verbs
                             if self._item_hash(self._root(), ref, v)) if a]
@@ -457,6 +506,8 @@ class Bridge:
         if t.startswith("/"):
             return self._command(t, r)
         p = self.state["prompts"].get(r.ref or "")
+        if p and p.get("answer"):
+            return self._answer(r, p, t)
         if p:
             g = self._get(p["gate"])
             if not g or g.get("status") != "open" or gate_hash(g) != p["hash"]:

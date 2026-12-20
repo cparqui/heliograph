@@ -165,10 +165,10 @@ class _Build:
                 "wall_s": int(self.now() - self.t0)}
 
     def park(self, reason: str, summary: str | None = None, artifacts: list[str] | None = None,
-             status: str = "parked", retry: bool = False) -> _Exit:
+             status: str = "parked", retry: bool = False, kind: str = "other") -> _Exit:
         self.log("park" if status == "parked" else "fail", reason=reason)
         return _Exit(Result(status, summary or reason, reason,  # type: ignore[arg-type]
-                            (artifacts or []) + self.artifacts, self.cost(), retry))
+                            (artifacts or []) + self.artifacts, self.cost(), retry, kind=kind))
 
     def check_control(self) -> None:
         d = Path(self.ctx.campaign_dir)
@@ -359,7 +359,9 @@ class _Build:
             return self.park(f"task {t['id']} blocked on gate {gate}", artifacts=[f"gate:{gate}"])
         real = [c for c in cs if not (c.get("text") or "").startswith("dispatch ")]
         text = (real[-1].get("text") if real else "") or "(no comment)"
-        return self.park(f"task {t['id']} blocked: {text.strip()}")
+        asked = "question" in text.lower()
+        return self.park(f"task {t['id']} blocked: {text.strip()}", artifacts=[f"task:{t['id']}"],
+                         kind="question" if asked else "other")
 
     # -- dispatching -------------------------------------------------------
     def pick_action(self, t: dict) -> str | None:
@@ -379,7 +381,7 @@ class _Build:
         try:
             self.ctx.usage_gate()
         except UsageHalt as exc:
-            raise self.park(f"usage ceiling: {exc}", retry=True)
+            raise self.park(f"usage ceiling: {exc}", retry=True, kind="transient")
         except UsageInterrupted as exc:
             raise self.park(exc.reason, f"{exc.reason} by control file; no further dispatches", retry=True)
 
@@ -388,7 +390,7 @@ class _Build:
         if action == "revise" and self.revise_count(t) >= self.cfg["max_revisions"]:
             raise self.park(f"task {tid} needs revision again after {self.revise_count(t)} "
                             f"automatic revise dispatch(es); limit reached",
-                            artifacts=[f"task:{tid}"])
+                            artifacts=[f"task:{tid}"], kind="review")
         backoff = self.cfg["capacity_backoff_s"]
         waited = 0.0
         while True:
@@ -409,14 +411,14 @@ class _Build:
             err = (res.get("stderr") or res.get("stdout") or "").strip()
             if res.get("capacity") or CAPACITY_RE.search(err):
                 if waited >= self.cfg["capacity_max_wait_s"]:
-                    raise self.park(f"capacity: {who} unavailable for {int(waited)}s ({err[:200]})")
+                    raise self.park(f"capacity: {who} unavailable for {int(waited)}s ({err[:200]})", kind="transient")
                 self.log("capacity_wait", task=tid, worker=who, backoff_s=backoff, detail=err[:200])
                 self.sleep(backoff)
                 waited += backoff
                 backoff = min(backoff * 2, self.cfg["capacity_backoff_max_s"])
                 continue
             self.log("dispatch_refused", task=tid, action=action, detail=err[:500])
-            raise self.park(f"dispatch of {tid} refused: {err[:500]}", status="failed")
+            raise self.park(f"dispatch of {tid} refused: {err[:500]}", status="failed", kind="transient")
 
     def revise_requested(self) -> list[dict]:
         """Engineer tasks the integrator sent back: in_progress, not running, with a review
@@ -565,7 +567,8 @@ class _Build:
             if t.get("status") == "blocked":
                 raise self.handle_blocked(t)
         if unassigned:
-            raise self.park("tasks without an engineer/integrator assignee: " + ", ".join(unassigned))
+            raise self.park("tasks without an engineer/integrator assignee: " + ", ".join(unassigned),
+                             kind="transient")
         if not eng:
             raise self.park("needs plan: no engineer tasks")
         ordered = self.order(eng)

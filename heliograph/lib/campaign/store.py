@@ -16,7 +16,8 @@ from typing import Any, Iterator
 
 import yaml
 
-TERMINAL_ITEM = {"done", "parked", "failed"}
+TERMINAL_ITEM = {"done", "dropped", "resolved"}   # finished for good
+STOPPED_ITEM = {"parked", "failed"}               # stopped, not terminal: the owner can resume them in the running campaign
 
 
 class Busy(RuntimeError):
@@ -181,7 +182,7 @@ def excluded_epics(root: Path, retry_parked: bool = False) -> set[str]:
     A done build epic stays open in beads while it waits at its gate, so open != pullable.
     """
     out = active_item_ids(root)
-    skip = {"done"} if retry_parked else {"done", "parked", "failed"}
+    skip = {"done", "dropped", "resolved"} | (set() if retry_parked else STOPPED_ITEM)
     for cid in list_ids(root):
         cdir = Path(root) / cid
         for epic, rec in load_state(cdir)["items"].items():

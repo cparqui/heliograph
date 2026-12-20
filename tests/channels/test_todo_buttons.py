@@ -178,3 +178,39 @@ def test_todo_command_and_foreign_ids_rejected(tmp_path):
     assert "Merge it yourself" in msgs(out)[0]["text"]
     b.handle(Reply("action", "g:../x:A:12345678", "42", "f1"))
     assert runs == []
+
+
+def stopped(b, tmp_path, kind, arts=()):
+    b.br.issues.clear()
+    b.br.issues["e1"] = {"id": "e1", "comments": []}
+    b.br.issues["e1.1"] = {"id": "e1.1", "comments": []}
+    mk(tmp_path, status="halted", rec={"e1": {"status": "failed", "reason": "r", "kind": kind, "artifacts": list(arts)}})
+    b.todo()
+
+
+def test_stopped_item_has_retry_and_drop_that_comment_on_the_epic(tmp_path):
+    b, ch, out, runs, _ = setup(tmp_path)
+    stopped(b, tmp_path, "transient")
+    assert [a["label"] for a in msgs(out)[0]["actions"]] == ["Retry", "Drop"]
+    press(b, out, 0, "Retry")
+    assert b.br.issues["e1"]["comments"] == ["retry"] and "retry recorded" in msgs(out)[-1]["text"]
+    press(b, out, 0, "Drop")
+    assert b.br.issues["e1"]["comments"] == ["retry", "drop"]
+
+
+def test_answer_flow_posts_comment_and_redispatches_with_revise(tmp_path):
+    b, ch, out, runs, _ = setup(tmp_path)
+    stopped(b, tmp_path, "question", ["task:e1.1"])
+    assert [a["label"] for a in msgs(out)[0]["actions"]] == ["Retry", "Drop", "Answer"]
+    press(b, out, 0, "Answer")
+    ask = msgs(out)[-1]
+    assert ask["text"] == "What is your answer?" and ask["force_reply"]
+    b.handle(Reply("text", "use postgres", "42", ask["ref"]))
+    assert b.br.issues["e1.1"]["comments"] == ["use postgres"]
+    assert runs[-1][-3:] == ["--action", "revise", "e1.1"] and runs[-1][0] == "bash"
+
+
+def test_no_answer_button_for_other_kinds(tmp_path):
+    b, ch, out, *_ = setup(tmp_path)
+    stopped(b, tmp_path, "other", ["task:e1.1"])
+    assert "Answer" not in [a["label"] for a in msgs(out)[0]["actions"]]

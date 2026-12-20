@@ -119,6 +119,7 @@ def test_blocked_without_gate_parks_with_comment(w):
     w.plans["E1.1"] = [w.blocked("QUESTION: which db?")]
     r = run(w)
     assert r.status == "parked" and "QUESTION: which db?" in r.reason
+    assert r.kind == "question" and "task:E1.1" in r.artifacts
 
 
 def test_timeout_parks(w):
@@ -164,6 +165,7 @@ def test_revise_twice_parks(w):
     _revise_plan(w, 3)
     r = run(w)
     assert r.status == "parked" and "limit reached" in r.reason
+    assert r.kind == "review"
     assert [c[2] for c in w.calls if c[0] == "dispatch" and c[1] == "E1.1"] == ["start", "revise"]
 
 
@@ -380,6 +382,7 @@ def test_integrator_blocked_without_revise_request_parks_as_before(w):
     w.plans["E1.2"] = [w.blocked("need a human decision")]
     r = run(w)
     assert r.status == "parked" and "blocked: need a human decision" in r.reason
+    assert r.kind == "other"        # blocked without a QUESTION: not answerable from the bot
     assert not any(c[0] == "br" and c[1][0] == "update" for c in w.calls)
 
 
