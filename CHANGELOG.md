@@ -7,6 +7,11 @@ still moving).
 
 ## [Unreleased]
 
+- channels: `/status` counts only human waits and describes umbrella nodes as waiting for their child epics; `/todo` is
+  campaign-first (Needs you now / Stopped in this campaign / one line on earlier ones) with Retry, Drop and Answer
+  buttons; resolved items (epic closed, finished in another campaign, dropped) are never listed; new `/parked`.
+  `campaign todo` uses the same initiative-scoped filters; new `campaign parked`.
+
 ## [0.1.1] — 2026-06-03
 
 Fixes the v0.1.0 bootstrap blocker found by B5 smoke (S1/S2): a clean

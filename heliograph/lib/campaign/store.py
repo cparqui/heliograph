@@ -175,19 +175,49 @@ def active_item_ids(root: Path) -> set[str]:
     return out
 
 
+def _overrides_path(root: Path) -> Path:
+    return Path(root) / "overrides.json"
+
+
+def load_overrides(root: Path) -> dict[str, list[str]]:
+    """Owner decisions on stopped epics: `retry` (pull again) and `dropped` (never pull, never list)."""
+    try:
+        d = json.loads(_overrides_path(root).read_text())
+    except (OSError, ValueError):
+        d = {}
+    return {k: [str(x) for x in (d.get(k) or [])] for k in ("retry", "dropped")}
+
+
+def mark_epic(root: Path, epic: str, verb: str) -> None:
+    """verb 'retry' or 'drop': the two are exclusive, the latest decision wins."""
+    d = load_overrides(root)
+    key = {"retry": "retry", "drop": "dropped"}[verb]
+    other = "dropped" if key == "retry" else "retry"
+    d[other] = [e for e in d[other] if e != epic]
+    if epic not in d[key]:
+        d[key].append(epic)
+    Path(root).mkdir(parents=True, exist_ok=True)
+    tmp = _overrides_path(root).with_suffix(".tmp")
+    tmp.write_text(json.dumps(d, indent=1, sort_keys=True))
+    os.replace(tmp, _overrides_path(root))
+
+
 def excluded_epics(root: Path, retry_parked: bool = False) -> set[str]:
     """Epics that must not be pulled: in an unfinished campaign, already done, or parked/failed (unless retrying).
 
     A done build epic stays open in beads while it waits at its gate, so open != pullable.
     """
     out = active_item_ids(root)
-    skip = {"done"} if retry_parked else {"done", "parked", "failed"}
+    ov = load_overrides(root)
+    stopped: set[str] = set()
     for cid in list_ids(root):
         cdir = Path(root) / cid
         for epic, rec in load_state(cdir)["items"].items():
-            if rec.get("status") in skip:
+            if rec.get("status") == "done":
                 out.add(epic)
-    return out
+            elif rec.get("status") in ("parked", "failed") and not retry_parked and epic not in ov["retry"]:
+                stopped.add(epic)
+    return out | stopped | set(ov["dropped"])
 
 
 def history(root: Path, work_of_epic: dict[str, float] | None = None) -> list[dict]:

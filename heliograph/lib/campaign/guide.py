@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import store
+from channels import describe
 
 PR_URL_RE = re.compile(r"https?://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 BARE_PR_RE = re.compile(r"\bPR\s*#(\d+)", re.I)
@@ -29,6 +30,86 @@ def default_gh(args: list[str], cwd: str | Path | None = None) -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return p.stdout if p.returncode == 0 else None
+
+
+def gate_initiatives(g: dict) -> set[str]:
+    return {str(l)[len("initiative:"):] for l in (g.get("labels") or []) if str(l).startswith("initiative:")}
+
+
+def in_scope(g: dict, initiatives: Any) -> bool:
+    """The one scope predicate: a gate counts only if it carries `initiative:<x>` with x in the set ("*" = all)."""
+    if not initiatives or "*" in initiatives:
+        return True
+    return bool(gate_initiatives(g) & set(initiatives))
+
+
+def scope_initiatives(meta: Path, cfg: dict | None = None) -> list[str]:
+    """Initiatives the owner's lists cover: channels.yaml `initiatives`, else the campaign config's `initiative`, else all."""
+    try:
+        import yaml
+        v = (yaml.safe_load((Path(meta) / ".heliograph" / "channels.yaml").read_text()) or {}).get("initiatives")
+        if isinstance(v, str):
+            v = [v]
+        if v:
+            return [str(x) for x in v]
+    except Exception:  # noqa: BLE001 - no channels config: fall through
+        pass
+    ini = (cfg or {}).get("initiative")
+    return [str(ini)] if ini else ["*"]
+
+
+DEAD_STATUSES = ("closed", "tombstone", "deleted")
+
+
+class Beads:
+    """Cached, failure-tolerant view of beads issues: `lookup` for describe, `status` for the resolved-item filter."""
+
+    def __init__(self, br: Callable[..., Any]):
+        self.br, self.cache = br, {}
+
+    def lookup(self, iid: str) -> dict | None:
+        if iid not in self.cache:
+            try:
+                got = _one(self.br("show", iid))
+            except Exception:  # noqa: BLE001 - beads down or unknown id: unknown, never fatal
+                got = None
+            self.cache[iid] = got if isinstance(got, dict) and got else None
+        return self.cache[iid]
+
+    def closed(self, iid: str) -> bool:
+        """True only when beads answers and says the epic is no longer open; unknown is not closed."""
+        issue = self.lookup(iid)
+        return bool(issue) and str(issue.get("status") or "") in DEAD_STATUSES
+
+
+def camp_in_scope(camp: dict, beads: "Beads", initiatives: list[str] | None) -> bool:
+    """A campaign of another initiative is out; one whose initiative cannot be told is kept (gates are scoped strictly)."""
+    if not initiatives or "*" in initiatives:
+        return True
+    ini = describe.initiative_of(camp, beads.lookup)
+    return ini is None or ini in initiatives
+
+
+def done_elsewhere(root: Path, epic: str, here: str) -> bool:
+    """The epic's own node finished in another campaign."""
+    for cid in store.list_ids(root):
+        if cid == here:
+            continue
+        cdir = Path(root) / cid
+        recs = store.load_state(cdir)["items"]
+        for n in store.load_campaign(cdir)["items"]:
+            if n["epic"] == epic and store.is_epic_node(n) and recs.get(store.nid(n), {}).get("status") == "done":
+                return True
+    return False
+
+
+def question_of(rec: dict) -> str | None:
+    """The agent's question when the stop reason is a QUESTION: comment, else None."""
+    for text in (rec.get("reason"), rec.get("summary")):
+        m = re.search(r"QUESTION:\s*(.+)", str(text or ""), re.S)
+        if m:
+            return _clip(m.group(1), 600)
+    return None
 
 
 @dataclass
@@ -218,58 +299,103 @@ def camp_sig(cdir: Path, verb: str = "") -> str:
 
 
 def park_sig(root: Path, epic: str) -> str | None:
+    """Signature of the epic's stopped record (any of its nodes), so a button goes stale once it moved on."""
     for cid in store.list_ids(root):
-        rec = store.load_state(Path(root) / cid)["items"].get(epic)
-        if rec and rec.get("status") in ("parked", "failed", "paused"):
-            return f"{rec['status']}|{rec.get('reason')}"
+        for key, rec in store.load_state(Path(root) / cid)["items"].items():
+            if key.split("#")[0] == epic and rec.get("status") in ("parked", "failed", "paused"):
+                return f"{rec['status']}|{rec.get('reason')}"
     return None
+
+
+def is_current_state(st: dict) -> bool:
+    return st.get("status") == "draft" or describe.is_current(st)
+
+
+def gate_title(g: dict, epic: str | None, beads: "Beads") -> str:
+    """The gate in words: 'Approve the build of E1: Phase 0 build'. Never the gate id."""
+    labels = g.get("labels") or []
+    what = ("the build of" if BUILD_GATE in labels or "build-to-deploy" in (g.get("title") or "") else
+            "the plan for" if "gate:plan" in labels else "the charter for" if CHARTER_GATE in labels else None)
+    if epic and what:
+        return f"Approve {what} {describe.item_label({'id': epic, 'epic': epic}, beads.lookup)}"
+    t = describe.clean_title(g.get("title") or "")
+    return t if t and t != g["id"] else "A gate needs your decision"
 
 
 def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, owner: str,
             campaign: str | None = None, retry_parked: bool = False, include_running: bool = False,
-            gate_ok: Callable[[dict], bool] | None = None) -> list[Item]:
+            gate_ok: Callable[[dict], bool] | None = None, initiatives: list[str] | None = None) -> list[Item]:
+    """Everything waiting on the owner. Items carry `extra['current']` (belongs to a running/waiting/paused/draft
+    campaign). Resolved items (epic closed, finished in another campaign, dropped or already retried) are never listed;
+    with `initiatives` other projects' campaigns and gates are left out."""
     gh = gh or default_gh
+    beads = Beads(br)
     items: list[Item] = []
     gate_pr: dict[str, str] = {}
+    gate_camp: dict[str, str] = {}               # gate -> current campaign that owns it
+    gate_epic: dict[str, str] = {}
     awaited: dict[str, tuple[str, list[str]]] = {}
+    cur_epics: dict[str, set[str]] = {}
+    ov = store.load_overrides(root)
     cids = [c for c in store.list_ids(root) if campaign in (None, c)]
     for cid in cids:
         cdir = Path(root) / cid
         camp, st = store.load_campaign(cdir), store.load_state(cdir)
+        if not camp_in_scope(camp, beads, initiatives):
+            continue
+        current = is_current_state(st)
+        if current:
+            cur_epics[cid] = {n["epic"] for n in camp["items"]}
         for it in camp["items"]:
             rec = st["items"].get(store.nid(it), {})
             arts = rec.get("artifacts") or []
             pr = next((a[3:] for a in arts if a.startswith("pr:")), None)
             for a in arts:
-                if a.startswith("gate:") and pr:
-                    gate_pr[a[5:]] = pr
-            if rec.get("status") in ("parked", "failed", "paused"):
-                meaning, steps, retry = park_fix(rec.get("reason"), it["epic"], owner, retry_parked)
-                if rec["status"] == "blocked":
-                    continue
-                items.append(Item("parked", store.nid(it), f"{store.nid(it)} {rec['status']} in {cid}: {meaning}",
+                if a.startswith("gate:"):
+                    if pr:
+                        gate_pr[a[5:]] = pr
+                    if current:
+                        gate_camp[a[5:]] = cid
+                        gate_epic[a[5:]] = it["epic"]
+            if rec.get("status") in ("parked", "failed"):
+                epic = it["epic"]
+                if epic in ov["dropped"] or epic in ov["retry"] or beads.closed(epic) or done_elsewhere(root, epic, cid):
+                    continue                      # resolved: closed, finished elsewhere, or the owner already decided
+                meaning, steps, retry = park_fix(rec.get("reason"), epic, owner, retry_parked)
+                q = question_of(rec)
+                label = describe.item_label({**it, **rec}, beads.lookup)
+                why = describe.short_reason(q and "The agent asks: " + q or rec.get("reason") or rec.get("summary")) or meaning
+                items.append(Item("parked", store.nid(it), f"{label}: {why}",
                                   [f"Why: {_clip(rec.get('reason') or rec.get('summary') or '', 200)}"] + steps,
-                                  extra={"campaign": cid, "retryable": retry}))
+                                  extra={"campaign": cid, "retryable": retry, "epic": epic, "current": current, "status": rec["status"],
+                                         "reason_line": why, "question": q, "label": label, "meaning": meaning}))
         for e in st.get("awaited") or []:   # gates a waiting / halted campaign is held up by, with what each unblocks
             if e.get("gate"):
                 awaited[e["gate"]] = (cid, e["unblocks"])
                 gate_pr.setdefault(e["gate"], "")
+                if current:
+                    gate_camp[e["gate"]] = cid
+                    if e.get("epic"):
+                        gate_epic.setdefault(e["gate"], e["epic"])
         if st["status"] == "draft":
-            items.append(draft_item(cid, camp, st, owner))
+            d = draft_item(cid, camp, st, owner)
+            d.extra["current"] = True
+            items.append(d)
         flag = store.control(cdir)
-        if flag:
+        if flag and current:
             files = {"paused": "PAUSE", "stopped": "STOP"}[flag]
             items.append(Item("control", cid, f"Campaign {cid} is {flag} ({files} file present)",
                               [f"It holds until you remove the file: `rm campaigns/{cid}/{files}` or `campaign resume {cid}`",
                                f"Resume then continues where it stopped: `campaign run {cid}`"],
-                              extra={"campaign": cid, "control": flag}))
+                              extra={"campaign": cid, "control": flag, "current": True}))
         elif include_running and st["status"] == "running" and store.pid_alive(st.get("pid")):
             items.append(Item("running", cid, f"Campaign {cid} is running",
                               [f"Nothing needed. Progress: `campaign status`; to stop starting new items: `campaign pause {cid}`"],
-                              extra={"campaign": cid}))
+                              extra={"campaign": cid, "current": True}))
         elif st["status"] == "paused":
             items.append(Item("control", cid, f"Campaign {cid} is paused (usage or an item stopped it)",
-                              [f"If the cause is cleared, continue: `campaign run {cid}`"], extra={"campaign": cid, "control": "paused"}))
+                              [f"If the cause is cleared, continue: `campaign run {cid}`"],
+                              extra={"campaign": cid, "control": "paused", "current": True}))
     try:
         gates = _issues(br("list", "--type", "gate", "--status", "open", "--assignee", owner))
     except Exception:  # noqa: BLE001
@@ -283,19 +409,30 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
                 continue
             if g and g.get("status") != "closed":
                 gates.append(g)
+    all_cur = {e for es in cur_epics.values() for e in es}
     for g in gates:
         try:
             g = _one(br("show", g["id"])) or g
         except Exception:  # noqa: BLE001
             pass
+        if g.get("status") == "closed":
+            continue
         if campaign and g["id"] not in gate_pr:
             continue
         if gate_ok and not gate_ok(g):
             continue
+        if initiatives and not in_scope(g, initiatives):
+            continue
+        epic = gate_epic.get(g["id"]) or _epic_of(g)
         it = gate_item(g, Path(meta), owner, gh, gate_pr.get(g["id"]) or None)
+        it.title = gate_title(g, epic, beads)
+        it.extra["current"] = g["id"] in gate_camp or bool(epic and epic in all_cur)
+        it.extra["campaign"] = gate_camp.get(g["id"])
+        it.extra["delivers"] = _delivers(g)
         if g["id"] in awaited:
             cid, unblocks = awaited[g["id"]]
-            it.steps.append(f"Unblocks in campaign {cid}: {', '.join(unblocks) or 'nothing yet'}")
+            names = list(dict.fromkeys(describe.item_label({"id": n, "epic": n.split("#")[0]}, beads.lookup) for n in unblocks))
+            it.steps.append(f"Unblocks: {', '.join(names) or 'nothing yet'}")
             it.unblocks = max(it.unblocks, len(unblocks))
             it.extra["unblocks_nodes"] = ", ".join(unblocks)
         items.append(it)
@@ -303,11 +440,121 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
     return items
 
 
+def _delivers(g: dict) -> str:
+    return _clip(re.sub(r"(?s)^.*?What's being approved\s*", "", g.get("description") or "") or "", 400)
+
+
+@dataclass
+class Todo:
+    needs: list[Item]            # section 1: open gates (and drafts / holds) of the current campaign
+    stopped: list[Item]          # section 2: parked or failed in the current campaign
+    old: list[Item]              # section 3: parked or failed in earlier campaigns (counted, listed by /parked)
+    other_gates: int = 0         # open owner gates not tied to the current campaign (see /gates)
+    has_current: bool = False
+
+
+def current_campaigns(root: Path, br: Callable[..., Any], initiatives: list[str] | None = None) -> list[tuple[dict, dict]]:
+    """(campaign, state) of every running / waiting / paused / draft campaign in scope."""
+    beads = Beads(br)
+    out = []
+    for cid in store.list_ids(root):
+        try:
+            camp, st = store.load_campaign(Path(root) / cid), store.load_state(Path(root) / cid)
+        except Exception:  # noqa: BLE001 - one unreadable campaign must not hide the others
+            continue
+        if not is_current_state(st):
+            continue
+        if not camp_in_scope(camp, beads, initiatives):
+            continue
+        out.append((camp, st))
+    return out
+
+
+def sections(items: list[Item], has_current: bool) -> Todo:
+    """Split `collect` output: campaign-first. Without a current campaign every in-scope gate is shown."""
+    needs, other = [], 0
+    for i in items:
+        if i.kind in ("draft", "control"):
+            needs.append(i)
+        elif i.kind == "gate":
+            if i.extra.get("current") or not has_current:
+                needs.append(i)
+            else:
+                other += 1
+    stopped = [i for i in items if i.kind == "parked" and i.extra.get("current")]
+    old = [i for i in items if i.kind == "parked" and not i.extra.get("current")]
+    return Todo(needs, stopped, old, other, has_current)
+
+
+def build_todo(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, owner: str, initiatives: list[str] | None = None,
+               retry_parked: bool = False, gate_ok: Callable[[dict], bool] | None = None) -> Todo:
+    items = collect(root, meta, br, gh, owner, None, retry_parked, False, gate_ok, initiatives)
+    return sections(items, bool(current_campaigns(root, br, initiatives)))
+
+
+def doing_line(root: Path, br: Callable[..., Any], initiatives: list[str] | None = None) -> str:
+    """One line for 'Nothing needs you. The campaign is ...'."""
+    beads = Beads(br)
+    cur = current_campaigns(root, br, initiatives)
+    if not cur:
+        return "No campaign is running."
+    camp, st = cur[0]
+    if st.get("status") == "draft":
+        return "The campaign is a draft."
+    views = describe._views(camp, st)
+    lines = []
+    for vs in describe._epics(views):
+        w = describe._epic_words(vs, views, beads.lookup)
+        if w and w != "done":
+            lines.append(f"{describe._epic_label(vs, beads.lookup)}: {w}")
+    more = f" (and {len(lines) - 1} more)" if len(lines) > 1 else ""
+    head = lines[0] if lines else ("paused" if st.get("status") == "paused" else "waiting for earlier steps to finish")
+    return f"The campaign is {head}{more}."
+
+
 def render_item(it: Item, n: int | None = None, steps_only: bool = False) -> str:
     head = f"{n}. " if n else ""
     out = [] if steps_only else [f"{head}[{it.kind}] {it.title}"]
     out += [f"   {i}. {s}" for i, s in enumerate(it.steps, 1)]
     return "\n".join(out)
+
+
+def render_todo(t: Todo, nothing: str = "Nothing needs you.") -> str:
+    """The same three sections as /todo, as plain text (CLI)."""
+    out: list[str] = []
+    if t.needs:
+        out.append("Needs you now\n\n" + "\n\n".join(render_item(it, n) for n, it in enumerate(t.needs, 1)))
+    else:
+        out.append(nothing)
+    if t.stopped:
+        out.append("Stopped in this campaign\n\n" + "\n\n".join(render_item(it, n) for n, it in enumerate(t.stopped, 1)))
+    if t.old:
+        out.append(old_line(t, "`campaign parked`"))
+    if t.other_gates:
+        out.append(f"{t.other_gates} other open gate{'s' if t.other_gates != 1 else ''} not tied to this campaign.")
+    return "\n\n".join(out)
+
+
+def old_line(t: Todo, cmd: str = "/parked") -> str:
+    n = len(t.old)
+    return f"{n} epic{'s' if n != 1 else ''} stopped in earlier campaigns. {cmd} to review them"
+
+
+def group_old(old: list[Item]) -> dict[str, list[Item]]:
+    """Old stopped items grouped by reason (the reason line, ids stripped), biggest group first."""
+    groups: dict[str, list[Item]] = {}
+    for it in old:
+        groups.setdefault(it.extra.get("meaning") or "stopped", []).append(it)
+    return dict(sorted(groups.items(), key=lambda kv: -len(kv[1])))
+
+
+def render_parked(old: list[Item]) -> str:
+    if not old:
+        return "Nothing is parked from earlier campaigns."
+    out = []
+    for meaning, its in group_old(old).items():
+        out.append(f"{meaning[:1].upper()}{meaning[1:]} ({len(its)}):\n" + "\n".join(f"- {i.extra.get('label') or i.title}" for i in its))
+    return "\n\n".join(out)
 
 
 def render(items: list[Item]) -> str:

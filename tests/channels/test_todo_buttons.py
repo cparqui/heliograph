@@ -70,7 +70,7 @@ def test_check_merged_open_refuses_then_merged_offers_approve(tmp_path):
     b.handle(Reply("action", press_id, "42", "f1"))
     assert b.br.issues["g1"]["status"] == "closed" and b.br.issues["g1"]["reason"] == "approved: via telegram"
     last = msgs(out)[-1]
-    assert last["edit_of"] == "f1" and last["text"].startswith("Approved g1. Next: git -C heliograph pull --ff-only")
+    assert last["edit_of"] == "f1" and last["text"].startswith("Approved: Approve X. Next: git -C heliograph pull --ff-only")
 
 
 def test_approve_refused_while_open_even_with_old_button(tmp_path):
@@ -148,16 +148,23 @@ def test_pause_resume_status_buttons(tmp_path):
     assert runs[-1] == ["campaign", "resume", "c-1"]
 
 
-def test_retry_button(tmp_path):
+def test_retry_and_drop_buttons_on_stopped_item(tmp_path):
     b, ch, out, *_ = setup(tmp_path)
     b.br.issues.clear()
-    mk(tmp_path, status="halted", rec={"e1": {"status": "paused", "reason": "usage ceiling"}})
+    mk(tmp_path, status="running", rec={"e1": {"status": "parked", "reason": "no PR url recorded"}})
     b.todo()
-    press(b, out, 0, "Retry next campaign")
-    assert "retry_parked is on" in msgs(out)[-1]["text"]
-    b._retry_parked = lambda: False
-    press(b, out, 0, "Retry next campaign")
-    assert "OFF" in msgs(out)[-1]["text"]
+    assert msgs(out)[0]["text"].startswith("Nothing needs you.")
+    assert msgs(out)[1]["text"].startswith("Stopped in this campaign")
+    assert [a["label"] for a in msgs(out)[1]["actions"]] == ["Retry", "Drop"]
+    press(b, out, 1, "Retry")
+    assert store.load_overrides(tmp_path / "campaigns")["retry"] == ["e1"]
+    assert "will be tried again" in msgs(out)[-1]["text"]
+    press(b, out, 1, "Drop")
+    assert store.load_overrides(tmp_path / "campaigns") == {"retry": [], "dropped": ["e1"]}
+    assert "e1" in store.excluded_epics(tmp_path / "campaigns", retry_parked=True)
+    n = len(msgs(out))
+    b.todo()
+    assert len(msgs(out)) == n + 1 and "Stopped" not in msgs(out)[-1]["text"]      # only "Nothing needs you."
 
 
 def test_telegram_url_button_and_edit_and_allowlist(tmp_path):
