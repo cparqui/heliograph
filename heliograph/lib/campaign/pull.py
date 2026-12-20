@@ -143,8 +143,9 @@ class _Graph:
         return ([] if bad else order), bad
 
 
-def _stage_nodes(c: Candidate, cfg: dict) -> tuple[list[dict], list[str]]:
-    """Stage + gate nodes in front of epic `c`; second value = the node ids the epic must come `after`."""
+def _stage_nodes(c: Candidate, cfg: dict, charter_after: list[str] | None = None) -> tuple[list[dict], list[str]]:
+    """Stage + gate nodes in front of epic `c`; second value = the node ids the epic must come `after`.
+    `charter_after` are extra nodes the charter stage waits for (see `_charter_waits`)."""
     nodes: list[dict] = []
     prev: list[str] = []
     sw = cfg.get("stage_work") or {}
@@ -153,12 +154,24 @@ def _stage_nodes(c: Candidate, cfg: dict) -> tuple[list[dict], list[str]]:
             continue
         sid, gid = f"{c.id}#{stage}", f"{c.id}#{stage}-gate"
         base = {"epic": c.id, "track": c.track, "roadmap": c.roadmap, "series": c.series}
-        nodes.append({"id": sid, "kind": stage, "stage": stage, "after": list(prev), "title": f"{c.title} — {stage}",
+        after = list(dict.fromkeys(prev + (charter_after or []))) if stage == "charter" else list(prev)
+        nodes.append({"id": sid, "kind": stage, "stage": stage, "after": after, "title": f"{c.title} — {stage}",
                       "work": float(sw.get(stage, 1.0)), **base})
         nodes.append({"id": gid, "kind": "gate", "stage": stage, "of": sid, "after": [sid],
                       "title": f"{c.title} — {stage} approved", "work": float(sw.get("gate", 0.0)), **base})
         prev = [gid]
     return nodes, prev
+
+
+def _charter_waits(g: _Graph, iid: str, cfg: dict) -> list[str]:
+    """Open blockers of an experiment epic whose completion its charter measures: blockers of a kind in config
+    `charter_waits_for` (default build), and experiment blockers whose result is required (kind in
+    `satisfied_by_done_kinds`). The node is the blocker epic itself, i.e. its final node (after any plan stage)."""
+    waits = set(cfg.get("charter_waits_for") or [])
+    if not waits:
+        return []
+    done_kinds = set(cfg.get("satisfied_by_done_kinds") or [])
+    return [b for b in g.blockers(iid) if b in g.cands and (g.cands[b].kind in waits or g.cands[b].kind in done_kinds)]
 
 
 def _nodes_for(g: _Graph, members: list[str], cfg: dict) -> list[dict]:
@@ -171,7 +184,7 @@ def _nodes_for(g: _Graph, members: list[str], cfg: dict) -> list[dict]:
                         "work": float((cfg.get("stage_work") or {}).get("gate", 0.0))})
             continue
         c = g.cands[iid]
-        stage_nodes, tail = _stage_nodes(c, cfg)
+        stage_nodes, tail = _stage_nodes(c, cfg, _charter_waits(g, iid, cfg) if c.kind == "experiment" else None)
         out += stage_nodes
         after = list(dict.fromkeys(tail + [b for b in g.blockers(iid)]))
         out.append({"id": iid, "kind": c.kind, "epic": iid, "after": after, "title": c.title, "track": c.track,

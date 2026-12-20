@@ -156,3 +156,47 @@ def test_charter_stage_done_without_gate_when_charter_exists(tmp_path):
 def test_charter_registered_for_stage_nodes():
     from campaign.handlers import REGISTRY
     assert REGISTRY["charter"] is h.run_charter and REGISTRY["plan"]
+
+
+# ---- charter waits for the experiment's build blockers ---------------------------------
+def ordering_beads(blocker_kind="build", blocker_labels=()):
+    b = FakeBeads()
+    b.epic("X", "x", ["initiative:amoeba", "kind:experiment", "rphase:0", "needs:charter", "needs:plan"])
+    b.epic("B", "b", ["initiative:amoeba", f"kind:{blocker_kind}", "rphase:0", *blocker_labels])
+    b.depends("X", "B")
+    return b
+
+
+def nodes(cfg_over=None, **kw):
+    cfg = config.load(Path("/nonexistent"), {"initiative": "amoeba", "campaign": {"max_items": 9, "max_work": 999},
+                                             **(cfg_over or {})})
+    camp = pull(Path("/tmp/unused-charter-test"), cfg, ordering_beads(**kw), 1_800_000_000.0, save=False)
+    return {i["id"]: i for i in camp["items"]}
+
+
+def test_charter_waits_for_build_blocker_completion():
+    n = nodes(blocker_labels=["needs:plan"])
+    assert n["X#charter"]["after"] == ["X#plan-gate", "B"]      # B, not B#plan-gate: the build must finish
+    assert n["X#plan"]["after"] == []                           # plan stage unchanged
+
+
+def test_charter_without_plan_stage_waits_only_for_build():
+    b = ordering_beads()
+    b.issues["X"]["labels"].remove("needs:plan")
+    cfg = config.load(Path("/nonexistent"), {"initiative": "amoeba", "campaign": {"max_items": 9, "max_work": 999}})
+    items = {i["id"]: i for i in pull(Path("/tmp/unused-charter-test"), cfg, b, 1_800_000_000.0, save=False)["items"]}
+    assert items["X#charter"]["after"] == ["B"]
+
+
+def test_charter_waits_can_be_switched_off():
+    assert nodes({"charter_waits_for": []})["X#charter"]["after"] == ["X#plan-gate"]
+
+
+def test_charter_ignores_design_blocker_by_default():
+    assert nodes(blocker_kind="design")["X#charter"]["after"] == ["X#plan-gate"]
+
+
+def test_charter_waits_for_experiment_blocker_only_when_its_result_is_required():
+    assert nodes(blocker_kind="experiment")["X#charter"]["after"] == ["X#plan-gate", "B"]
+    n = nodes({"satisfied_by_done_kinds": []}, blocker_kind="experiment")
+    assert n["X#charter"]["after"] == ["X#plan-gate"]
