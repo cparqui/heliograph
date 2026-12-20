@@ -157,12 +157,14 @@ class _Plan(_Build):
             + [lb for lb in self.epic.get("labels") or [] if lb.startswith("repo:")]
         args = ["create", f"Plan: {self.epic.get('title', self.epic_id)}", "--type", "task", "--priority", "1",
                 "--parent", self.epic_id, "--assignee", who, "--labels", ",".join(labels),
-                "--description", self.task_description(),
-                "--design", f"Done when {plan_path(self.epic)} exists and every child epic carries label "
-                            f"{plan_label(self.epic_id)}, a repo: label, an engineer and an integrator task with --design, and ordered deps."]
+                "--description", self.task_description()]
         if self.pm:
             args += ["--actor", self.pm]
         t = _one(self.br(*args))
+        # br create has no --design; set it afterwards (= form: the text may start with a dash or quote)
+        design = (f"Done when {plan_path(self.epic)} exists and every child epic carries label "
+                  f"{plan_label(self.epic_id)}, a repo: label, an engineer and an integrator task with --design, and ordered deps.")
+        self.br("update", t["id"], f"--design={design}", *(["--actor", self.pm] if self.pm else []), json=False)
         self.log("architect_task_created", task=t.get("id"), assignee=who)
         self.load()
         return self.tasks.get(t.get("id")) or t
