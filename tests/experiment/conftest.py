@@ -9,6 +9,9 @@ from pathlib import Path
 
 import pytest
 
+# make `experiment` importable (heliograph/lib/experiment)
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "heliograph" / "lib"))
+
 FIXTURES = Path(__file__).parent / "fixtures"
 
 GOALS = """\
