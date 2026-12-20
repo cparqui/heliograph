@@ -29,7 +29,7 @@ def setup(tmp_path, gh=None, **kw):
     runs, launched = [], []
     b = Bridge(ch, FakeBr(), "tai", tmp_path / "state.json", tmp_path / "campaigns",
                run=lambda argv: runs.append(argv) or "", gh=gh or Gh(), meta=tmp_path, launch=launched.append,
-               retry_parked=kw.get("retry", lambda: True))
+               retry_parked=kw.get("retry", lambda: True), initiatives=["*"])
     b.br.gate("g1", desc=f"Merge PR {PR} for E1")
     b.br.issues["g1"]["labels"] = ["gate:build-to-deploy", "repo:heliograph"]
     return b, ch, out, runs, launched

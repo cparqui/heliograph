@@ -1,6 +1,8 @@
 # <project>/.heliograph/channels.yaml
 channel: telegram
 owner: tai                  # br assignee whose open gates are sent
+initiatives: [campaign-driver, amoeba-roadmap]   # only gates labelled initiative:<one of these>; ["*"] = all.
+                            # If omitted: taken from .heliograph/campaign*.yaml `initiative:`; none found = refuse to start
 allowed_chats: [123456789]  # numeric chat ids; everything else is ignored
 token_env: HELIOGRAPH_TELEGRAM_TOKEN   # optional: env var name
 # token_file: ~/.config/heliograph/telegram.token   # chmod 600

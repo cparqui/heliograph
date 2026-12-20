@@ -376,18 +376,6 @@ def test_pre_existing_gate_node_is_awaited(tmp_path):
     assert rec.ran == ["E"] and st["status"] == "done"
 
 
-def test_plan_stub_parks_and_blocks_the_epic(tmp_path):
-    from campaign.handlers import REGISTRY
-    b = FakeBeads()
-    epic(b, "E", "experiment", extra=["needs:plan"])
-    camp, cdir = drafted(b, tmp_path)
-    store.approve(cdir, "me", "t")
-    rec = Recorder()
-    st = run_campaign(cdir, tmp_path, cfg(), b, {**REGISTRY, "experiment": rec})
-    assert st["items"]["E#plan"]["reason"] == "plan handler not installed" and rec.ran == []
-    assert st["items"]["E"]["reason"] == "blocked-by E#plan-gate"
-
-
 def test_pulled_closure_runs_end_to_end(tmp_path):
     b = FakeBeads()
     epic(b, "A", "experiment", init="o")

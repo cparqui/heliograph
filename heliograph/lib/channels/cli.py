@@ -55,13 +55,39 @@ def build_channel(name: str, cfg: dict, project: Path):
     raise ConfigError(f"unknown channel {name!r}")
 
 
+def resolve_initiatives(cfg: dict, project: Path) -> list[str]:
+    """`initiatives` key, else the `initiative:` of each .heliograph/campaign*.yaml; refuse if neither exists."""
+    v = cfg.get("initiatives")
+    if isinstance(v, str):
+        v = [v]
+    if v:
+        return [str(x) for x in v]
+    found: list[str] = []
+    try:
+        import yaml
+        for p in sorted((project / ".heliograph").glob("campaign*.yaml")):
+            try:
+                i = (yaml.safe_load(p.read_text()) or {}).get("initiative")
+            except Exception:  # noqa: BLE001
+                continue
+            if i and str(i) not in found:
+                found.append(str(i))
+    except ImportError:
+        pass
+    if not found:
+        raise ConfigError("initiatives missing in .heliograph/channels.yaml and no initiative found in "
+                          ".heliograph/campaign*.yaml; set `initiatives: [<slug>, ...]` (or [\"*\"] for everything)")
+    return found
+
+
 def build_bridge(ch, cfg: dict, project: Path) -> Bridge:
     owner = cfg.get("owner")
     if not owner:
         raise ConfigError("owner missing in .heliograph/channels.yaml")
     cdir = project / (cfg.get("campaigns_dir") or "campaigns")
     return Bridge(ch, default_br(project), owner, project / ".heliograph" / "channels-state.json",
-                  campaigns_dir=cdir, run=default_run(project), meta=project)
+                  campaigns_dir=cdir, run=default_run(project), meta=project,
+                  initiatives=resolve_initiatives(cfg, project))
 
 
 def main(argv: list[str] | None = None, channel=None, bridge=None) -> int:

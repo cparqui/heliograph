@@ -54,9 +54,14 @@ def test_handler_gets_shared_ctx_without_awaiting(tmp_path):
     assert build_ctx(tmp_path, "x", tmp_path, cfg(), None, "s", log=lambda *a: None).budget["series"] == "s"
 
 
-@pytest.mark.parametrize("labels", [("initiative:amoeba",), ("initiative:amoeba", "kind:experiment", "needs:charter"),
-                                    ("kind:nonsense",)])
-def test_refuses_kindless_unknown_or_needs(tmp_path, labels):
+def test_needs_label_parks_without_running(tmp_path):
+    called = []
+    code, r = go(tmp_path, beads(("initiative:amoeba", "kind:experiment", "needs:charter")), lambda e, c: called.append(1))
+    assert code == 2 and r.status == "parked" and "needs:charter" in r.reason and not called
+
+
+@pytest.mark.parametrize("labels", [("initiative:amoeba",), ("kind:nonsense",)])
+def test_refuses_kindless_or_unknown(tmp_path, labels):
     called = []
     with pytest.raises(SystemExit):
         go(tmp_path, beads(labels), lambda e, c: called.append(1))
