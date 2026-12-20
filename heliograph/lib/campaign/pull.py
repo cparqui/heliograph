@@ -20,6 +20,22 @@ def _one(x: Any) -> dict:
     return (x[0] if x else {}) if isinstance(x, list) else (x or {})
 
 
+def has_charter_task(br: Callable[..., Any], issue: dict) -> bool:
+    """A charter task exists: label charter:drafted, or a (open or closed) role:researcher child task."""
+    if "charter:drafted" in (issue.get("labels") or []):
+        return True
+    for d in issue.get("dependents") or []:
+        if d.get("dependency_type") != "parent-child":
+            continue
+        try:
+            child = _one(br("show", d["id"]))
+        except Exception:  # noqa: BLE001 - an unreadable child is not evidence of a charter task
+            continue
+        if "role:researcher" in (child.get("labels") or []):
+            return True
+    return False
+
+
 def ready_candidates(br: Callable[..., Any], cfg: dict, exclude: set[str]) -> list[Candidate]:
     """Open epics of the initiative whose own (non parent-child) dependencies are all closed.
 
@@ -36,6 +52,9 @@ def ready_candidates(br: Callable[..., Any], cfg: dict, exclude: set[str]) -> li
         if issue.get("id") in exclude or set(issue.get("labels") or []) & set(cfg.get("exclude_labels") or []):
             continue
         full = _one(br("show", issue["id"]))
+        need = cfg.get("charter_required_label")
+        if need and need in (issue.get("labels") or []) and not has_charter_task(br, full):
+            continue  # needs a charter and nobody has drafted one: a human files the researcher task
         real = lambda deps: [d for d in deps or [] if d.get("dependency_type") != "parent-child"]  # noqa: E731
         if any(d.get("status") != "closed" for d in real(full.get("dependencies"))):
             continue  # waiting on another epic or a gate

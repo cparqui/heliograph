@@ -1,0 +1,130 @@
+"""Charter stage of the experiment handler and the needs:charter epic filter (fakes only)."""
+import subprocess
+from pathlib import Path
+
+from campaign import config
+from campaign.handlers import experiment as h
+from campaign.pull import pull
+from campaign.types import Ctx
+from experiment import driver as xd
+from fake_beads import FakeBeads
+from fakes import World
+
+
+def setup(tmp_path, researcher=True, charter=False):
+    w = World(tmp_path)
+    (w.meta / ".claude" / "agents" / "rae").mkdir(parents=True)
+    (w.meta / ".claude" / "agents" / "rae" / "roles.yaml").write_text("roles:\n  - name: researcher\n")
+    (w.meta / ".claude" / "roles" / "researcher.yaml").write_text("tools: [Bash]\n")
+    lab = tmp_path / "lab"
+    lab.mkdir()
+    subprocess.run(["git", "init", "-q", str(lab)], check=True)
+    series = xd.Series(lab, "s1")
+    if charter:
+        write_charter(series)
+    if researcher:
+        w.task("E1.1", assignee="rae", labels=["role:researcher"])
+    return w, series
+
+
+def write_charter(series):
+    (series.dir / "protected").mkdir(parents=True, exist_ok=True)
+    series.goals_file.write_text("goal: x\n")
+    (series.dir / "protected" / "score.py").write_text("print(1)\n")
+
+
+def run(w, lab, **kw):
+    ctx = w.ctx(budget={"series": "s1", "lab_root": str(lab), "gate_assignee": "tai", "pm_identity": "pm1"}, **kw)
+    return h.run("E1", ctx)
+
+
+def gates(w):
+    return [i for i in w.issues.values() if i["issue_type"] == "gate"]
+
+
+def test_charter_dispatches_researcher_files_gate_and_parks(tmp_path):
+    w, series = setup(tmp_path)
+    w.plans["E1.1"] = [World.ready()]
+    r = run(w, series.lab_root)
+    assert w.dispatched() == ["E1.1"]
+    (g,) = gates(w)
+    assert "gate:charter" in g["labels"] and g["assignee"] == "tai"
+    assert r.status == "parked" and r.retry and r.reason == f"awaiting gate:charter {g['id']}"
+
+
+def test_open_gate_parks_without_redispatch(tmp_path):
+    w, series = setup(tmp_path)
+    w.plans["E1.1"] = [World.ready()]
+    run(w, series.lab_root)
+    r = run(w, series.lab_root)
+    assert w.dispatched() == ["E1.1"] and len(gates(w)) == 1
+    assert r.retry and r.reason.startswith("awaiting gate:charter")
+
+
+def test_approved_gate_proceeds_to_series_run(tmp_path, monkeypatch):
+    w, series = setup(tmp_path)
+    w.plans["E1.1"] = [World.ready()]
+    run(w, series.lab_root)
+    write_charter(series)                                   # researcher's commit is in the lab
+    (g,) = gates(w)
+    g.update(status="closed", close_reason="approved: looks good")
+    called = []
+    monkeypatch.setattr(h, "_launch", lambda s, c, p: (called.append(s.name), (0, ""))[1])
+    monkeypatch.setattr(xd.Series, "load_state", lambda self: {"halted": {"reason": "SUCCESS: all met"}, "round": 1})
+    r = run(w, series.lab_root)
+    assert r.status == "done" and w.dispatched() == ["E1.1"]
+
+
+def test_revise_gate_redispatches_researcher_once(tmp_path):
+    w, series = setup(tmp_path)
+    w.plans["E1.1"] = [World.ready(), World.ready()]
+    run(w, series.lab_root)
+    (g,) = gates(w)
+    g.update(status="closed", close_reason="revise: threshold is 0.8 not 0.9")
+    r = run(w, series.lab_root)
+    assert w.dispatched() == ["E1.1", "E1.1"]
+    assert [c[2] for c in w.calls if c[0] == "dispatch"] == ["start", "revise"]
+    assert any("threshold is 0.8" in c["text"] for c in w.issues["E1.1"]["comments"])
+    new = [x for x in gates(w) if x["status"] == "open"]
+    assert len(new) == 1 and r.retry and new[0]["id"] in r.reason
+    # a second revise is refused: one automatic revision only
+    new[0].update(status="closed", close_reason="revise: again")
+    r = run(w, series.lab_root)
+    assert r.status == "parked" and not r.retry and w.dispatched() == ["E1.1", "E1.1"]
+
+
+def test_no_researcher_task_parks(tmp_path):
+    w, series = setup(tmp_path, researcher=False)
+    r = run(w, series.lab_root)
+    assert r.status == "parked" and "role:researcher" in r.reason and not gates(w)
+
+
+def test_existing_charter_without_gate_skips_stage(tmp_path, monkeypatch):
+    w, series = setup(tmp_path, charter=True)
+    monkeypatch.setattr(h, "_launch", lambda s, c, p: (0, ""))
+    monkeypatch.setattr(xd.Series, "load_state", lambda self: {"halted": {"reason": "SUCCESS: ok"}, "round": 1})
+    assert run(w, series.lab_root).status == "done" and not w.dispatched()
+
+
+# ---- needs:charter filter ----------------------------------------------------
+def pulled(b):
+    cfg = config.load(Path("/nonexistent"), {"initiative": "amoeba", "campaign": {"max_items": 9, "max_work": 999}})
+    camp = pull(Path("/tmp/unused-charter-test"), cfg, b, 1_800_000_000.0, save=False)
+    return [i["epic"] for i in camp["items"]] if camp else []
+
+
+def charter_beads():
+    b = FakeBeads()
+    for e, extra in (("none", []), ("drafted", ["charter:drafted"]), ("task", []), ("closedtask", [])):
+        b.epic(e, e, ["initiative:amoeba", "kind:experiment", "rphase:0", "needs:charter", *extra])
+    b.child("task.1", "task")
+    b.issues["task.1"]["labels"] = ["role:researcher"]
+    b.child("closedtask.1", "closedtask", status="closed")
+    b.issues["closedtask.1"]["labels"] = ["role:researcher"]
+    return b
+
+
+def test_needs_charter_filter():
+    ids = pulled(charter_beads())
+    assert "none" not in ids
+    assert {"drafted", "task", "closedtask"} <= set(ids)

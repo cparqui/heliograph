@@ -1,0 +1,40 @@
+# Charter for experiment series <SERIES>. Copy to <lab>/<series folder>/goals.yaml and fill in.
+# Every value marked FROM-SOURCE must be copied from the roadmap entry / epic description, never invented.
+# The driver re-reads this file before each step.
+
+goal: >
+  FROM-SOURCE: what the series asks, the fixed starting point, what is off limits, what each round
+  must report (cost next to quality). Name the held-out rule: tune split only; the driver runs hold-out once.
+
+tuning_model: FROM-SOURCE        # the driver sets --model from this
+also_evaluate: []                # report-only extra models; each multiplies round time
+eval_timeout_s: 1800
+
+# --- Stopping: success --------------------------------------------------------------
+# SUCCESS only when EVERY metric meets its threshold on tune and then once on the held-out split.
+thresholds:                      # FROM-SOURCE: one entry per metric the scorer writes to metrics.json
+  precision: {min: 0.0}
+holdout_margin: 0.0
+
+# --- Stopping: give up --------------------------------------------------------------
+max_rounds: 10                   # FROM-SOURCE
+plateau: {rounds: 10, min_gain: 0.0}   # FROM-SOURCE (rounds > max_rounds disables it)
+max_consecutive_failures: 2
+
+usage:                           # fractions of the subscription limits; copy the lab's usual values
+  five_hour_ceiling: 0.60
+  five_hour_ceiling_at_reset: 0.90
+  weekly_ceiling: 0.70
+  weekly_share: 0.30
+  call_guard_usd: 6
+
+models:                          # FROM-SOURCE
+  analyze: opus
+  plan: opus
+  implement: sonnet
+
+# The scorer is protected/score.py. {round_dir} is filled in by the driver; the command must write
+# {round_dir}/metrics.json (tune) or metrics_holdout.json (holdout) and exit 0.
+scorer:
+  tune_cmd: "uv run python <SERIES_PATH>/protected/score.py --split tune {round_dir}"
+  holdout_cmd: "uv run python <SERIES_PATH>/protected/score.py --split holdout {round_dir}"

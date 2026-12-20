@@ -1,6 +1,6 @@
 # {{project_name}} workflow conventions
 
-Authoritative for every agent in this project — PM, architect, engineer, integrator, devops. Worker identities read this at session start (via their bank's directives + the dispatch envelope's references). See `CLAUDE.md` for the PM-side entry point.
+Authoritative for every agent in this project — PM, architect, engineer, researcher, integrator, devops. Worker identities read this at session start (via their bank's directives + the dispatch envelope's references). See `CLAUDE.md` for the PM-side entry point.
 
 ## br as source of truth
 
@@ -60,6 +60,7 @@ Initiative membership encoded by `initiative:<slug>` label on all related epics 
 | **architect** | design | Authors complete technical designs (`<topic>-tdd.md`). |
 | **engineer** | build | Implements task-scoped code in a single repo, in a worktree on a per-task branch. |
 | **integrator** | build → deploy hand-off | Reviews + tests + merges task branches. Talks directly to engineers via br comments + status. Opens the epic → main PR. |
+| **researcher** | experiment charter | Drafts an experiment series' charter (goals.yaml, protected scorer + tests, charter note) and stops at `gate:charter`. Never runs the experiment. |
 | **devops** | deploy | Everything after "code is ready": PR merge, env updates, CI/CD, monitoring. |
 
 **Deferred:** `product` (the user is the voice for v1).
