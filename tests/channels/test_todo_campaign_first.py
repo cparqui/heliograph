@@ -62,7 +62,8 @@ def world(tmp_path):
          {"pl-p0#plan": {"status": "done"}, "pl-p0#plan-gate": {"status": "done"},
           "pl-p0": {"status": "done", "artifacts": kids, "summary": "umbrella: waiting for 3 child epics"},
           "pl-k1": {"status": "in_progress"},
-          "pl-k2": {"status": "parked", "reason": "QUESTION: should the judge use the held-out set or the dev set?"},
+          "pl-k2": {"status": "parked", "kind": "question", "artifacts": ["task:pl-k2.1"],
+                    "reason": "QUESTION: should the judge use the held-out set or the dev set?"},
           "pl-k3": {"status": "failed", "reason": "review loop exhausted after 2 revisions"},
           "pl-q#plan": {"status": "done", "awaiting": "g-plan"}, "pl-q#plan-gate": {"status": "waiting", "awaiting": "g-plan"}},
          awaited=[{"gate": "g-plan", "node": "pl-q#plan-gate", "epic": "pl-q", "unblocks": ["pl-q"]},
@@ -160,17 +161,20 @@ def test_nothing_needs_you_says_what_the_campaign_is_doing(tmp_path):
     assert "Stopped in this campaign" not in "".join(m["text"] for m in ms)
 
 
-def test_answer_button_records_answer_and_queues_retry(tmp_path):
+def test_answer_button_comments_on_the_task_and_redispatches(tmp_path):
     br, _ = world(tmp_path)
+    br.issues["pl-k2.1"] = {"id": "pl-k2.1", "comments": []}
     b, say = bridge(tmp_path, br)
+    b.run = lambda cmd: runs.append(cmd)
+    runs = []
     ms = say("/todo")
     ans = next(a for a in ms[1]["actions"] if a["label"] == "Answer")
     b.handle(Reply("action", ans["id"], "42", ms[1]["ref"]))
     prompt = json.loads(Path(tmp_path / "out.jsonl").read_text().splitlines()[-1])
-    assert "Judge drift" in prompt["text"] and "pl-k2" not in prompt["text"]
+    assert prompt["text"] == "What is your answer?"
     b.handle(Reply("text", "use the dev set", "42", prompt["ref"]))
-    assert br.issues["pl-k2"]["comments"][-1]["text"] == "ANSWER: use the dev set"
-    assert store.load_overrides(tmp_path / "campaigns")["retry"] == ["pl-k2"]
+    assert "use the dev set" in str(br.issues["pl-k2.1"]["comments"])
+    assert runs[-1][-3:] == ["--action", "revise", "pl-k2.1"]
 
 
 def test_cli_filters_match_the_bridge(tmp_path):

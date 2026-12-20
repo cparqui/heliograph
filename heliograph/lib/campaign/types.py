@@ -26,4 +26,5 @@ class Result:
     artifacts: list[str] = field(default_factory=list)  # PR/branch/gate ids, log paths
     cost: dict[str, Any] = field(default_factory=dict)  # e.g. {"dispatches": 3, "wall_s": 5400}
     retry: bool = False                  # parked only temporarily (paused/stopped/usage): a resumed run picks it up again
+    kind: str = "other"                  # park class: transient | question | review | crash | other (drives auto-retry / resume)
     awaiting: str | None = None          # id of the human gate the handler filed/found: the driver waits on it instead of parking

@@ -269,9 +269,19 @@ def draft_item(cid: str, camp: dict, st: dict, owner: str) -> Item:
                 unblocks=len(camp["items"]), extra={"campaign": cid})
 
 
-def park_fix(reason: str | None, epic: str, owner: str, retry_parked: bool) -> tuple[str, list[str], bool]:
-    """(meaning, steps, retryable)"""
+def park_fix(reason: str | None, epic: str, owner: str, retry_parked: bool, kind: str | None = None) -> tuple[str, list[str], bool]:
+    """(meaning, steps, retryable). `kind` is the park class (transient | question | review | crash | other)."""
     r = (reason or "").lower()
+    resume = f"Resume it in the running campaign: press Retry, or `br comments add {epic} --message \"retry\" --actor {owner}` (Drop: comment `drop`)."
+    if kind == "question":
+        return ("an agent asked a question and is waiting for your answer",
+                ["Press Answer and reply; the campaign re-dispatches the same worker with your answer.",
+                 f"Or comment on the blocked task, then the campaign resumes by itself. {resume}"], True)
+    if kind == "transient":
+        return ("a temporary problem (dispatch, capacity, assignee, git or network); automatic retries ran out",
+                ["Fix the cause (see Why), then " + resume[0].lower() + resume[1:]], True)
+    if kind == "crash":
+        return ("the handler crashed twice", [f"Read the trace: `br comments list {epic}`", resume], True)
     if "usage" in r or "paused" in r or "stopped" in r:
         return ("hit the Claude usage ceiling or was paused", ["Nothing to do: it resumes by itself when usage has room "
                 "(or run `campaign resume <id>` if you paused it)."], True)
@@ -301,9 +311,9 @@ def camp_sig(cdir: Path, verb: str = "") -> str:
 def park_sig(root: Path, epic: str) -> str | None:
     """Signature of the epic's stopped record (any of its nodes), so a button goes stale once it moved on."""
     for cid in store.list_ids(root):
-        for key, rec in store.load_state(Path(root) / cid)["items"].items():
-            if key.split("#")[0] == epic and rec.get("status") in ("parked", "failed", "paused"):
-                return f"{rec['status']}|{rec.get('reason')}"
+        rec = store.load_state(Path(root) / cid)["items"].get(epic)
+        if rec and rec.get("status") in ("parked", "failed", "paused"):
+            return f"{rec['status']}|{rec.get('reason')}|{rec.get('kind')}|{rec.get('resumes', 0)}"
     return None
 
 
@@ -336,7 +346,6 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
     gate_epic: dict[str, str] = {}
     awaited: dict[str, tuple[str, list[str]]] = {}
     cur_epics: dict[str, set[str]] = {}
-    ov = store.load_overrides(root)
     cids = [c for c in store.list_ids(root) if campaign in (None, c)]
     for cid in cids:
         cdir = Path(root) / cid
@@ -357,18 +366,20 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
                     if current:
                         gate_camp[a[5:]] = cid
                         gate_epic[a[5:]] = it["epic"]
-            if rec.get("status") in ("parked", "failed"):
+            if rec.get("status") in ("parked", "failed"):      # a usage pause resumes by itself: not stopped
                 epic = it["epic"]
-                if epic in ov["dropped"] or epic in ov["retry"] or beads.closed(epic) or done_elsewhere(root, epic, cid):
-                    continue                      # resolved: closed, finished elsewhere, or the owner already decided
-                meaning, steps, retry = park_fix(rec.get("reason"), epic, owner, retry_parked)
+                if beads.closed(epic) or done_elsewhere(root, epic, cid):
+                    continue                      # resolved: closed or finished in another campaign
+                meaning, steps, retry = park_fix(rec.get("reason"), epic, owner, retry_parked, rec.get("kind"))
                 q = question_of(rec)
+                task = next((a[5:] for a in arts if a.startswith("task:")), "")
                 label = describe.item_label({**it, **rec}, beads.lookup)
                 why = describe.short_reason(q and "The agent asks: " + q or rec.get("reason") or rec.get("summary")) or meaning
                 items.append(Item("parked", store.nid(it), f"{label}: {why}",
                                   [f"Why: {_clip(rec.get('reason') or rec.get('summary') or '', 200)}"] + steps,
                                   extra={"campaign": cid, "retryable": retry, "epic": epic, "current": current, "status": rec["status"],
-                                         "reason_line": why, "question": q, "label": label, "meaning": meaning}))
+                                         "reason_line": why, "question": q, "label": label, "meaning": meaning,
+                                         "task": task, "pkind": rec.get("kind") or "other", "pstatus": rec["status"]}))
         for e in st.get("awaited") or []:   # gates a waiting / halted campaign is held up by, with what each unblocks
             if e.get("gate"):
                 awaited[e["gate"]] = (cid, e["unblocks"])

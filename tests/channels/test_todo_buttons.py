@@ -148,25 +148,6 @@ def test_pause_resume_status_buttons(tmp_path):
     assert runs[-1] == ["campaign", "resume", "c-1"]
 
 
-def test_retry_and_drop_buttons_on_stopped_item(tmp_path):
-    b, ch, out, *_ = setup(tmp_path)
-    b.br.issues.clear()
-    mk(tmp_path, status="running", rec={"e1": {"status": "parked", "reason": "no PR url recorded"}})
-    b.todo()
-    assert msgs(out)[0]["text"].startswith("Nothing needs you.")
-    assert msgs(out)[1]["text"].startswith("Stopped in this campaign")
-    assert [a["label"] for a in msgs(out)[1]["actions"]] == ["Retry", "Drop"]
-    press(b, out, 1, "Retry")
-    assert store.load_overrides(tmp_path / "campaigns")["retry"] == ["e1"]
-    assert "will be tried again" in msgs(out)[-1]["text"]
-    press(b, out, 1, "Drop")
-    assert store.load_overrides(tmp_path / "campaigns") == {"retry": [], "dropped": ["e1"]}
-    assert "e1" in store.excluded_epics(tmp_path / "campaigns", retry_parked=True)
-    n = len(msgs(out))
-    b.todo()
-    assert len(msgs(out)) == n + 1 and "Stopped" not in msgs(out)[-1]["text"]      # only "Nothing needs you."
-
-
 def test_telegram_url_button_and_edit_and_allowlist(tmp_path):
     tr = FakeTransport()
     t = Telegram(tr, ["42"], tmp_path / "off")
@@ -185,3 +166,42 @@ def test_todo_command_and_foreign_ids_rejected(tmp_path):
     assert "Merge it yourself" in msgs(out)[0]["text"]
     b.handle(Reply("action", "g:../x:A:12345678", "42", "f1"))
     assert runs == []
+
+
+def stopped(b, tmp_path, kind, arts=()):
+    b.br.issues.clear()
+    b.br.issues["e1"] = {"id": "e1", "comments": []}
+    b.br.issues["e1.1"] = {"id": "e1.1", "comments": []}
+    cdir = mk(tmp_path, status="halted", rec={"e1": {"status": "failed", "reason": "r", "kind": kind, "artifacts": list(arts)}})
+    st = store.load_state(cdir)
+    st["halted"] = {"reason": "awaiting human"}      # #19: a campaign with stopped items waits for the owner, so it is current
+    store.save_state(cdir, st)
+    b.todo()
+
+
+def test_stopped_item_has_retry_and_drop_that_comment_on_the_epic(tmp_path):
+    b, ch, out, runs, _ = setup(tmp_path)
+    stopped(b, tmp_path, "transient")
+    assert [a["label"] for a in msgs(out)[1]["actions"]] == ["Retry", "Drop"]
+    press(b, out, 1, "Retry")
+    assert b.br.issues["e1"]["comments"] == ["retry"] and "retry recorded" in msgs(out)[-1]["text"]
+    press(b, out, 1, "Drop")
+    assert b.br.issues["e1"]["comments"] == ["retry", "drop"]
+
+
+def test_answer_flow_posts_comment_and_redispatches_with_revise(tmp_path):
+    b, ch, out, runs, _ = setup(tmp_path)
+    stopped(b, tmp_path, "question", ["task:e1.1"])
+    assert [a["label"] for a in msgs(out)[1]["actions"]] == ["Retry", "Drop", "Answer"]
+    press(b, out, 1, "Answer")
+    ask = msgs(out)[-1]
+    assert ask["text"] == "What is your answer?" and ask["force_reply"]
+    b.handle(Reply("text", "use postgres", "42", ask["ref"]))
+    assert b.br.issues["e1.1"]["comments"] == ["use postgres"]
+    assert runs[-1][-3:] == ["--action", "revise", "e1.1"] and runs[-1][0] == "bash"
+
+
+def test_no_answer_button_for_other_kinds(tmp_path):
+    b, ch, out, *_ = setup(tmp_path)
+    stopped(b, tmp_path, "other", ["task:e1.1"])
+    assert "Answer" not in [a["label"] for a in msgs(out)[1]["actions"]]

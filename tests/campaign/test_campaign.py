@@ -25,6 +25,24 @@ def cfg(**over):
     return config.load(Path("/nonexistent"), over)
 
 
+class Clk:
+    """Fake clock: sleeping advances time, so a campaign that waits on its owner ends quickly."""
+    def __init__(self):
+        self.t = NOW
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def run_stopping(cdir, tmp_path, b, reg, **over):
+    """Run a campaign that is expected to stop an item and then wait for the owner (ends halted: awaiting human)."""
+    clk = Clk()
+    return run_campaign(cdir, tmp_path, cfg(wait_gate_h=0.001, **over), b, reg, now=clk.now, sleep=clk.sleep)
+
+
 def beads():
     b = FakeBeads()
     b.epic("e1", "A0.0.1 vote", ["initiative:amoeba", "kind:experiment", "track:A", "rphase:0", "roadmap:A0.0.1"],
@@ -120,8 +138,12 @@ def test_done_and_parked_epics_are_not_pulled_again(tmp_path):
     # parked epics: excluded unless retry_parked
     cdir2 = tmp_path / second["id"]
     store.approve(cdir2, "me", "t")
-    run_campaign(cdir2, tmp_path, cfg(), b, {"experiment": lambda e, x: Result("parked", "needs human", reason="r")})
+    run_stopping(cdir2, tmp_path, b, {"experiment": lambda e, x: Result("parked", "needs human", reason="r")})
     parked = second["items"][0]["epic"]
+    assert parked in store.excluded_epics(tmp_path)         # its campaign still waits for the owner: active
+    st2 = store.load_state(cdir2)
+    st2["status"] = "done"                                  # the owner closed the campaign out
+    store.save_state(cdir2, st2)
     assert parked in store.excluded_epics(tmp_path) and parked not in store.excluded_epics(tmp_path, retry_parked=True)
 
 
@@ -175,13 +197,13 @@ def test_driver_records_results_and_parks_unknown_kind(tmp_path):
     c["items"][2]["kind"] = "weird"
     store.save_campaign(cdir, c)
     store.approve(cdir, "me", "t")      # re-freeze after the edit
-    st = run_campaign(cdir, tmp_path, cfg(), b, {"experiment": exp, "weird2": exp})
-    assert st["status"] == "done"
+    st = run_stopping(cdir, tmp_path, b, {"experiment": exp, "weird2": exp})
+    assert st["status"] == "halted" and st["halted"]["reason"] == "awaiting human"   # e3 stopped: the owner is awaited
     assert [s[0] for s in seen] == ["e1", "e2"] and seen[0][1] == "e0.0.1-vote"
     assert st["items"]["e3"]["status"] == "parked" and "no handler" in st["items"]["e3"]["reason"]
     assert "campaign" in b.issues["e1"]["comments"][-1]["text"]
     kinds = [e["kind"] for e in DecisionLog(cdir).entries() if e["type"] == "decision"]
-    assert kinds.count("item_done") == 2 and "finish" in kinds
+    assert kinds.count("item_done") == 2 and "halt" in kinds and "finish" not in kinds
 
 
 def test_driver_resumes_and_skips_terminal_items(tmp_path):
@@ -210,10 +232,10 @@ def test_driver_halts_after_consecutive_failures_and_catches_crashes(tmp_path):
     def boom(epic, ctx):
         raise RuntimeError("kaput")
 
-    st = run_campaign(cdir, tmp_path, cfg(max_consecutive_failures=2), beads(), {"experiment": boom})
+    st = run_stopping(cdir, tmp_path, beads(), {"experiment": boom}, max_consecutive_failures=2)
     assert st["status"] == "halted" and "2 failures" in st["halted"]["reason"]
     assert st["items"]["e1"]["status"] == "failed" and "kaput" in st["items"]["e1"]["summary"]
-    assert st["items"].get("e3") is None
+    assert st["items"]["e3"]["status"] == "retry_wait"       # crashes are retried once before they count
 
 
 def test_driver_stop_file_halts(tmp_path):
@@ -328,8 +350,7 @@ def test_report_digest_sections(tmp_path):
     cdir, camp = drafted(tmp_path)
     store.approve(cdir, "me", "2026-12-20T00:00:00Z")
     b = beads()
-    run_campaign(cdir, tmp_path, cfg(), b, {"experiment": lambda e, c: Result("done", "ok") if e == "e1" else Result("parked", "needs charter", reason="gate:charter open")},
-                 now=lambda: NOW)
+    run_stopping(cdir, tmp_path, b, {"experiment": lambda e, c: Result("done", "ok") if e == "e1" else Result("parked", "needs charter", reason="gate:charter open")})
     text = report.build_digest(tmp_path, NOW - 3600, NOW + 5, b)
     assert "## Finished" in text and "e1" in text
     assert "needs you" in text and "gate:charter open" in text
