@@ -188,9 +188,19 @@ def draft_item(cid: str, camp: dict, st: dict, owner: str) -> Item:
                 unblocks=len(camp["items"]), extra={"campaign": cid})
 
 
-def park_fix(reason: str | None, epic: str, owner: str, retry_parked: bool) -> tuple[str, list[str], bool]:
-    """(meaning, steps, retryable)"""
+def park_fix(reason: str | None, epic: str, owner: str, retry_parked: bool, kind: str | None = None) -> tuple[str, list[str], bool]:
+    """(meaning, steps, retryable). `kind` is the park class (transient | question | review | crash | other)."""
     r = (reason or "").lower()
+    resume = f"Resume it in the running campaign: press Retry, or `br comments add {epic} --message \"retry\" --actor {owner}` (Drop: comment `drop`)."
+    if kind == "question":
+        return ("an agent asked a question and is waiting for your answer",
+                ["Press Answer and reply; the campaign re-dispatches the same worker with your answer.",
+                 f"Or comment on the blocked task, then the campaign resumes by itself. {resume}"], True)
+    if kind == "transient":
+        return ("a temporary problem (dispatch, capacity, assignee, git or network); automatic retries ran out",
+                ["Fix the cause (see Why), then " + resume[0].lower() + resume[1:]], True)
+    if kind == "crash":
+        return ("the handler crashed twice", [f"Read the trace: `br comments list {epic}`", resume], True)
     if "usage" in r or "paused" in r or "stopped" in r:
         return ("hit the Claude usage ceiling or was paused", ["Nothing to do: it resumes by itself when usage has room "
                 "(or run `campaign resume <id>` if you paused it)."], True)
@@ -221,7 +231,7 @@ def park_sig(root: Path, epic: str) -> str | None:
     for cid in store.list_ids(root):
         rec = store.load_state(Path(root) / cid)["items"].get(epic)
         if rec and rec.get("status") in ("parked", "failed", "paused"):
-            return f"{rec['status']}|{rec.get('reason')}"
+            return f"{rec['status']}|{rec.get('reason')}|{rec.get('kind')}|{rec.get('resumes', 0)}"
     return None
 
 
@@ -244,12 +254,12 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
                 if a.startswith("gate:") and pr:
                     gate_pr[a[5:]] = pr
             if rec.get("status") in ("parked", "failed", "paused"):
-                meaning, steps, retry = park_fix(rec.get("reason"), it["epic"], owner, retry_parked)
-                if rec["status"] == "blocked":
-                    continue
+                meaning, steps, retry = park_fix(rec.get("reason"), it["epic"], owner, retry_parked, rec.get("kind"))
+                task = next((a[5:] for a in arts if a.startswith("task:")), "")
                 items.append(Item("parked", store.nid(it), f"{store.nid(it)} {rec['status']} in {cid}: {meaning}",
                                   [f"Why: {_clip(rec.get('reason') or rec.get('summary') or '', 200)}"] + steps,
-                                  extra={"campaign": cid, "retryable": retry}))
+                                  extra={"campaign": cid, "retryable": retry, "epic": it["epic"], "task": task,
+                                         "pkind": rec.get("kind") or "other", "pstatus": rec["status"]}))
         for e in st.get("awaited") or []:   # gates a waiting / halted campaign is held up by, with what each unblocks
             if e.get("gate"):
                 awaited[e["gate"]] = (cid, e["unblocks"])
