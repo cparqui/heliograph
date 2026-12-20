@@ -34,6 +34,12 @@ from typing import Callable
 
 import yaml
 
+LIB = Path(__file__).resolve().parents[1]
+if str(LIB) not in sys.path:  # pragma: no cover - import convenience
+    sys.path.insert(0, str(LIB))
+from usage import (WINDOW_S, UsageGate, UsageHalt, UsageInterrupted,  # noqa: E402,F401
+                   five_hour_ceiling, resume_at)
+
 HERE = Path(__file__).resolve().parent
 PROMPTS = HERE / "prompts"
 SERIES_REL = Path("workflows") / "experiment" / "series"  # relative to the lab root
@@ -41,7 +47,6 @@ LOGBOOK_REL = Path("docs") / "logbook"
 RUNS_REL = Path("runs")
 PROTECTED_BRANCHES = ("main", "master")
 TOOLS = "Read,Grep,Glob,Edit,Write,Bash(python3 -I:*),Bash(uv run:*),Bash(git diff:*),Bash(git status:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(wc:*)"
-WINDOW_S = 5 * 3600
 CLAUDE_STEPS = {"baseline", "plan", "implement"}  # "run" uses local models only
 NEXT = {"baseline": "plan", "plan": "implement", "implement": "run", "run": "plan"}
 COMMIT_PATHS = ("docs", "workflows", "lab", "tests")
@@ -214,27 +219,7 @@ def ensure_branch(s: Series) -> str:
     return s.branch
 
 
-# --- Pure budget helpers ---------------------------------------------------------------------
-
-
-def five_hour_ceiling(u: dict, reset: float | None, at: float) -> float:
-    """The 5-hour ceiling at time `at`: rises linearly from `five_hour_ceiling` when the window opens
-    to `five_hour_ceiling_at_reset` when it resets (flat if the latter is unset or the reset unknown)."""
-    start = u["five_hour_ceiling"]
-    end = u.get("five_hour_ceiling_at_reset", start)
-    if not reset:
-        return start
-    elapsed = min(1.0, max(0.0, 1 - (reset - at) / WINDOW_S))
-    return start + (end - start) * elapsed
-
-
-def resume_at(u: dict, five: float, reset: float) -> float:
-    """When the rising ceiling passes `five` (if usage stays put), else just after the reset."""
-    start = u["five_hour_ceiling"]
-    end = u.get("five_hour_ceiling_at_reset", start)
-    if five < end and end > start:
-        return reset - WINDOW_S * (1 - max(0.0, five - start) / (end - start)) + 60
-    return reset + 60
+# --- Formatting helpers ---------------------------------------------------------------------
 
 
 def fmt_clock(t: float) -> str:
@@ -268,8 +253,11 @@ def guard(cmd: list[str], seconds: int) -> list[str]:
 
 class Driver:
     def __init__(self, series: Series, *, sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], float] = time.time, out: Callable[..., None] = print):
+                 clock: Callable[[], float] = time.time, out: Callable[..., None] = print,
+                 probe: Callable[[], dict] | None = None):
+        """`probe` (optional) returns a rate-limit `unifiedWindows` dict; default is a tiny haiku call."""
         self.s = series
+        self._probe = probe
         self.sleep = sleep
         self.clock = clock
         self.out = out
@@ -301,7 +289,8 @@ class Driver:
                 usage, turns = ev.get("usage") or {}, ev.get("num_turns")
                 failed = bool(ev.get("is_error"))
         if win:
-            self.record_usage(st, win)
+            self.gate(st).record_usage(win)
+            self._last_win = win
         if failed:
             raise RuntimeError(f"{label}: {text[:300]}")
         if cost is None:
@@ -314,15 +303,32 @@ class Driver:
                             "five_hour": st["usage"].get("five_hour"), "weekly": st["usage"].get("seven_day")})
         return text
 
-    def record_usage(self, st: dict, win: dict) -> None:
-        st["usage"] = {k: v.get("utilization") for k, v in win.items()} | {
-            "resets": {k: v.get("resetsAt") for k, v in win.items()}, "read_at": self.clock()}
-        if st["baseline_weekly"] is None and st["usage"].get("seven_day") is not None:
-            st["baseline_weekly"] = st["usage"]["seven_day"]
+    def gate(self, st: dict) -> UsageGate:
+        """The shared usage gate, working directly on this run's state dict (state.json `usage` etc.)."""
+        return UsageGate(None, lambda: self.goals()["usage"], probe=lambda: self.probe_windows(st),
+                         now=self.clock, sleep=self.sleep, log=self._gate_log, state=st,
+                         persist=lambda: self.s.save_state(st))
 
-    def probe(self, st: dict) -> None:
-        """One tiny call to learn current utilization."""
+    def probe_windows(self, st: dict) -> dict:
+        """One tiny call to learn current utilization; returns its rate-limit windows."""
+        if self._probe:
+            return self._probe()
+        self._last_win = None
         self.claude(st, "Reply OK", "haiku", "probe")
+        return self._last_win or {}
+
+    def _gate_log(self, event: str, d: dict) -> None:
+        if event == "usage_probe_failed":
+            self.out(f"usage probe failed, retrying in 10 min: {d['error']}", flush=True)
+        elif event == "usage_wait_weekly":
+            u = self.goals()["usage"]
+            self.out(f"workflow has used {d['used']:.0%} of the weekly limit (share {u['weekly_share']:.0%}); "
+                     f"waiting for the weekly reset {fmt_when(d['until'])} (raise weekly_share in goals.yaml to go on sooner)",
+                     flush=True)
+        elif event == "usage_wait_5h":
+            reset = d["window_resets"]
+            self.out(f"5-hour usage {d['five_hour']:.0%} >= {d['ceiling']:.0%}; sleeping until {fmt_clock(d['until'])}"
+                     + (f" (window resets {fmt_clock(reset)})" if reset else ""), flush=True)
 
     def check_pause_or_stop(self, st: dict) -> None:
         if self.s.stop.exists():
@@ -330,63 +336,14 @@ class Driver:
         if self.s.pause.exists():
             raise Halt("paused (PAUSE file present; `run` removes it and resumes)")
 
-    def wait_until(self, st: dict, end: float) -> None:
-        while self.clock() < end:
-            self.check_pause_or_stop(st)
-            self.sleep(30)
-
     def check_budget(self, st: dict) -> None:
         """Block until there is room under the ceilings, or halt if there never will be."""
-        failed_probes = 0
-        while True:
-            self.check_pause_or_stop(st)
-            u = self.goals()["usage"]
-            # Probe if there is no reading, or (before a Claude step) if it is old: you may have used Claude since.
-            if not st["usage"] or (st["step"] in CLAUDE_STEPS and self.clock() - st["usage"].get("read_at", 0) > 600):
-                st["usage"] = {}
-                try:
-                    self.probe(st)
-                except RuntimeError as exc:
-                    if not st["usage"]:  # no reading at all (e.g. the window is used up): wait, don't crash
-                        failed_probes += 1
-                        if failed_probes > 36:
-                            raise Halt(f"usage probe keeps failing: {exc}") from exc
-                        self.out(f"usage probe failed, retrying in 10 min: {exc}", flush=True)
-                        self.wait_until(st, self.clock() + 600)
-                        continue
-            five, week = st["usage"].get("five_hour") or 0, st["usage"].get("seven_day") or 0
-            base = st["baseline_weekly"] or 0
-            if week >= u["weekly_ceiling"]:
-                raise Halt(f"weekly usage {week:.0%} reached the ceiling {u['weekly_ceiling']:.0%}")
-            week_reset = (st["usage"].get("resets") or {}).get("seven_day")
-            if week_reset and st.get("week_reset") and week_reset > st["week_reset"] + 60:
-                st["baseline_weekly"] = base = week  # a new week began: the share renews
-            if week_reset:
-                st["week_reset"] = week_reset
-            if week - base >= u["weekly_share"]:
-                if week_reset and week_reset > self.clock():  # wait for the weekly reset, as the 5-hour ceiling does
-                    self.out(f"workflow has used {week - base:.0%} of the weekly limit (share {u['weekly_share']:.0%}); "
-                             f"waiting for the weekly reset {fmt_when(week_reset)} (raise weekly_share in goals.yaml to go on sooner)",
-                             flush=True)
-                    self.wait_until(st, min(week_reset + 60, self.clock() + 600))  # goals.yaml is re-read every 10 minutes
-                    if self.clock() > week_reset:
-                        st["usage"] = {}
-                    continue
-                raise Halt(f"workflow has used {week - base:.0%} of the weekly limit (share {u['weekly_share']:.0%})")
-            if st["step"] not in CLAUDE_STEPS:
-                return
-            reset = (st["usage"].get("resets") or {}).get("five_hour")
-            if reset and reset <= self.clock():
-                st["usage"] = {}  # that window is over
-                continue
-            ceiling = five_hour_ceiling(u, reset, self.clock())
-            if five < ceiling:
-                return
-            end = max(self.clock() + 60, resume_at(u, five, reset or 0))
-            self.out(f"5-hour usage {five:.0%} >= {ceiling:.0%}; sleeping until {fmt_clock(end)}"
-                     + (f" (window resets {fmt_clock(reset)})" if reset else ""), flush=True)
-            self.wait_until(st, end)
-            st["usage"] = {}  # re-probe: the window may have reset, or you may have used more
+        def control() -> None:
+            self.check_pause_or_stop(st)  # raises Halt
+        try:
+            self.gate(st).wait_for_room(control, claude_step=st["step"] in CLAUDE_STEPS)
+        except UsageHalt as exc:
+            raise Halt(str(exc)) from exc
 
     # -- Steps ---------------------------------------------------------------------------------
     def prompt_for(self, name: str, st: dict) -> str:
