@@ -192,8 +192,8 @@ def test_stopped_item_has_retry_and_drop_that_comment_on_the_epic(tmp_path):
 def test_answer_flow_posts_comment_and_redispatches_with_revise(tmp_path):
     b, ch, out, runs, _ = setup(tmp_path)
     stopped(b, tmp_path, "question", ["task:e1.1"])
-    assert [a["label"] for a in msgs(out)[1]["actions"]] == ["Retry", "Drop", "Answer"]
-    press(b, out, 1, "Answer")
+    assert [a["label"] for a in msgs(out)[0]["actions"]] == ["Answer", "Accept defaults", "Drop"]
+    press(b, out, 0, "Answer")
     ask = msgs(out)[-1]
     assert ask["text"] == "What is your answer?" and ask["force_reply"]
     b.handle(Reply("text", "use postgres", "42", ask["ref"]))
@@ -205,3 +205,65 @@ def test_no_answer_button_for_other_kinds(tmp_path):
     b, ch, out, *_ = setup(tmp_path)
     stopped(b, tmp_path, "other", ["task:e1.1"])
     assert "Answer" not in [a["label"] for a in msgs(out)[1]["actions"]]
+
+
+def set_question(b, tmp_path, text):
+    cdir = tmp_path / "campaigns" / "c-1"
+    st = store.load_state(cdir)
+    st["items"]["e1"]["reason"] = text
+    store.save_state(cdir, st)
+
+
+def test_question_is_needs_you_in_full_with_no_contradictory_headline(tmp_path):
+    b, ch, out, runs, _ = setup(tmp_path)
+    stopped(b, tmp_path, "question", ["task:e1.1"])
+    set_question(b, tmp_path, "QUESTION (blocking): pick one\n1. DB? default: postgres\n2. Cache? default: none")
+    out.write_text("")
+    b.todo()
+    ms = msgs(out)
+    assert ms[0]["text"].startswith("Needs you now\n\n1. ") and "waiting for your answer" in ms[0]["text"]
+    assert ms[0]["text"].endswith("pick one\n1. DB? default: postgres\n2. Cache? default: none")
+    assert "QUESTION" not in ms[0]["text"] and "…" not in ms[0]["text"]
+    assert not any("Nothing needs you" in m["text"] for m in ms)
+    assert b._status().count("1 thing needs you") == 1 and "Nothing needs you" not in b._status()
+    assert "stopped" not in b._status().splitlines()[0]
+
+
+def test_long_question_splits_on_lines_without_losing_text_buttons_on_last(tmp_path):
+    b, ch, out, runs, _ = setup(tmp_path)
+    stopped(b, tmp_path, "question", ["task:e1.1"])
+    q = "\n".join(f"{i}. option {i} " + "x" * 80 + " default: yes" for i in range(1, 70))
+    assert len(q) > 5000
+    set_question(b, tmp_path, "QUESTION: " + q)
+    out.write_text("")
+    b.todo()
+    ms = [m for m in msgs(out) if "actions" in m or m.get("text")]
+    qs = [m for m in ms if "option" in m["text"]]
+    assert len(qs) >= 2 and all(len(m["text"]) <= 4096 for m in qs)
+    assert all(not m.get("actions") for m in qs[:-1])
+    assert [a["label"] for a in qs[-1]["actions"]] == ["Answer", "Accept defaults", "Drop"]
+    body = "".join(m["text"] for m in qs)
+    assert body.endswith(q) and body.count("option ") == 69
+
+
+def test_accept_defaults_posts_comment_and_redispatches_revise(tmp_path):
+    b, ch, out, runs, _ = setup(tmp_path)
+    stopped(b, tmp_path, "question", ["task:e1.1"])
+    press(b, out, 0, "Accept defaults")
+    assert b.br.issues["e1.1"]["comments"] == ["OWNER ANSWER: accept the proposed defaults as listed"]
+    assert runs[-1][-3:] == ["--action", "revise", "e1.1"]
+
+
+def test_transient_park_does_not_need_the_owner_in_status(tmp_path):
+    b, ch, out, runs, _ = setup(tmp_path)
+    stopped(b, tmp_path, "transient")
+    s = b._status()
+    assert "need you" not in s and "1 stopped" in s
+
+
+def test_and_n_more_names_the_kinds(tmp_path):
+    from campaign import guide
+    its = [guide.Item("gate", "g1", "t", []), guide.Item("gate", "g2", "t", []),
+           guide.Item("parked", "p", "t", [], extra={"question": "q"})]
+    assert guide.kind_counts(its) == "2 gates, 1 question"
+    assert "(+3 more, 2 gates, 1 question:" in guide.top([guide.Item("draft", "d", "t", ["s"])] + its, 1)

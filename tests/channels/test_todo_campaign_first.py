@@ -97,7 +97,7 @@ def test_status_headline_counts_only_human_waits_and_explains_umbrella(tmp_path)
     _, say = bridge(tmp_path, br)
     t = say("/status")[0]["text"]
     lines = t.splitlines()
-    assert lines[0] == "Amoeba campaign, 20 Dec 16:05: running 3h20m, 0 of 5 done, 2 stopped, waiting on you for 1 approval"
+    assert lines[0] == "Amoeba campaign, 20 Dec 16:05: running 3h20m, 0 of 5 done, 1 stopped, 2 things need you"
     p0 = next(l for l in lines if l.startswith("- P0: Phase 0"))
     assert "plan approved, build in progress" in p0 and "done" not in p0.replace("0 of", "")
     assert "waiting for the 3 build epics of P0: Phase 0 to finish (1 of 3 running, 2 stopped)" in p0
@@ -121,11 +121,11 @@ def test_todo_sections_in_order_and_stale_items_absent(tmp_path):
     assert texts[0].startswith("Needs you now\n\n1. Approve the plan for E3: Round runner")
     assert "It delivers: The plan for the round runner" in texts[0] and "br close g-plan" in texts[0]
     assert [a["label"] for a in ms[0]["actions"]] == ["Approve", "Revise", "View"]
-    # section 2: both stopped children, each with title + one-sentence reason + Retry/Drop (+ Answer for the question)
-    assert texts[1].startswith("Stopped in this campaign\n\n1. A0.2: Judge drift")
-    assert "The agent asked: should the judge use the held-out set or the dev set?" in texts[1]
-    assert [a["label"] for a in ms[1]["actions"]] == ["Retry", "Drop", "Answer"]
-    assert texts[2].startswith("2. A0.3: Cost model: review loop exhausted after 2 revisions")
+    # the question needs the owner: in full, as its own message, Answer / Accept defaults / Drop
+    assert texts[1].startswith("2. A0.2: Judge drift: waiting for your answer\n\nshould the judge use the held-out set or the dev set?")
+    assert [a["label"] for a in ms[1]["actions"]] == ["Answer", "Accept defaults", "Drop"]
+    # section 2: the other stopped child, title + one-sentence reason + Retry/Drop
+    assert texts[2].startswith("Stopped in this campaign\n\n1. A0.3: Cost model: review loop exhausted after 2 revisions")
     assert [a["label"] for a in ms[2]["actions"]] == ["Retry", "Drop"]
     # section 3: one line; z1 (epic closed) and z2 (finished in another campaign) are gone, z3 and z4 remain
     assert texts[3] == "2 epics stopped in earlier campaigns. /parked to review them"
@@ -180,8 +180,8 @@ def test_answer_button_comments_on_the_task_and_redispatches(tmp_path):
 def test_cli_filters_match_the_bridge(tmp_path):
     br, root = world(tmp_path)
     t = guide.build_todo(root, tmp_path, br, lambda a: None, "tai", [INI])
-    assert [i.title for i in t.needs] == ["Approve the plan for E3: Round runner"]
-    assert [i.extra["label"] for i in t.stopped] == ["A0.2: Judge drift", "A0.3: Cost model"]
+    assert [i.title for i in t.needs] == ["Approve the plan for E3: Round runner", "A0.2: Judge drift: waiting for your answer"]
+    assert [i.extra["label"] for i in t.stopped] == ["A0.3: Cost model"]
     assert sorted(i.extra["label"] for i in t.old) == ["Still stuck one", "Still stuck two"]
     assert t.other_gates == 1
     text = guide.render_todo(t)

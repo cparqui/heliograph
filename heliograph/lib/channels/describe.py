@@ -132,6 +132,8 @@ def describe_words(item: dict, beads_lookup: Lookup | None = None, kids: list[di
     if status == "done":
         return "done" if not (item.get("awaiting") and kind not in ("gate",) and not item.get("stage")) else "done, waiting for you to approve it"
     if status in ("parked", "failed"):
+        if kind == "question":
+            return "waiting for your answer"
         why = short_reason(item.get("reason") or item.get("summary"))
         return f"stopped: {why}" if why else "stopped"
     if status == "blocked":
@@ -366,12 +368,21 @@ def _waiting_id(vs: list[dict], beads_lookup: Lookup | None) -> str:
     return rm or _epic_label(vs, beads_lookup)
 
 
-def human_asks(st: dict, beads_lookup: Lookup | None = None, owner: str | None = None) -> int:
-    """Open gates the owner must act on. A node that waits for child epics or other nodes is not one; neither is a
+def is_question(v: dict) -> bool:
+    return v.get("status") in ("parked", "failed") and v.get("kind") == "question"
+
+
+def human_asks(st: dict, beads_lookup: Lookup | None = None, owner: str | None = None, camp: dict | None = None) -> int:
+    """Things the owner must act on: open gates plus agent questions (stopped items of kind `question`; they need `camp`).
+    Open gates: A node that waits for child epics or other nodes is not one; neither is a
     gate that is closed or assigned to someone else. A gate beads does not know is counted (it cannot be ruled out)."""
-    if st.get("status") not in ("waiting", "halted"):
-        return 0
     n = 0
+    if camp:
+        for vs in _epics(_views(camp, st)):
+            if any(is_question(v) for v in vs) and _lookup(beads_lookup, _epic_id(vs[0])).get("status") != "closed":
+                n += 1
+    if st.get("status") not in ("waiting", "halted"):
+        return n
     for gid in {e.get("gate") for e in st.get("awaited") or [] if e.get("gate")}:
         issue = _lookup(beads_lookup, gid)
         if issue.get("status") == "closed" or (owner and issue.get("assignee") not in (None, "", owner)):
@@ -383,7 +394,8 @@ def human_asks(st: dict, beads_lookup: Lookup | None = None, owner: str | None =
 def render_current(camp: dict, st: dict, beads_lookup: Lookup | None, now: float, owner: str | None = None) -> str:
     views = _views(camp, st)
     done, stopped, total = _counts(views, beads_lookup)
-    asks = human_asks(st, beads_lookup, owner)
+    asks = human_asks(st, beads_lookup, owner, camp)
+    stopped -= sum(any(is_question(v) for v in vs) for vs in _epics(views))      # a question is an ask, not a stop
     state = {"running": "running", "waiting": "running", "paused": "paused", "halted": "waiting for you"}[st["status"]]
     t0 = parse_iso(st.get("started"))
     head = f"{campaign_name(camp, st, beads_lookup)}: {state}"
@@ -393,7 +405,7 @@ def render_current(camp: dict, st: dict, beads_lookup: Lookup | None, now: float
     if stopped:
         head += f", {stopped} stopped"
     if asks:
-        head += f", waiting on you for {asks} approval{'s' if asks != 1 else ''}"
+        head += f", {asks} thing{'s' if asks != 1 else ''} need{'' if asks != 1 else 's'} you"
     lines, waiting = [head], []
     for vs in _epics(views):
         words = _epic_words(vs, views, beads_lookup)

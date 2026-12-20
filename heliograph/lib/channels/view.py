@@ -44,6 +44,23 @@ def default_git(repo: Path, args: list[str]) -> str | None:
     return p.stdout if p.returncode == 0 else None
 
 
+def split_lines(text: str, limit: int = MAX_TEXT) -> list[str]:
+    """Split on line breaks into chunks <= limit, losing nothing: ''.join(chunks) == text (a line longer than limit is cut)."""
+    chunks, cur = [], ""
+    for line in text.splitlines(keepends=True):
+        while len(line) > limit:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        if len(cur) + len(line) > limit:
+            chunks.append(cur)
+            cur = ""
+        cur += line
+    return chunks + [cur] if cur else chunks
+
+
 def split_text(text: str, limit: int = MAX_TEXT) -> list[str]:
     """Split at paragraph boundaries into chunks <= limit (a single over-long paragraph is cut at line, then hard)."""
     chunks, cur = [], ""
