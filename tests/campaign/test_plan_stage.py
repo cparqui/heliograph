@@ -57,7 +57,7 @@ def test_dispatch_creates_architect_task_once(tmp_path):
     assert len([i for i in w.issues.values() if "role:architect" in i["labels"]]) == 1
     assert w.dispatched() == [t["id"]] and len(gates(w)) == 1
     create = next(c for c in w.created if "role:architect" in c[c.index("--labels") + 1])
-    assert "Do the big thing." in create[create.index("--description") + 1] and "--design" in create
+    assert "Do the big thing." in create[create.index("--description") + 1]
     assert r.status == "done"
 
 
@@ -238,3 +238,31 @@ def test_driver_waits_for_umbrella_children_then_closes_it(tmp_path):
         return Result("done", "ok")
     st, _ = drive(w, cdir, build=umbrella_then_children)
     assert st["status"] == "done" and w.issues["E1"]["status"] == "closed"
+
+
+def test_plan_stage_end_to_end_against_strict_br(tmp_path):
+    """The fake rejects flags real br lacks (e.g. `create --design`), so this fails if plan.py regresses."""
+    w = setup(tmp_path)
+    cdir = campaign(w, tmp_path)
+    approve_at(w)
+    st, ran = drive(w, cdir)
+    t = w.issues["G1"]                                    # plan task: created, then given its design
+    assert t["status"] == "ready_for_merge" and t["design"].startswith("Done when designs/demo/E1-plan.md exists")
+    assert all("--design" not in c for c in w.created)
+    assert any(c[0] == "update" and c[1] == "G1" and any(a.startswith("--design=") for a in c[2:])
+               for k, c in (x for x in w.calls if x[0] == "br"))
+    assert w.dispatched() == ["G1"]
+    (g,) = [i for i in gates(w) if "gate:plan" in i["labels"]]
+    assert g["status"] == "closed"
+    assert [i["id"] for i in store.load_campaign(cdir)["items"]][-2:] == ["C1", "C2"] and st["status"] == "done"
+
+
+def test_fake_br_rejects_unknown_and_bare_design_flags(tmp_path):
+    import pytest
+    w = setup(tmp_path)
+    with pytest.raises(AssertionError, match="unknown flag --design"):
+        w.br("create", "x", "--type", "task", "--design", "d")
+    with pytest.raises(AssertionError, match="must be passed as --design="):
+        w.br("update", "E1", "--design", "d")
+    w.br("update", "E1", "--design=-starts with dash", "--actor", "pm", json=False)
+    assert w.issues["E1"]["design"] == "-starts with dash"

@@ -7,6 +7,26 @@ from pathlib import Path
 
 START = 1_800_000_000.0   # fake epoch (2027-01-15T08:00:00Z)
 
+CREATE_FLAGS = {"--type", "--priority", "--parent", "--assignee", "--labels", "--description", "--deps",
+                "--slug", "--actor", "--json"}
+UPDATE_FLAGS = {"--status", "--assignee", "--design", "--add-label", "--remove-label", "--actor", "--json"}
+EQ_ONLY = {"--design"}           # text may start with a dash/quote: must be passed as --design=<text>
+
+
+def check_flags(cmd, args, valid):
+    """Reject flags the real br does not have (the fake used to accept anything)."""
+    i = 2                                    # args[0]=cmd, args[1]=title/id
+    while i < len(args):
+        tok = args[i]
+        if not tok.startswith("--"):
+            raise AssertionError(f"br {cmd}: unexpected positional {tok!r} in {args}")
+        name, eq, _ = tok.partition("=")
+        if name not in valid:
+            raise AssertionError(f"br {cmd}: unknown flag {name} in {args}")
+        if name in EQ_ONLY and not eq:
+            raise AssertionError(f"br {cmd}: {name} must be passed as {name}=<text> in {args}")
+        i += 1 if (eq or name == "--json") else 2
+
 
 class World:
     def __init__(self, tmp: Path):
@@ -80,6 +100,7 @@ class World:
                    and (not opt.get("--label") or opt["--label"] in i["labels"])]
             return {"issues": [copy.deepcopy(i) for i in out]}
         if cmd == "create":
+            check_flags("create", args, CREATE_FLAGS)
             self.created.append(list(args))
             self.n += 1
             gid = f"G{self.n}"
@@ -90,7 +111,11 @@ class World:
             self.issues[gid]["title"] = a[1]
             return [self.view(gid)]
         if cmd == "update":
+            check_flags("update", args, UPDATE_FLAGS)
             a = list(args)
+            for tok in a[2:]:
+                if tok.startswith("--design="):
+                    self.issues[a[1]]["design"] = tok[len("--design="):]
             if "--status" in a:
                 self.issues[a[1]]["status"] = a[a.index("--status") + 1]
             labels = self.issues[a[1]]["labels"]
