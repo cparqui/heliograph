@@ -61,7 +61,7 @@ def build_bridge(ch, cfg: dict, project: Path) -> Bridge:
         raise ConfigError("owner missing in .heliograph/channels.yaml")
     cdir = project / (cfg.get("campaigns_dir") or "campaigns")
     return Bridge(ch, default_br(project), owner, project / ".heliograph" / "channels-state.json",
-                  campaigns_dir=cdir, run=default_run(project))
+                  campaigns_dir=cdir, run=default_run(project), meta=project)
 
 
 def main(argv: list[str] | None = None, channel=None, bridge=None) -> int:

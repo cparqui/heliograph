@@ -60,7 +60,8 @@ def tick(meta_repo: Path, cfg: dict, br: Callable[..., Any], now: float,
                 notes += _idle(root, cfg, br, now, states, spawn)
         ts = _tick_state(root)
         if report.due(ts, cfg, now):
-            text = report.build_digest(root, ts.get("last_report") or now - 86400, now, br)
+            text = report.build_digest(root, ts.get("last_report") or now - 86400, now, br,
+                                       todo=report.todo_top(root, meta_repo, cfg, br))
             path = report.write_digest(root, text, now)
             report.notify(cfg["report"].get("notify_cmd"), path, text)
             ts["last_report"] = now
