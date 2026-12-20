@@ -7,6 +7,10 @@ still moving).
 
 ## [Unreleased]
 
+- channels: `/status` counts only human waits and describes umbrella nodes as waiting for their child epics; `/todo` is
+  campaign-first (Needs you now / Stopped in this campaign / one line on earlier ones) with Retry, Drop and Answer
+  buttons; resolved items (epic closed, finished in another campaign, dropped) are never listed; new `/parked`.
+  `campaign todo` uses the same initiative-scoped filters; new `campaign parked`.
 - campaign: parks carry a `kind` (transient | question | review | crash | other). Transient parks retry in the same
   campaign with backoff (`retry.transient`, default 1/5/15 min, max 3), a handler crash retries once; the owner is
   notified only when retries run out. A stopped item is no longer terminal: the running campaign resumes it on a

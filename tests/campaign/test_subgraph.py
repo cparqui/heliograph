@@ -426,6 +426,6 @@ def test_todo_lists_awaited_gates_with_what_they_unblock(tmp_path):
     assert st["status"] == "halted"
     items = guide.collect(tmp_path, tmp_path, b, lambda a: None, "tai")
     g = next(i for i in items if i.ref == "g1")
-    assert any("br close g1" in s for s in g.steps) and any(s == "Unblocks in campaign c-1: E" for s in g.steps)
+    assert any("br close g1" in s for s in g.steps) and any(s.startswith("Unblocks: ") and "c-1" not in s for s in g.steps)
     text = report.build_digest(tmp_path, NOW - 1, NOW + 10, b)
     assert "g1" in text

@@ -71,7 +71,7 @@ def _has_id(title: str, rm: str) -> bool:
     return bool(re.match(rf"\s*[\[(]?{re.escape(rm)}(?![\w.])", title, re.I)) or rm.lower() in title.lower()
 
 
-def item_title(item: dict, beads_lookup: Lookup | None = None) -> str:
+def item_label(item: dict, beads_lookup: Lookup | None = None) -> str:
     """The epic's title (from beads, else the node title), prefixed with its roadmap id: 'E3: Charter drafting'."""
     epic = item.get("epic") or split_id(str(item.get("id", "")))[0]
     issue = _lookup(beads_lookup, epic)
@@ -80,6 +80,9 @@ def item_title(item: dict, beads_lookup: Lookup | None = None) -> str:
     if rm and not _has_id(title, rm):
         title = f"{rm}: {title}"
     return title
+
+
+item_title = item_label     # earlier name, kept for callers
 
 
 def short_reason(text: str | None, limit: int = 120) -> str:
@@ -113,8 +116,8 @@ def _blocked_until(item: dict, beads_lookup: Lookup | None) -> str:
     return f"blocked until {name}{' ' + what if what else ''} is done"
 
 
-def describe_words(item: dict, beads_lookup: Lookup | None = None) -> str:
-    """What the item is doing now, in words."""
+def describe_words(item: dict, beads_lookup: Lookup | None = None, kids: list[dict] | None = None) -> str:
+    """What the item is doing now, in words. `kids`: its child epics (see `_kids`), for an umbrella node."""
     status = item.get("status") or "pending"
     kind = item.get("kind")
     stage = item.get("stage") or split_id(str(item.get("id", "")))[1]
@@ -124,6 +127,8 @@ def describe_words(item: dict, beads_lookup: Lookup | None = None) -> str:
 
     if status == "done" and stage in ("plan", "charter") and not is_gate:
         return f"{stage} drafted, not the same as built"
+    if status == "done" and kids and any(k["state"] != "done" for k in kids):
+        return waiting_for_children(item, kids, beads_lookup)
     if status == "done":
         return "done" if not (item.get("awaiting") and kind not in ("gate",) and not item.get("stage")) else "done, waiting for you to approve it"
     if status in ("parked", "failed"):
@@ -237,9 +242,67 @@ def _status(v: dict | None) -> str:
     return (v or {}).get("status") or "pending"
 
 
-def _epic_done(vs: list[dict]) -> bool:
+def _child_ids(v: dict | None) -> list[str]:
+    return [str(a)[len("child:"):] for a in (v or {}).get("artifacts") or [] if str(a).startswith("child:")]
+
+
+def _kids(main: dict | None, views: list[dict] | None, beads_lookup: Lookup | None, _seen: frozenset = frozenset()) -> list[dict] | None:
+    """Child epics of an umbrella node as [{'id','kind','state'}]; None when the node has no children."""
+    ids = _child_ids(main)
+    if not ids:
+        return None
+    groups = {(_epic_id(g[0])): g for g in _epics(views or [])}
+    out = []
+    for cid in ids:
+        issue = _lookup(beads_lookup, cid)
+        vs = groups.get(cid)
+        if issue.get("status") == "closed":
+            state = "done"
+        elif vs is not None and cid not in _seen:
+            state = _group_state_seen(vs, views, beads_lookup, _seen | {cid})
+        else:
+            state = "waiting"
+        kind = next((str(l)[len("kind:"):] for l in issue.get("labels") or [] if str(l).startswith("kind:")), None) \
+            or (vs[-1].get("kind") if vs else None)
+        out.append({"id": cid, "kind": kind, "state": state})
+    return out
+
+
+def _epic_id(v: dict) -> str:
+    return v.get("epic") or split_id(str(v.get("id", "")))[0]
+
+
+def _group_state_seen(vs, views, beads_lookup, seen) -> str:
+    if _epic_done(vs, views, beads_lookup, seen):
+        return "done"
+    return "stopped" if _epic_stopped(vs) else ("running" if any(_status(v) in ("in_progress", "waiting") for v in vs) else "waiting")
+
+
+def waiting_for_children(item: dict, kids: list[dict], beads_lookup: Lookup | None = None) -> str:
+    """`waiting for the 3 build epics of Phase 0 to finish (1 of 3 running, 2 stopped)`."""
+    n = len(kids)
+    kinds = {k["kind"] for k in kids if k["kind"]}
+    kind = f"{next(iter(kinds))} " if len(kinds) == 1 else ""
+    count = {s: sum(k["state"] == s for k in kids) for s in ("done", "running", "stopped", "waiting")}
+    parts = []
+    if count["running"]:
+        parts.append(f"{count['running']} of {n} running")
+    if count["done"]:
+        parts.append(f"{count['done']} of {n} done")
+    if count["stopped"]:
+        parts.append(f"{count['stopped']} stopped")
+    if count["waiting"]:
+        parts.append(f"{count['waiting']} not started" if parts else "none started")
+    return f"waiting for the {n} {kind}epic{'s' if n != 1 else ''} of {item_label(item, beads_lookup)} to finish ({', '.join(parts)})"
+
+
+def _epic_done(vs: list[dict], views: list[dict] | None = None, beads_lookup: Lookup | None = None, _seen: frozenset = frozenset()) -> bool:
     st, n, g, main = _parts(vs)
     if main:
+        if _status(main) == "done" and _child_ids(main):
+            kids = _kids(main, views, beads_lookup, _seen)
+            if kids and any(k["state"] != "done" for k in kids):
+                return False
         return _status(main) == "done" and not (main.get("awaiting") and not st)
     return bool(n) and _status(n) == "done" and (not g or _status(g) == "done")
 
@@ -248,19 +311,23 @@ def _epic_stopped(vs: list[dict]) -> bool:
     return any(_status(v) in ("parked", "failed") for v in vs)
 
 
-def _counts(views: list[dict]) -> tuple[int, int, int]:
+def _counts(views: list[dict], beads_lookup: Lookup | None = None) -> tuple[int, int, int]:
     """(done, stopped, total) over epics: stage and gate nodes of one epic are one epic."""
     eps = _epics(views)
-    return sum(_epic_done(e) for e in eps), sum(_epic_stopped(e) for e in eps), len(eps)
+    return sum(_epic_done(e, views, beads_lookup) for e in eps), sum(_epic_stopped(e) for e in eps), len(eps)
 
 
-def _epic_words(vs: list[dict]) -> str | None:
+def _epic_words(vs: list[dict], views: list[dict] | None = None, beads_lookup: Lookup | None = None) -> str | None:
     """The furthest stage the epic has reached, in words; None when nothing has started (it is waiting)."""
     st, n, g, main = _parts(vs)
     bad = next((v for v in vs if _status(v) in ("parked", "failed")), None)
     if bad:
         return describe_words(bad, None)
     mk = (main or {}).get("kind")
+    kids = _kids(main, views, beads_lookup) if main and _status(main) == "done" else None
+    if kids and any(k["state"] != "done" for k in kids):
+        wait = waiting_for_children(main, kids, beads_lookup)
+        return f"{st} approved, build in progress, {wait}" if st else wait
     if main and _status(main) == "done":
         return "done"
     if st and g and _status(g) == "done":
@@ -299,10 +366,24 @@ def _waiting_id(vs: list[dict], beads_lookup: Lookup | None) -> str:
     return rm or _epic_label(vs, beads_lookup)
 
 
-def render_current(camp: dict, st: dict, beads_lookup: Lookup | None, now: float) -> str:
+def human_asks(st: dict, beads_lookup: Lookup | None = None, owner: str | None = None) -> int:
+    """Open gates the owner must act on. A node that waits for child epics or other nodes is not one; neither is a
+    gate that is closed or assigned to someone else. A gate beads does not know is counted (it cannot be ruled out)."""
+    if st.get("status") not in ("waiting", "halted"):
+        return 0
+    n = 0
+    for gid in {e.get("gate") for e in st.get("awaited") or [] if e.get("gate")}:
+        issue = _lookup(beads_lookup, gid)
+        if issue.get("status") == "closed" or (owner and issue.get("assignee") not in (None, "", owner)):
+            continue
+        n += 1
+    return n
+
+
+def render_current(camp: dict, st: dict, beads_lookup: Lookup | None, now: float, owner: str | None = None) -> str:
     views = _views(camp, st)
-    done, stopped, total = _counts(views)
-    asks = len({e.get("gate") or e.get("node") for e in st.get("awaited") or []}) if st.get("status") in ("waiting", "halted") else 0
+    done, stopped, total = _counts(views, beads_lookup)
+    asks = human_asks(st, beads_lookup, owner)
     state = {"running": "running", "waiting": "running", "paused": "paused", "halted": "waiting for you"}[st["status"]]
     t0 = parse_iso(st.get("started"))
     head = f"{campaign_name(camp, st, beads_lookup)}: {state}"
@@ -315,7 +396,7 @@ def render_current(camp: dict, st: dict, beads_lookup: Lookup | None, now: float
         head += f", waiting on you for {asks} approval{'s' if asks != 1 else ''}"
     lines, waiting = [head], []
     for vs in _epics(views):
-        words = _epic_words(vs)
+        words = _epic_words(vs, views, beads_lookup)
         if words is None:
             waiting.append(_waiting_id(vs, beads_lookup))
         else:
@@ -341,7 +422,7 @@ def _needs_owner(views: list[dict], st: dict, beads_lookup: Lookup | None) -> st
 
 def render_recent(camp: dict, st: dict, beads_lookup: Lookup | None) -> str:
     views = _views(camp, st)
-    done, stopped, total = _counts(views)
+    done, stopped, total = _counts(views, beads_lookup)
     ended = parse_iso(st.get("finished") or (st.get("halted") or {}).get("at"))
     verb = {"done": "finished", "halted": "stopped", "rejected": "was rejected", "draft": "was drafted", "approved": "was approved"}.get(st.get("status"), "ended")
     when = fmt_when(ended or parse_iso(st.get("drafted") or camp.get("created")))

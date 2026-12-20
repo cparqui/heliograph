@@ -47,6 +47,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("todo", help="everything waiting on the owner, as numbered steps")
     p.add_argument("--campaign")
     p.add_argument("--json", action="store_true")
+    sub.add_parser("parked", help="stopped epics of earlier campaigns that are still open, grouped by reason")
     sub.add_parser("tick", help="one idempotent step for cron: start, continue, draft, report")
     sub.add_parser("report", help="write the digest now")
     p = sub.add_parser("status")
@@ -77,8 +78,20 @@ def main(argv: list[str] | None = None) -> int:
         if st.get("awaited"):
             print("\nAwaiting (each needs a human):\n" + report.render_awaiting(st["awaited"], cfg["continuation"]["gate_assignee"]))
     elif a.cmd == "todo":
-        items = guide.collect(root, meta, br, None, cfg["continuation"]["gate_assignee"], a.campaign, cfg["retry_parked"])
-        print(json.dumps([i.to_dict() for i in items], indent=2) if a.json else guide.render(items))
+        owner, ini = cfg["continuation"]["gate_assignee"], guide.scope_initiatives(meta, cfg)
+        if a.campaign:
+            items = guide.collect(root, meta, br, None, owner, a.campaign, cfg["retry_parked"], initiatives=ini)
+            print(json.dumps([i.to_dict() for i in items], indent=2) if a.json else guide.render(items))
+        else:
+            t = guide.build_todo(root, meta, br, None, owner, ini, cfg["retry_parked"])
+            if a.json:
+                print(json.dumps([{**i.to_dict(), "section": sec} for sec, its in
+                                  (("needs", t.needs), ("stopped", t.stopped), ("earlier", t.old)) for i in its], indent=2))
+            else:
+                print(guide.render_todo(t, f"Nothing needs you. {guide.doing_line(root, br, ini)}"))
+    elif a.cmd == "parked":
+        t = guide.build_todo(root, meta, br, None, cfg["continuation"]["gate_assignee"], guide.scope_initiatives(meta, cfg), cfg["retry_parked"])
+        print(guide.render_parked(t.old))
     elif a.cmd == "run":
         st = run_campaign(root / a.id, meta, cfg, br, REGISTRY, dry_run=a.dry_run)
         print(f"{a.id}: {st['status']}")
