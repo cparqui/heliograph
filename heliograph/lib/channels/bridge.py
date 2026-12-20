@@ -8,10 +8,12 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable
 
 from campaign import guide, store as cstore
+from . import describe
 from .base import Action, Channel, Reply
 
 log = logging.getLogger("channels.bridge")
@@ -48,7 +50,7 @@ def default_run(project: Path) -> Callable[[list[str]], str]:
                "PYTHONPATH": str(Path(__file__).resolve().parents[1]) + os.pathsep + os.environ.get("PYTHONPATH", "")}
         p = subprocess.run([sys.executable, "-m", *argv], cwd=project, capture_output=True, text=True, env=env, timeout=60)
         if p.returncode != 0:
-            raise RuntimeError(p.stderr.strip()[-300:] or f"exit {p.returncode}")
+            raise RuntimeError(describe.short_reason(p.stderr) or f"exit {p.returncode}")
         return p.stdout
     return run
 
@@ -80,11 +82,13 @@ class Bridge:
                  campaigns_dir: str | Path | None = None, run: Callable[[list[str]], str] | None = None,
                  actor: str = "channels", gh: Callable[[list[str]], str | None] | None = None,
                  meta: str | Path | None = None, launch: Callable[[str], None] | None = None,
-                 retry_parked: Callable[[], bool] | None = None, *, initiatives: list[str] | tuple[str, ...]):
+                 retry_parked: Callable[[], bool] | None = None, now: Callable[[], float] = time.time,
+                 *, initiatives: list[str] | tuple[str, ...]):
         if not initiatives:
             raise ValueError("initiatives must be non-empty (use ['*'] for everything)")
         self.initiatives = tuple(initiatives)
         self.ch, self.br, self.owner, self.actor = channel, br, owner, actor
+        self.now = now
         self.gh = gh or guide.default_gh
         self.meta = Path(meta) if meta else (Path(campaigns_dir).parent if campaigns_dir else Path("."))
         self._launch = launch or self._default_launch
@@ -415,20 +419,38 @@ class Bridge:
         else:
             self.ch.send("Unknown command.\n" + HELP)
 
-    def _status(self, only: str | None = None) -> str:
-        if not self.run:
-            return "status unavailable (no campaign runner configured)"
+    def _lookup(self, iid: str) -> dict | None:
+        """beads_lookup for describe: the issue (title, labels) or None; cached per call chain is not needed (small)."""
         try:
-            rows = _json.loads(self.run(["campaign", "status", "--json"]) or "[]")
-        except Exception as e:  # noqa: BLE001
-            return f"campaign status unavailable: {str(e)[:200]}"
-        if not rows:
-            return "no campaigns"
-        out = []
-        for c in [c for c in rows if only in (None, c["id"])]:
-            out.append(f"{c['id']}  {c['status']}")
-            out += [f"  {e}  {s}" for e, s in c.get("items", {}).items()]
-        return "\n".join(out)
+            res = self.br("show", iid)
+        except Exception:  # noqa: BLE001
+            return None
+        res = res[0] if isinstance(res, list) and res else res
+        return res if isinstance(res, dict) else None
+
+    def _status(self, only: str | None = None) -> str:
+        """The current campaign(s) in plain words, else the last 3. Reads campaigns/ directly; ids only as a `(c-...)` suffix."""
+        root = self._root()
+        ids = cstore.list_ids(root) if root.is_dir() else []
+        loaded = []
+        for cid in ids:
+            try:
+                loaded.append((cstore.load_campaign(root / cid), cstore.load_state(root / cid)))
+            except Exception:  # noqa: BLE001 - one unreadable campaign must not hide the others
+                log.warning("cannot read campaign %s", cid)
+        if only:
+            loaded = [(c, st) for c, st in loaded if c.get("id") == only]
+            if not loaded:
+                return f"No such campaign ({only})."
+            return "\n\n".join(describe.render_current(c, st, self._lookup, self.now()) if describe.is_current(st)
+                                else describe.render_recent(c, st, self._lookup) for c, st in loaded)
+        cur = [(c, st) for c, st in loaded if describe.is_current(st)]
+        if cur:
+            return "\n\n".join(describe.render_current(c, st, self._lookup, self.now()) for c, st in cur)
+        last = sorted(loaded, key=lambda cs: cs[0].get("created") or cs[0].get("id", ""))[-3:][::-1]
+        if not last:
+            return "No campaign running."
+        return "No campaign running.\n\n" + "\n\n".join(describe.render_recent(c, st, self._lookup) for c, st in last)
 
     def _pause(self, cid: str) -> str:
         if not cid or not ID_RE.match(cid):
