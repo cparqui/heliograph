@@ -4,6 +4,8 @@ Copy this folder's files into the lab's series folder (`<lab>/workflows/experime
 `goals.yaml` -> `goals.yaml`, `protected/` -> `protected/`. The researcher role fills in the checklist
 below; the human closes `gate:charter` with `approved: ...` or `revise: <text>`.
 
+The lab repo holds experiments only. The specs, roadmap, architecture notes, code and environments live in the sibling product repo under the same meta-repo root (for amoeba: `amoeba-agent`), which you may read but never write. Read its `docs/` and the roadmap entry before asking a QUESTION, and name what you read in any QUESTION.
+
 ## Checklist (record every item in `CHARTER.md` in the series folder)
 
 - [ ] `goals.yaml`: every FROM-SOURCE value copied from the roadmap entry / epic description (thresholds, stop rules, models). Nothing invented; ambiguity asked via br comment + blocked.
