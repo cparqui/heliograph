@@ -69,7 +69,7 @@ the gate's content; a press whose hash no longer matches (or whose gate is close
 - Revise → the bot asks (force-reply); your reply → `br close <id> --reason "revise: <text>"`
 - Plain-text reply to a gate message → `br comments add <id>`
 
-Commands: `/gates` (resend all open gates), `/status` (`campaign status --json`), `/pause <campaign-id>`
+Commands: `/gates` (resend all open gates), `/view <gate-id>` (read the deliverable, see below), `/status` (`campaign status --json`), `/pause <campaign-id>`
 (writes `<campaigns_dir>/<id>/PAUSE`), `/help`.
 
 State lives in `.heliograph/channels-state.json` (sent gates, message→task map) and
@@ -96,13 +96,45 @@ is re-checked on press via `gh pr view N --json state`; if `gh` is unavailable i
 paused `Resume`, parked `Retry next campaign`. After a press the message is edited to show the outcome and next step.
 Buttons never merge, push or delete, and no message contains the bot token.
 
+## View: read the deliverable before approving
+
+`gate:plan` and `gate:charter` messages carry a third button `View` (`g:<gate>:view:<h8>`, same stale-hash check as
+Approve/Revise); `/view <gate-id>` does the same for any open gate in scope. The meta repo has no remote, so the content is
+sent in the chat: a text of at most 3500 characters is a message (split at paragraph boundaries), a longer file is sent
+with `sendDocument` (filename = the file name).
+
+| gate | what is sent |
+|---|---|
+| `gate:plan` | the plan document named in the description, plus the `Child epics (...)` list |
+| `gate:charter` | from the lab branch `charter/<series>` (read with git): `git diff --stat main...charter/<series>`, `goals.yaml`, charter README/notes, the scorer (`score*.py`) |
+| `gate:build-to-deploy` | the PR link and its title (`/view` only) |
+
+Only files inside the meta repo (plan) or an allowlist of names on the charter branch are read; any other path is refused,
+and held-out data under `protected/` (gold sets, hashes, anything but the scorer script) is never sent. The lab repo is
+`lab_root` from a campaign budget, else `$HELIOGRAPH_LAB_ROOT`, else the sibling `<meta>-lab`. A deliverable that cannot be
+found is reported in words.
+
+### What a watcher must put in a gate message
+
+The local watcher (`campaigns/notify_watch.py`) is not part of this repo. For `View` to find the deliverable, the gate it
+files or announces needs (in its `description`, or title/comments):
+
+- `gate:plan`: label `gate:plan` and the plan path relative to the meta repo, `designs/<initiative>/<epic>-plan.md`;
+  optionally a `Child epics (N)` paragraph with one `- <id> — <title>` line per epic.
+- `gate:charter`: label `gate:charter` and the branch `charter/<series>` written out in the description.
+- `gate:build-to-deploy`: label `gate:build-to-deploy` and the PR URL (`https://github.com/<owner>/<repo>/pull/<n>`).
+
 ## Plain-language status (`describe.py`)
 
 `/status` (and the campaign's Status button) reads `campaigns/` directly and never prints beads ids in the body:
 
 - A campaign that is running, waiting on gates, paused, or halted "awaiting human" is shown **alone**: a headline
   (`Amoeba campaign, 20 Dec 16:05: running 3h20m, 2 of 4 done, waiting on you for 2 approvals`), then one line per
-  item (`E3: Round runner: running round 6 of 10`), and a final `(c-...)` suffix.
+  **epic** (`E3: Round runner: running round 6 of 10`), and a final `(c-...)` suffix. The plan, plan-gate and epic nodes of
+  one epic (or charter, charter-gate and experiment) are ONE line carrying the furthest stage reached (`P0 Phase 0 build:
+  plan waiting for your approval`, `... plan approved, build running`, `A0.3 ...: charter being drafted`); the headline
+  counts epics, not nodes, and a plan never reads `done` until the epic is built. Epics that have not started are one last
+  line, `Waiting for earlier steps (11): A0.1, A0.2, ...`. A roadmap id is shown once, spelled `A0.3`.
 - Otherwise: `No campaign running.` and the last 3 campaigns as one short paragraph each (when it ended, items
   finished/stopped, the one thing that needs you).
 - Campaigns are named by initiative + start time. `Bridge(now=...)` injects the clock for tests.
