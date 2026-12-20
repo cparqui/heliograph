@@ -91,8 +91,32 @@ ends `halted: awaiting human` (not parked; its epics stay reserved) and `campaig
 restarts it by itself once an awaited gate has been closed. A `revise: <text>` comment (or a gate closed `revise:`)
 re-runs the stage once; a second revise is not honoured.
 
-`plan` stage handler is a stub that parks "plan handler not installed" until the plan-stage epic lands; `charter`
-reuses the experiment handler's charter stage.
+`charter` reuses the experiment handler's charter stage.
+
+**Plan stage** (`handlers/plan.py`, nodes `<epic>#plan` / `<epic>#plan-gate`). For a `needs:plan` epic the handler
+creates, once, a task under the epic labelled `role:architect,phase:plan`, assigned to config `plan_identity`
+(default: the first identity whose roles.yaml has architect), and dispatches it like a build task. The architect
+writes `designs/<initiative>/<epic>-plan.md` and files child epics (`kind:build`/`kind:experiment`, `repo:`,
+`plan:<epic>`, one engineer + one integrator task each with `--design`, ordered with `br dep add`); load-bearing
+questions are `QUESTION:` comments (blocked flow). On ready_for_merge the handler files `gate:plan` for the owner:
+plan path, each child epic with its estimated cost, total work, and the node waits on it (`Result.awaiting`).
+
+* `approved: ...` — `needs:plan` is removed from the epic and `plan:approved` added, and the driver **extends the
+  running campaign**: the child epics (with their blocker closures and stage nodes) are appended as new nodes, as
+  long as the campaign's total work stays within `extend_max_work` (default 2 x `campaign.max_work`); a child that
+  does not fit, or cannot be pulled, is refused with a reason (`extend_refused` in `decisions.jsonl`, comment on
+  the epic) and the next pull can take it.
+* `revise: <text>` — the architect is re-dispatched once with the text (a second revise is not honoured).
+* Outside a campaign nothing is extended; the next pull picks the children up.
+
+Extension is append-only. `campaign.yaml` keeps `approved.hash` (the items as approved) and gets an
+`extensions:` list: `{gate, at, prefix_hash, added, hash}` per extension, chained so `store.is_approved` verifies the
+approved prefix is unchanged and every later append is accounted for. Each extension is a `campaign_extended`
+decision with `authority: <gate id>`.
+
+**Umbrella epics.** A `kind:build` epic with child epics and no engineer task of its own is done when all its
+children are closed: its node runs (`done`, `child:<id>` artifacts), stays unsatisfied for dependents until the
+children close, and the driver then closes the umbrella epic itself.
 
 **What is waiting on me.** `campaign show <id>`, `campaign todo` and the digest list every awaited gate with the
 exact action (`br close <gate> --reason "approved: ..."`, a `revise:` comment, or "merge the PR, then close the

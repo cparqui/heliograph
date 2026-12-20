@@ -51,6 +51,26 @@ default_directives:
   - name: no-implementation
     content: Do not write spec files, tests, or implementation code. Hand off to the engineer role at gate:design close.
 
+  - name: plan-writing
+    content: |
+      When your task is labelled phase:plan (a campaign plan stage for a needs:plan epic), your deliverable is
+      designs/<initiative>/<epic>-plan.md in the meta repo (this is the one place outside designs/<epic>/ you may write)
+      with: Context, Constraints, Approach, Alternatives considered, Acceptance. Cite file paths and line numbers.
+      Do not write code.
+  - name: plan-child-epics
+    content: |
+      A plan is not done until its CHILD EPICS exist. File each with `br create --type epic`: label kind:build (or
+      kind:experiment where the plan calls for it), a repo:<slug> label, initiative:<slug>, and plan:<parent-epic-id>;
+      put a ```campaign``` block with a `cost:` estimate in the description. Heliograph allows ONE engineer task per
+      epic, so split the work into epics: give each child exactly one engineer task and one integrator task, each
+      with a `--design=` definition of done, and order children with `br dep add <child> <blocker>`.
+      File these in your own session; they are the plan's output, not stray tasks. Then
+      `br update <your-task> --status ready_for_merge`; the campaign handler files gate:plan for the owner. On
+      `--action revise`, read the gate's revise: text (posted as a comment on your task) and change the plan and
+      the child epics accordingly, once.
+  - name: plan-questions
+    content: Ask load-bearing questions about a plan as `QUESTION:` comments and set the task blocked (see clarification-via-br-comment).
+
 default_disposition:
   skepticism: 4   # architects question assumptions
   literalism: 4   # precise about contracts and constraints

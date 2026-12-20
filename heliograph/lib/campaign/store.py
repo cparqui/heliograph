@@ -51,7 +51,9 @@ def new_id(root: Path, now: float) -> str:
 
 def save_campaign(cdir: Path, camp: dict) -> None:
     Path(cdir).mkdir(parents=True, exist_ok=True)
-    (Path(cdir) / "campaign.yaml").write_text(yaml.safe_dump(camp, sort_keys=False))
+    tmp = Path(cdir) / "campaign.yaml.tmp"
+    tmp.write_text(yaml.safe_dump(camp, sort_keys=False))
+    os.replace(tmp, Path(cdir) / "campaign.yaml")
 
 
 def load_campaign(cdir: Path) -> dict:
@@ -69,9 +71,48 @@ def save_state(cdir: Path, st: dict) -> None:
     os.replace(tmp, Path(cdir) / "state.json")
 
 
+def chain_ok(camp: dict) -> bool:
+    """The approved items are an unchanged prefix of `items` and every extension is a hashed append to it.
+
+    campaign.yaml: `approved.hash` covers the items as first approved; each `extensions[]` entry records the hash of
+    everything before it (`prefix_hash`), the node ids it appended (`added`) and the hash after (`hash`).
+    """
+    ap, items = camp.get("approved"), camp["items"]
+    exts = camp.get("extensions") or []
+    n = len(items) - sum(len(e.get("added") or []) for e in exts)
+    if not ap or n < 0 or ap.get("hash") != items_hash(items[:n]):
+        return False
+    prev = ap["hash"]
+    for e in exts:
+        added = e.get("added") or []
+        if e.get("prefix_hash") != prev or [nid(i) for i in items[n:n + len(added)]] != added:
+            return False
+        n += len(added)
+        prev = items_hash(items[:n])
+        if e.get("hash") != prev:
+            return False
+    return True
+
+
 def is_approved(camp: dict) -> bool:
-    ap = camp.get("approved")
-    return bool(ap) and ap.get("hash") == items_hash(camp["items"])
+    return bool(camp.get("approved")) and chain_ok(camp)
+
+
+def extend_campaign(cdir: Path, camp: dict, new_nodes: list[dict], gate: str, at: str) -> dict:
+    """Append `new_nodes` to an approved campaign, authorised by `gate`, and extend the hash chain.
+
+    Append-only: existing items are never touched, so the approved prefix hash still verifies. `camp["items"]` is
+    extended in place (the running driver shares that list) and campaign.yaml is rewritten atomically.
+    """
+    if not is_approved(camp):
+        raise ValueError(f"{camp.get('id')}: refusing to extend a campaign whose approved hash chain does not verify")
+    entry = {"gate": gate, "at": at, "prefix_hash": items_hash(camp["items"]), "added": [nid(n) for n in new_nodes]}
+    camp["items"].extend(new_nodes)
+    entry["hash"] = items_hash(camp["items"])
+    camp.setdefault("extensions", []).append(entry)
+    camp["total_work"] = round(sum(float(i.get("work", 0.0)) for i in camp["items"]), 3)
+    save_campaign(cdir, camp)
+    return entry
 
 
 def approve(cdir: Path, by: str, at: str) -> dict:

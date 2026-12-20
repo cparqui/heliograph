@@ -93,6 +93,14 @@ class World:
             a = list(args)
             if "--status" in a:
                 self.issues[a[1]]["status"] = a[a.index("--status") + 1]
+            labels = self.issues[a[1]]["labels"]
+            if "--remove-label" in a and a[a.index("--remove-label") + 1] in labels:
+                labels.remove(a[a.index("--remove-label") + 1])
+            if "--add-label" in a and a[a.index("--add-label") + 1] not in labels:
+                labels.append(a[a.index("--add-label") + 1])
+            return None
+        if cmd == "close":
+            self.issues[args[1]].update(status="closed", close_reason=args[args.index("--reason") + 1])
             return None
         if cmd == "comments" and args[1] == "add":
             self.comment(args[2], args[args.index("--actor") + 1] if "--actor" in args else "?",
