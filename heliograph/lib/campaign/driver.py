@@ -50,6 +50,22 @@ def gate_label(br: Callable[..., Any], gid: str | None) -> str:
     return next((lb.split(":", 1)[1] for lb in labels if lb.startswith("gate:")), "")
 
 
+def build_ctx(meta_repo: Path, campaign_id: str, cdir: Path, cfg: dict, br: Callable[..., Any],
+              series: str | None, camp_budget: dict | None = None, *, dry_run: bool = False,
+              log: Callable[[str, dict], None], sleep: Callable[[float], None] | None = None,
+              now: Callable[[], float] = time.time, usage_gate: Callable[[], None] | None = None,
+              awaiting_ok: bool = False) -> Ctx:
+    """The one place a handler's Ctx is wired; shared by run_campaign and run_epic."""
+    ctx = Ctx(meta_repo=Path(meta_repo), campaign_id=campaign_id, campaign_dir=Path(cdir),
+              budget={**cfg["budget"], **(camp_budget or {}), "series": series},
+              dry_run=dry_run, br=br, log=log, sleep=sleep, now=now,
+              usage_gate=usage_gate, awaiting_ok=awaiting_ok)
+    guard = (cfg.get("usage") or {}).get("call_guard_usd")
+    if guard is not None:
+        ctx.budget.setdefault("call_guard_usd", guard)
+    return ctx
+
+
 def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                  registry: dict[str, Callable], now: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] | None = None, dry_run: bool = False,
@@ -203,13 +219,9 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                     res = Result("parked", f"no handler for kind {item.get('kind')!r}",
                                  reason=f"no handler registered for kind {item.get('kind')!r}")
                 else:
-                    ctx = Ctx(meta_repo=Path(meta_repo), campaign_id=camp["id"], campaign_dir=cdir,
-                              budget={**cfg["budget"], **(camp.get("budget") or {}), "series": item.get("series")},
-                              dry_run=dry_run, br=br, log=log.event, sleep=sleep, now=now,
-                              usage_gate=usage_gate, awaiting_ok=True)
-                    budget_call_guard = (cfg.get("usage") or {}).get("call_guard_usd")
-                    if budget_call_guard is not None:
-                        ctx.budget.setdefault("call_guard_usd", budget_call_guard)
+                    ctx = build_ctx(meta_repo, camp["id"], cdir, cfg, br, item.get("series"), camp.get("budget"),
+                                    dry_run=dry_run, log=log.event, sleep=sleep, now=now,
+                                    usage_gate=usage_gate, awaiting_ok=True)
                     put(nid, {"status": "in_progress", "started": iso(now())})
                     try:
                         if usage_gate:
@@ -300,3 +312,62 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
             st["status"] = "halted"
         store.save_state(cdir, st)
         return st
+
+
+EXIT = {"done": 0, "failed": 1, "parked": 2}
+
+
+def run_epic(epic_id: str, cdir_root: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
+             registry: dict[str, Callable], now: Callable[[], float] = time.time,
+             sleep: Callable[[float], None] | None = None, dry_run: bool = False,
+             probe: Callable[[], dict] | None = None) -> tuple[int, Result]:
+    """Run one epic through its kind's handler in the foreground, with no campaign (no draft/approve).
+
+    Refuses (SystemExit) an epic with no kind: label, an unknown kind, an excluded label, or any needs:* label
+    (it is not ready: a plan/charter stage is still owed). Honours the usage gate and PAUSE/STOP files in
+    <cdir_root>/epic-<id>/, logs decisions.jsonl + log.md there, comments the result on the epic. Never merges or
+    pushes. Returns (exit code, result): 0 done, 2 parked (retryable), 1 failed.
+    """
+    from .pull import assess
+    full = _one(br("show", epic_id))
+    if not full:
+        raise SystemExit(f"{epic_id}: cannot read epic")
+    needs = sorted(lb for lb in full.get("labels") or [] if lb.startswith("needs:"))
+    if needs:
+        raise SystemExit(f"{epic_id}: refused, not ready ({', '.join(needs)})")
+    cand, why = assess(full, cfg)
+    if cand is None or cand.kind is None:
+        raise SystemExit(f"{epic_id}: refused, {why or 'no kind: label'}")
+    handler = registry.get(cand.kind)
+    if handler is None:
+        raise SystemExit(f"{epic_id}: refused, no handler registered for kind {cand.kind!r}")
+    cdir = Path(cdir_root) / f"epic-{epic_id}"
+    log = DecisionLog(cdir, now=now)
+    actor = cfg.get("actor", "campaign")
+    sleep_fn = sleep or time.sleep
+    with store.lock(cdir / ".lock"):
+        gate = None if dry_run else UsageGate(cdir / "usage.json", cfg.get("usage"), probe=probe, now=now,
+                                              sleep=sleep_fn, log=log.event)
+        usage_gate = (lambda: gate.wait_for_room(lambda: store.control(cdir))) if gate else None
+        ctx = build_ctx(meta_repo, f"epic-{epic_id}", cdir, cfg, br, cand.series, dry_run=dry_run,
+                        log=log.event, sleep=sleep, now=now, usage_gate=usage_gate, awaiting_ok=False)
+        log.decision("run_epic", f"{epic_id} ({cand.kind}): running in the foreground", "run-epic, no campaign")
+        ctl = store.control(cdir)
+        try:
+            if ctl:
+                res = Result("parked", f"{ctl} by control file", reason=f"{ctl} by control file", retry=True)
+            else:
+                if usage_gate:
+                    usage_gate()
+                res = handler(epic_id, ctx)
+        except UsageHalt as exc:
+            res = Result("parked", f"usage ceiling: {exc}", reason=f"usage ceiling: {exc}", retry=True)
+        except UsageInterrupted as exc:
+            res = Result("parked", exc.reason, reason=exc.reason, retry=True)
+        except Exception as exc:  # noqa: BLE001
+            res = Result("failed", f"handler crashed: {exc}", reason=traceback.format_exc(limit=3))
+        log.decision("item_" + res.status, f"{epic_id} ({cand.kind}): {res.summary}", res.reason or "", evidence=res.artifacts)
+        if not dry_run:
+            _comment(br, epic_id, actor, f"run-epic: {res.status}. {res.summary}"
+                     + (f" Reason: {res.reason}" if res.reason else ""))
+    return EXIT[res.status], res
