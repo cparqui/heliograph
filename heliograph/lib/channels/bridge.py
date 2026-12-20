@@ -58,6 +58,17 @@ def gate_hash(g: dict) -> str:
     return hashlib.sha256(s.encode()).hexdigest()[:8]
 
 
+def gate_initiatives(g: dict) -> set[str]:
+    return {str(l)[len("initiative:"):] for l in (g.get("labels") or []) if str(l).startswith("initiative:")}
+
+
+def in_scope(g: dict, initiatives: Any) -> bool:
+    """The one scope predicate: a gate counts only if it carries `initiative:<x>` with x in the set ("*" = all)."""
+    if "*" in initiatives:
+        return True
+    return bool(gate_initiatives(g) & set(initiatives))
+
+
 def _issues(res: Any) -> list[dict]:
     if isinstance(res, dict):
         res = res.get("issues", [])
@@ -69,7 +80,10 @@ class Bridge:
                  campaigns_dir: str | Path | None = None, run: Callable[[list[str]], str] | None = None,
                  actor: str = "channels", gh: Callable[[list[str]], str | None] | None = None,
                  meta: str | Path | None = None, launch: Callable[[str], None] | None = None,
-                 retry_parked: Callable[[], bool] | None = None):
+                 retry_parked: Callable[[], bool] | None = None, *, initiatives: list[str] | tuple[str, ...]):
+        if not initiatives:
+            raise ValueError("initiatives must be non-empty (use ['*'] for everything)")
+        self.initiatives = tuple(initiatives)
         self.ch, self.br, self.owner, self.actor = channel, br, owner, actor
         self.gh = gh or guide.default_gh
         self.meta = Path(meta) if meta else (Path(campaigns_dir).parent if campaigns_dir else Path("."))
@@ -79,6 +93,23 @@ class Bridge:
         self.campaigns_dir = Path(campaigns_dir) if campaigns_dir else None
         self.run = run
         self.state = self._load()
+        self.prune_state()
+
+    def prune_state(self) -> None:
+        """Drop remembered gates/refs/prompts that point at gates outside the scope (stale refs cannot act on them)."""
+        gone = set()
+        for gid in list(self.state["gates"]):
+            g = self._get(gid, scoped=False)
+            if g is None or not in_scope(g, self.initiatives):
+                gone.add(gid)
+        if not gone:
+            return
+        for gid in gone:
+            self.state["gates"].pop(gid, None)
+        for k in ("refs",):
+            self.state[k] = {r: t for r, t in self.state[k].items() if t not in gone}
+        self.state["prompts"] = {r: p for r, p in self.state["prompts"].items() if p.get("gate") not in gone}
+        self._save()
 
     # -- state --------------------------------------------------------------
     def _load(self) -> dict:
@@ -102,15 +133,24 @@ class Bridge:
 
     # -- gates --------------------------------------------------------------
     def open_gates(self) -> list[dict]:
-        return _issues(self.br("list", "--type", "gate", "--status", "open", "--assignee", self.owner))
+        out = []
+        for g in _issues(self.br("list", "--type", "gate", "--status", "open", "--assignee", self.owner)):
+            if "labels" not in g:    # list output without labels: fall back to show
+                g = self._get(g["id"], scoped=False) or g
+            if in_scope(g, self.initiatives):
+                out.append(g)
+        return out
 
-    def _get(self, gid: str) -> dict | None:
+    def _get(self, gid: str, scoped: bool = True) -> dict | None:
+        """Fetch a gate; with scoped=True (default) a gate outside the initiative set reads as missing."""
         try:
             res = self.br("show", gid)
         except BrError:
             return None
         res = res[0] if isinstance(res, list) and res else res
-        return res if isinstance(res, dict) else None
+        if not isinstance(res, dict):
+            return None
+        return res if (not scoped or in_scope(res, self.initiatives)) else None
 
     def _cb(self, gid: str, verb: str, h: str) -> str:
         return f"g:{gid}:{verb}:{h}"
@@ -192,7 +232,11 @@ class Bridge:
         return self._item_action(r, gid, verb, h)
 
     def _gate_action(self, r: Reply, gid: str, verb: str, h: str) -> None:
-        g = self._get(gid)
+        g = self._get(gid, scoped=False)
+        if g and not in_scope(g, self.initiatives):
+            self.ch.ack(r, "not a campaign gate")
+            self.ch.send("not a campaign gate", ref=r.ref)
+            return
         if not g or g.get("status") != "open" or gate_hash(g) != h:
             return self._stale(r)
         it = self._gate_item(g)
@@ -315,7 +359,8 @@ class Bridge:
         self.ch.edit(r.ref, text, acts)
 
     def todo(self) -> int:
-        items = guide.collect(self._root(), self.meta, self.br, self.gh, self.owner, include_running=True)
+        items = guide.collect(self._root(), self.meta, self.br, self.gh, self.owner, include_running=True,
+                              gate_ok=lambda g: in_scope(g, self.initiatives))
         if not items:
             self.ch.send("Nothing is waiting on you.")
         for n, it in enumerate(items, 1):
