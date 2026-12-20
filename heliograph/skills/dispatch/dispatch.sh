@@ -845,6 +845,7 @@ info "Launching $WORKER ($ROLE) on $TASK_ID — log: $LOG_PATH"
     --settings "$SETTINGS_JSON" \
     --allowedTools "$TOOLS_LIST" \
     --permission-mode acceptEdits \
+    --max-budget-usd "${HELIOGRAPH_WORKER_BUDGET_USD:-6}" \
     --output-format text \
     >"$LOG_PATH" 2>&1 &
   disown

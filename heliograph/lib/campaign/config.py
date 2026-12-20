@@ -25,6 +25,14 @@ DEFAULTS: dict[str, Any] = {
     },
     "report": {"every_h": 24, "notify_cmd": None},
     "budget": {},                  # passed to handlers as ctx.budget
+    "usage": {                     # Claude usage gate, see USAGE.md
+        "five_hour_ceiling": 0.60,
+        "five_hour_ceiling_at_reset": 0.90,
+        "weekly_ceiling": 0.70,
+        "weekly_share": 0.30,
+        "call_guard_usd": 6,
+        "probe_max_age_s": 600,
+    },
     "max_wall_h": 48,
     "max_consecutive_failures": 2,
     "actor": "campaign",

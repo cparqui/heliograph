@@ -51,6 +51,7 @@ The PM should call this via the Bash tool in the **foreground** (NOT `run_in_bac
     setsid claude -p "$ENVELOPE" \
       --settings '{"env":{"HELIOGRAPH_AGENT_NAME":"<worker>","HINDSIGHT_AGENT_NAME":"<worker>"}}' \
       --allowedTools "<tools>" \
+      --max-budget-usd "${HELIOGRAPH_WORKER_BUDGET_USD:-6}" \
       --output-format text \
       >.claude/dispatch-logs/<DISPATCH_ID>-<WORKER>-<TASK>.log 2>&1 &
     disown
@@ -61,6 +62,8 @@ The PM should call this via the Bash tool in the **foreground** (NOT `run_in_bac
     ```
     The `--actor` on this comment is **always the PM identity name**, never the role name.
 12. Return `DISPATCH_ID` on stdout. PM continues with its conversation.
+
+**Per-worker spend cap.** The worker's `claude -p` always gets `--max-budget-usd`, taken from `$HELIOGRAPH_WORKER_BUDGET_USD` (default `6`). The campaign driver's build handler sets that variable from `usage.call_guard_usd` in `.heliograph/campaign.yaml`. This is the only bound on a *running* worker; the usage gate (`lib/campaign/USAGE.md`) only decides whether the next dispatch may start.
 
 A sidecar metadata JSON is written alongside the log at `.claude/dispatch-logs/<DISPATCH_ID>-<WORKER>-<TASK>.meta.json` for machine lookup (used by future `/supervise`).
 

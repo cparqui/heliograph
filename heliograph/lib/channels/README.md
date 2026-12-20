@@ -1,0 +1,73 @@
+# channels — Telegram gate bridge
+
+Sends heliograph notifications to your phone and lets you answer `br` gates from there.
+Stdlib only. Outbound HTTPS long-polling (`getUpdates`): no webhook, no open port.
+
+## Setup
+
+1. **Create the bot.** In Telegram, open `@BotFather` → `/newbot` → pick a name and username. Copy the token it prints.
+2. **Find your chat id.** Send any message to your new bot, then open
+   `https://api.telegram.org/bot<TOKEN>/getUpdates` in a browser (or `curl`) and read `message.chat.id`
+   (a number; for a private chat it equals your user id). Use a *private* chat with the bot, not a group:
+   the allowlist is per chat, so everyone in an allowlisted group could press the buttons.
+3. **Store the token** (never commit it): either `export HELIOGRAPH_TELEGRAM_TOKEN=...`, or
+   `install -m 600 /dev/null ~/.config/heliograph/telegram.token`, write the token into it, and set `token_file`.
+   A group/world-readable token file triggers a warning. The token is never logged or put in error messages.
+4. **Configure** `<project>/.heliograph/channels.yaml` (see `examples/channels.yaml`):
+
+   ```yaml
+   channel: telegram
+   owner: tai                 # br assignee whose open gates are sent
+   allowed_chats: [123456789] # anything from other chats is ignored (and counted/logged)
+   token_env: HELIOGRAPH_TELEGRAM_TOKEN   # optional
+   token_file: ~/.config/heliograph/telegram.token  # optional
+   campaigns_dir: campaigns   # optional; used by /pause
+   ```
+   `allowed_chats` must be non-empty or the bot refuses to start.
+
+## Usage
+
+Run from the project root (or set `HELIOGRAPH_META_REPO`), with `heliograph/lib` on `PYTHONPATH`:
+
+```
+python3 -m channels serve --channel telegram   # loop: push new/changed gates, handle replies
+python3 -m channels gates                      # one pass: send new/changed gates
+python3 -m channels send --file DIGEST.md      # send a notification
+```
+
+`send` takes the summary from stdin when piped, else from `--file`. It is the target of campaign's
+`report.notify_cmd` (campaign runs `bash -c <cmd> campaign-notify <digest-path>` with the summary on stdin):
+
+```yaml
+# .heliograph/campaign.yaml
+report:
+  notify_cmd: 'PYTHONPATH=/path/to/heliograph/lib python3 -m channels --project /path/to/project send --file "$1"'
+```
+
+## Gates
+
+Each open gate assigned to `owner` is sent once with **Approve** / **Revise** buttons (resent only if the
+gate's title/description/updated_at changed). Callback data is `g:<gate_id>:<a|r>:<h8>`, where `h8` is a hash of
+the gate's content; a press whose hash no longer matches (or whose gate is closed) is rejected with
+"this gate changed, see the new message".
+
+- Approve → `br close <id> --reason "approved: via telegram"`
+- Revise → the bot asks (force-reply); your reply → `br close <id> --reason "revise: <text>"`
+- Plain-text reply to a gate message → `br comments add <id>`
+
+Commands: `/gates` (resend all open gates), `/status` (`campaign status --json`), `/pause <campaign-id>`
+(writes `<campaigns_dir>/<id>/PAUSE`), `/help`.
+
+State lives in `.heliograph/channels-state.json` (sent gates, message→task map) and
+`.heliograph/telegram.offset` (update offset). Run a single `serve` instance per bot.
+
+## systemd user service
+
+See `examples/heliograph-channels.service`. Install to `~/.config/systemd/user/`, edit the paths, then
+`systemctl --user daemon-reload && systemctl --user enable --now heliograph-channels`
+(`loginctl enable-linger $USER` to survive logout). Logs: `journalctl --user -u heliograph-channels -f`.
+
+## Development
+
+`FileChannel` (`--channel file`, config `out:` / `inbox:`) writes JSON lines / stdout and reads replies from a
+JSONL inbox; tests inject a fake HTTP transport and a fake `br` (`tests/channels/`).
