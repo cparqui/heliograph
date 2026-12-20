@@ -381,3 +381,12 @@ def test_integrator_blocked_without_revise_request_parks_as_before(w):
     r = run(w)
     assert r.status == "parked" and "blocked: need a human decision" in r.reason
     assert not any(c[0] == "br" and c[1][0] == "update" for c in w.calls)
+
+
+def test_gate_is_awaited_only_inside_a_campaign(w):
+    _revise_plan(w, 0)
+    w.issues["E1"]["comments"].append({"author": "ivy", "text": "PR https://github.com/o/r/pull/7"})
+    w.add("G1", "gate", assignee="tai", parent="E1", labels=["gate:build-to-deploy"])
+    assert run(w).awaiting is None                      # standalone behaviour is unchanged
+    r = run(w, awaiting_ok=True)                        # driver-run: dependents wait on the gate and on the epic closing
+    assert r.status == "done" and r.awaiting == "G1"

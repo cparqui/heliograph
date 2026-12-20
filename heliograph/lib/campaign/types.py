@@ -16,6 +16,7 @@ class Ctx:
     sleep: Callable[[float], None] | None = None  # injectable for tests
     now: Callable[[], float] | None = None
     usage_gate: Callable[[], None] | None = None  # blocks until usage has room; raises UsageHalt / UsageInterrupted
+    awaiting_ok: bool = False            # run by the campaign driver: a handler may return Result(awaiting=<gate>) instead of parking
 
 @dataclass
 class Result:
@@ -25,3 +26,4 @@ class Result:
     artifacts: list[str] = field(default_factory=list)  # PR/branch/gate ids, log paths
     cost: dict[str, Any] = field(default_factory=dict)  # e.g. {"dispatches": 3, "wall_s": 5400}
     retry: bool = False                  # parked only temporarily (paused/stopped/usage): a resumed run picks it up again
+    awaiting: str | None = None          # id of the human gate the handler filed/found: the driver waits on it instead of parking

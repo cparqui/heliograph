@@ -81,9 +81,16 @@ def _git(lab: Path, *args: str) -> str:
 class _Charter(_Build):
     """Charter stage; reuses the build handler's dispatch / wait / park machinery."""
 
-    def __init__(self, epic_id: str, ctx: Ctx, series: "xd.Series"):
+    def __init__(self, epic_id: str, ctx: Ctx, series: "xd.Series", awaiting_ok: bool = False):
         super().__init__(epic_id, ctx)
         self.series = series
+        self.awaiting_ok = awaiting_ok   # the campaign `charter` stage: a filed gate is awaited, not parked
+
+    def awaiting(self, gate_id: str) -> _Exit:
+        if self.awaiting_ok:
+            return _Exit(Result("done", f"awaiting {CHARTER_GATE} {gate_id}", None, [f"gate:{gate_id}"] + self.artifacts,
+                                self.cost(), awaiting=gate_id))
+        return self.park(f"awaiting {CHARTER_GATE} {gate_id}", artifacts=[f"gate:{gate_id}"], retry=True)
 
     def researcher_task(self) -> dict | None:
         ts = [t for t in self.tasks.values() if RESEARCHER_LABEL in (t.get("labels") or [])]
@@ -118,7 +125,7 @@ class _Charter(_Build):
 
     def await_gate(self, task_id: str | None = None) -> _Exit:
         g = self.file_gate()
-        return self.park(f"awaiting {CHARTER_GATE} {g.get('id')}", artifacts=[f"gate:{g.get('id')}"], retry=True)
+        return self.awaiting(g.get("id"))
 
     def draft(self, action: str | None) -> _Exit:
         t = self.researcher_task()
@@ -144,8 +151,7 @@ class _Charter(_Build):
             gates = self.charter_gates()
             open_g = [g for g in gates if g["id"] in self.gates_open]
             if open_g:
-                raise self.park(f"awaiting {CHARTER_GATE} {open_g[-1]['id']}", retry=True,
-                                artifacts=[f"gate:{open_g[-1]['id']}"])
+                raise self.awaiting(open_g[-1]["id"])
             if gates:
                 g = sorted(gates, key=lambda x: x["id"])[-1]
                 why = (g.get("close_reason") or g.get("reason") or "").strip()
@@ -169,6 +175,23 @@ class _Charter(_Build):
             return self.draft(None).result
         except _Exit as e:
             return e.result
+
+
+def run_charter(epic_id: str, ctx: Ctx) -> Result:
+    """Campaign `charter` stage node: draft the charter (researcher task) and file gate:charter, which the driver
+    awaits (Result.awaiting). Done with no gate when the charter is already in place or approved."""
+    cfg = ctx.budget or {}
+    name = cfg.get("series")
+    if not name:
+        return Result("parked", "charter stage has no series", reason="budget['series'] missing: name the series")
+    lab = xd.resolve_lab_root(cfg.get("lab_root"), ctx.meta_repo)
+    series = xd.Series(lab, name, cfg.get("branch"))
+    if not lab.is_dir():
+        return Result("parked", f"lab root not found: {lab}", reason=f"lab root not found: {lab}")
+    res = _Charter(epic_id, ctx, series, awaiting_ok=True).execute()
+    if res is not None:
+        return res
+    return Result("done", f"charter of series {name} is in place", None, [f"lab-branch:{series.branch}"])
 
 
 def run(epic_id: str, ctx: Ctx) -> Result:

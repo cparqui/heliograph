@@ -69,7 +69,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"approved {a.id}")
     elif a.cmd == "show":
         cdir = root / a.id
-        print(json.dumps({"campaign": store.load_campaign(cdir), "state": store.load_state(cdir)}, indent=2))
+        st = store.load_state(cdir)
+        print(json.dumps({"campaign": store.load_campaign(cdir), "state": st}, indent=2))
+        if st.get("awaited"):
+            print("\nAwaiting (each needs a human):\n" + report.render_awaiting(st["awaited"], cfg["continuation"]["gate_assignee"]))
     elif a.cmd == "todo":
         items = guide.collect(root, meta, br, None, cfg["continuation"]["gate_assignee"], a.campaign, cfg["retry_parked"])
         print(json.dumps([i.to_dict() for i in items], indent=2) if a.json else guide.render(items))
@@ -94,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
         for cid in store.list_ids(root):
             st = store.load_state(root / cid)
             camp = store.load_campaign(root / cid)
-            rows.append({"id": cid, "status": st["status"], "items": {i["epic"]: st["items"].get(i["epic"], {}).get("status", "pending")
+            rows.append({"id": cid, "status": st["status"], "items": {store.nid(i): st["items"].get(store.nid(i), {}).get("status", "pending")
                                                                       for i in camp["items"]}})
         if a.json:
             print(json.dumps(rows, indent=2))

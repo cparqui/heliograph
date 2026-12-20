@@ -1,6 +1,18 @@
-"""Pull the next campaign: rank ready epics and freeze the top ones into a draft campaign.yaml."""
+"""Pull the next campaign: rank epics and freeze the top ones, with their whole dependency closure, into a draft.
+
+A campaign is a subgraph of nodes (see USAGE.md, "Campaign subgraph"):
+
+  * epic nodes    id = epic id, kind = the epic's kind: label
+  * stage nodes   `<epic>#plan`, `<epic>#charter` for epics labelled needs:plan / needs:charter
+  * gate nodes    `<epic>#plan-gate`, `<epic>#charter-gate` (awaited human approvals), and an already-open
+                  gate task that blocks a member (id = the gate's own id)
+
+Seeds are ranked as before but need not be unblocked: each seed is pulled together with its transitive open
+blockers (parent-child edges ignored) and the stage nodes of every member. A closure is added atomically.
+"""
 from __future__ import annotations
 
+import heapq
 from pathlib import Path
 from typing import Any, Callable
 
@@ -8,6 +20,8 @@ from . import store
 from .decisions import DecisionLog, iso
 from .epic import Candidate, candidate
 from .ranking import rank
+
+STAGES = (("plan", "needs:plan"), ("charter", "needs:charter"))
 
 
 def _issues(x: Any) -> list[dict]:
@@ -18,6 +32,10 @@ def _issues(x: Any) -> list[dict]:
 
 def _one(x: Any) -> dict:
     return (x[0] if x else {}) if isinstance(x, list) else (x or {})
+
+
+def _real(deps: Any) -> list[dict]:
+    return [d for d in deps or [] if d.get("dependency_type") != "parent-child"]
 
 
 def has_charter_task(br: Callable[..., Any], issue: dict) -> bool:
@@ -36,53 +54,189 @@ def has_charter_task(br: Callable[..., Any], issue: dict) -> bool:
     return False
 
 
-def ready_candidates(br: Callable[..., Any], cfg: dict, exclude: set[str]) -> list[Candidate]:
-    """Open epics of the initiative whose own (non parent-child) dependencies are all closed.
+def assess(full: dict, cfg: dict) -> tuple[Candidate | None, str | None]:
+    """(candidate, None) for an epic that may be pulled, else (None, why not)."""
+    labels = set(full.get("labels") or [])
+    hold = labels & set(cfg.get("exclude_labels") or [])
+    if hold:
+        return None, f"label {sorted(hold)[0]}"
+    unblocks = sum(1 for d in _real(full.get("dependents")) if d.get("status") != "closed")
+    c = candidate({**full, "_unblocks": unblocks}, cfg["work_weights"])
+    if c.kind is None:
+        return (None, "no kind: label") if cfg.get("require_kind", True) else (c, None)
+    if c.kind not in (cfg.get("kinds") or []):
+        return None, f"unknown kind {c.kind!r}"
+    return c, None
 
-    `br ready` is not used: br counts an epic's open children as blockers, so an epic that is
-    being worked on never appears there. Parent-child edges are ignored here on purpose.
-    """
+
+def ready_candidates(br: Callable[..., Any], cfg: dict, exclude: set[str],
+                     why: dict[str, str] | None = None) -> list[Candidate]:
+    """Open epics of the initiative that may be seeds. Unlike `br ready`, an epic whose blockers are still open IS a
+    candidate (its blockers are pulled with it), and so is one with open children. `why` collects the reason
+    each other epic was left out."""
     if not cfg.get("initiative"):
         raise SystemExit("campaign: set `initiative: <slug>` in .heliograph/campaign.yaml "
                          "(pulling from every initiative is refused for unattended runs)")
+    why = why if why is not None else {}
     args = ["list", "--type", "epic", "--status", "open", "--limit", "0",
             "--label", f"initiative:{cfg['initiative']}"]
     cands = []
     for issue in _issues(br(*args)):
-        if issue.get("id") in exclude or set(issue.get("labels") or []) & set(cfg.get("exclude_labels") or []):
+        eid = issue.get("id")
+        if eid in exclude:
+            why[eid] = "already in an unfinished campaign, or done/parked/failed in an earlier one"
             continue
-        full = _one(br("show", issue["id"]))
-        need = cfg.get("charter_required_label")
-        if need and need in (issue.get("labels") or []) and not has_charter_task(br, full):
-            continue  # needs a charter and nobody has drafted one: a human files the researcher task
-        real = lambda deps: [d for d in deps or [] if d.get("dependency_type") != "parent-child"]  # noqa: E731
-        if any(d.get("status") != "closed" for d in real(full.get("dependencies"))):
-            continue  # waiting on another epic or a gate
-        unblocks = sum(1 for d in real(full.get("dependents")) if d.get("status") != "closed")
-        c = candidate({**issue, **full, "_unblocks": unblocks}, cfg["work_weights"])
-        if c.kind is None and cfg.get("require_kind", True):
-            continue  # no kind: label means no handler; a human files these, the campaign does not guess
+        c, reason = assess({**issue, **_one(br("show", eid))}, cfg)
+        if c is None:
+            why[eid] = reason or "excluded"
+            continue
         cands.append(c)
     return cands
 
 
+class _Graph:
+    """Lazy, cached read of epics, gates and their blockers from beads."""
+
+    def __init__(self, br: Callable[..., Any], cfg: dict, exclude: set[str]):
+        self.br, self.cfg, self.exclude = br, cfg, exclude
+        self.issues: dict[str, dict] = {}
+        self.cands: dict[str, Candidate] = {}
+
+    def show(self, iid: str) -> dict:
+        if iid not in self.issues:
+            self.issues[iid] = _one(self.br("show", iid))
+        return self.issues[iid]
+
+    def blockers(self, iid: str) -> list[str]:
+        return [d["id"] for d in _real(self.show(iid).get("dependencies")) if d.get("status") != "closed"]
+
+    def closure(self, seed: str) -> tuple[list[str], str | None]:
+        """Members in dependency-first order (blockers before dependents), or (…, why the seed cannot be pulled)."""
+        order: list[str] = []
+        seen: set[str] = set()
+
+        def visit(iid: str, via: str) -> str | None:
+            if iid in seen:
+                return None
+            seen.add(iid)
+            full = self.show(iid)
+            if not full:
+                return f"{via} blocked by {iid}, which cannot be read"
+            typ = full.get("issue_type")
+            if typ == "epic":
+                if iid in self.exclude and iid != seed:
+                    return f"blocker {iid} is already in a campaign or finished one"
+                c, why = assess(full, self.cfg)
+                if c is None:
+                    return f"blocker {iid} is excluded ({why})" if iid != seed else why
+                self.cands[iid] = c
+                for b in self.blockers(iid):
+                    bad = visit(b, iid)
+                    if bad:
+                        return bad
+            elif typ != "gate":
+                return f"blocker {iid} is a {typ or 'issue of unknown type'}, not an epic or gate"
+            order.append(iid)
+            return None
+
+        bad = visit(seed, seed)
+        return ([] if bad else order), bad
+
+
+def _stage_nodes(c: Candidate, cfg: dict) -> tuple[list[dict], list[str]]:
+    """Stage + gate nodes in front of epic `c`; second value = the node ids the epic must come `after`."""
+    nodes: list[dict] = []
+    prev: list[str] = []
+    sw = cfg.get("stage_work") or {}
+    for stage, label in STAGES:
+        if label not in c.labels:
+            continue
+        sid, gid = f"{c.id}#{stage}", f"{c.id}#{stage}-gate"
+        base = {"epic": c.id, "track": c.track, "roadmap": c.roadmap, "series": c.series}
+        nodes.append({"id": sid, "kind": stage, "stage": stage, "after": list(prev), "title": f"{c.title} — {stage}",
+                      "work": float(sw.get(stage, 1.0)), **base})
+        nodes.append({"id": gid, "kind": "gate", "stage": stage, "of": sid, "after": [sid],
+                      "title": f"{c.title} — {stage} approved", "work": float(sw.get("gate", 0.0)), **base})
+        prev = [gid]
+    return nodes, prev
+
+
+def _nodes_for(g: _Graph, members: list[str], cfg: dict) -> list[dict]:
+    """Nodes of one closure (members dependency-first). Epic nodes come `after` their blockers and stage gates."""
+    out: list[dict] = []
+    for iid in members:
+        if iid not in g.cands:  # an already-open gate task blocking a member
+            full = g.show(iid)
+            out.append({"id": iid, "kind": "gate", "epic": iid, "after": [], "title": full.get("title", iid),
+                        "work": float((cfg.get("stage_work") or {}).get("gate", 0.0))})
+            continue
+        c = g.cands[iid]
+        stage_nodes, tail = _stage_nodes(c, cfg)
+        out += stage_nodes
+        after = list(dict.fromkeys(tail + [b for b in g.blockers(iid)]))
+        out.append({"id": iid, "kind": c.kind, "epic": iid, "after": after, "title": c.title, "track": c.track,
+                    "roadmap": c.roadmap, "work": c.work, "series": c.series})
+    return out
+
+
+def _counts(node: dict) -> int:
+    return 0 if node["kind"] == "gate" else 1
+
+
+def _toposort(nodes: dict[str, dict], prio: dict[str, int]) -> list[dict]:
+    """Dependencies first; among ready nodes the one pulled for the best-ranked seed first."""
+    seq = {nid: i for i, nid in enumerate(nodes)}
+    left = {nid: {a for a in n["after"] if a in nodes} for nid, n in nodes.items()}
+    heap = [(prio[n], seq[n], n) for n, deps in left.items() if not deps]
+    heapq.heapify(heap)
+    out: list[dict] = []
+    while heap:
+        _, _, n = heapq.heappop(heap)
+        out.append(nodes[n])
+        for m, deps in left.items():
+            if n in deps:
+                deps.discard(n)
+                if not deps:
+                    heapq.heappush(heap, (prio[m], seq[m], m))
+    if len(out) != len(nodes):  # a dependency cycle: cannot happen in beads, but never loop on it
+        raise SystemExit("campaign: dependency cycle among " + ", ".join(sorted(set(nodes) - {n['id'] for n in out})))
+    return out
+
+
 def pull(root: Path, cfg: dict, br: Callable[..., Any], now: float, save: bool = True) -> dict | None:
-    """Return a draft campaign dict (saved under root unless save=False), or None if nothing is ready."""
+    """Return a draft campaign dict (saved under root unless save=False), or None if nothing can be pulled."""
     exclude = store.excluded_epics(root, retry_parked=bool(cfg.get("retry_parked", False)))
-    cands = ready_candidates(br, cfg, exclude)
+    left_out: dict[str, str] = {}
+    cands = ready_candidates(br, cfg, exclude, left_out)
     if not cands:
         return None
     ranked = rank(cands, store.history(root), cfg["ranking"].get("alternate_tracks", True))
     size = cfg["campaign"]
-    items, total, skipped = [], 0.0, []
-    for r in ranked:
+    g = _Graph(br, cfg, exclude)
+    chosen: dict[str, dict] = {}     # node id -> node, insertion ordered
+    prio: dict[str, int] = {}
+    seeds, skipped = [], []
+    count, total = 0, 0.0
+    for idx, r in enumerate(ranked):
         c = r.cand
-        if len(items) >= size["max_items"] or (items and total + c.work > size["max_work"]):
-            skipped.append({"epic": c.id, "why": "campaign size cap"})
+        if c.id in chosen:
+            continue  # pulled in by a better-ranked seed
+        members, bad = g.closure(c.id)
+        if bad:
+            skipped.append({"epic": c.id, "why": bad})
             continue
-        items.append({"epic": c.id, "title": c.title, "kind": c.kind, "track": c.track,
-                      "roadmap": c.roadmap, "work": c.work, "series": c.series})
-        total += c.work
+        new = [n for n in _nodes_for(g, members, cfg) if n["id"] not in chosen]
+        n_items, n_work = sum(_counts(n) for n in new), sum(n["work"] for n in new)
+        if count + n_items > size["max_items"] or (chosen and total + n_work > size["max_work"]):
+            skipped.append({"epic": c.id, "why": "campaign size cap"
+                            + (f" (closure of {n_items} node(s), work {n_work:g}, does not fit)" if len(new) > 1 else "")})
+            continue
+        for n in new:
+            chosen[n["id"]] = n
+            prio[n["id"]] = idx
+        count, total = count + n_items, total + n_work
+        seeds.append({"epic": c.id, "pulled_in": [n["id"] for n in new if n["id"] != c.id], "why": r.reasons})
+    items = _toposort(chosen, prio)
     cid = store.new_id(root, now)
     camp = {"id": cid, "created": iso(now), "policy": cfg["continuation"]["policy"],
             "budget": cfg["budget"], "items": items, "total_work": round(total, 3)}
@@ -91,10 +245,12 @@ def pull(root: Path, cfg: dict, br: Callable[..., Any], now: float, save: bool =
         store.save_campaign(cdir, camp)
         store.save_state(cdir, {"status": "draft", "items": {}, "drafted": iso(now)})
         DecisionLog(cdir, now=lambda: now).decision(
-            "pull", f"drafted {cid} with {len(items)} item(s), work {total:g}",
-            "Ranked ready epics by phase, track balance, unblock count and work.",
+            "pull", f"drafted {cid} with {len(items)} node(s) for {len(seeds)} seed(s), work {total:g}",
+            "Ranked epics by phase, track balance, unblock count and work; each seed was pulled with its whole open "
+            "dependency closure and the plan/charter stages of every member.",
             candidates=[{"epic": r.cand.id, "kind": r.cand.kind, "key": list(r.key), "why": r.reasons}
                         for r in ranked],
-            chosen=[i["epic"] for i in items], skipped=skipped,
+            chosen=[s["epic"] for s in seeds], seeds=seeds, nodes=[n["id"] for n in items], skipped=skipped,
+            left_out=left_out,
             would_change_if="a gate closes, beads dependencies change, or the owner pins an item")
     return camp

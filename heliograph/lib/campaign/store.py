@@ -23,6 +23,15 @@ class Busy(RuntimeError):
     pass
 
 
+def nid(item: dict) -> str:
+    """Node id of a campaign item. Campaigns drafted before the subgraph model have no `id`: the epic id is it."""
+    return item.get("id") or item["epic"]
+
+
+def is_epic_node(item: dict) -> bool:
+    return not item.get("stage") and item.get("kind") != "gate" and nid(item) == item["epic"]
+
+
 def items_hash(items: list[dict]) -> str:
     return hashlib.sha256(json.dumps(items, sort_keys=True).encode()).hexdigest()[:16]
 
@@ -110,12 +119,16 @@ def control(cdir: Path) -> str | None:
     return None
 
 
+def awaiting_human(st: dict) -> bool:
+    return (st.get("halted") or {}).get("reason") == "awaiting human"
+
+
 def active_item_ids(root: Path) -> set[str]:
     """Epics already in a campaign that has not finished: they must not be pulled again."""
     out: set[str] = set()
     for cid in list_ids(root):
         st = load_state(Path(root) / cid)
-        if st["status"] in ("done", "halted", "rejected"):
+        if st["status"] in ("done", "rejected") or (st["status"] == "halted" and not awaiting_human(st)):
             continue
         out |= {i["epic"] for i in load_campaign(Path(root) / cid)["items"]}
     return out
@@ -143,6 +156,6 @@ def history(root: Path, work_of_epic: dict[str, float] | None = None) -> list[di
         cdir = Path(root) / cid
         camp, st = load_campaign(cdir), load_state(cdir)
         for it in camp["items"]:
-            if st["items"].get(it["epic"], {}).get("status") == "done":
+            if is_epic_node(it) and st["items"].get(nid(it), {}).get("status") == "done":
                 out.append({"epic": it["epic"], "track": it.get("track"), "work": it.get("work", 1.0)})
     return out

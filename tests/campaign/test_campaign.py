@@ -71,6 +71,7 @@ def test_pull_drafts_and_logs(tmp_path):
     entry = DecisionLog(cdir).entries()[0]
     assert entry["kind"] == "pull" and {x["epic"] for x in entry["candidates"]} == {"e1", "e2", "e3"}
     assert entry["skipped"] == [{"epic": "e3", "why": "campaign size cap"}]
+    assert entry["seeds"][0]["epic"] == "e1" and entry["nodes"] == ["e1", "e2"]
 
 
 def test_pull_respects_work_cap_and_excludes_active(tmp_path):
@@ -81,20 +82,19 @@ def test_pull_respects_work_cap_and_excludes_active(tmp_path):
     assert [i["epic"] for i in second["items"]] == ["e2"]
 
 
-def test_epic_with_open_children_is_pullable_and_blocked_epics_are_not(tmp_path):
+def test_epic_with_open_children_is_pullable_and_blockers_are_pulled_with_it(tmp_path):
     b = beads()
     b.epic("blocked", "waits", ["initiative:amoeba", "kind:build", "rphase:0"]).depends("blocked", "e1")
     b.epic("gated", "waits for a gate", ["initiative:amoeba", "kind:experiment", "rphase:0"])
     b.issues["g"] = {"id": "g", "issue_type": "gate", "status": "open", "labels": [], "comments": [], "title": "g"}
     b.depends("gated", "g")
     c = cfg(initiative="amoeba", campaign={"max_items": 9, "max_work": 999})
-    ids = [i["epic"] for i in pull(tmp_path, c, b, NOW)["items"]]
-    assert "e1" in ids and "blocked" not in ids and "gated" not in ids     # e1 has an open child task: still pullable
-    b.close("g", "approved: ok")
-    ids2 = [i["epic"] for i in pull(tmp_path, c, b, NOW + 1)["items"]]
-    assert ids2 == ["gated"]                                               # e1 etc. already in the draft
-    b.close("e1", "done")
-    assert "blocked" in [i["epic"] for i in pull(tmp_path, c, b, NOW + 2)["items"]]
+    items = {i["id"]: i for i in pull(tmp_path, c, b, NOW)["items"]}
+    assert "e1" in items                                    # e1 has an open child task: still pullable
+    assert items["blocked"]["after"] == ["e1"]              # not unblocked, but pulled after its blocker
+    assert items["gated"]["after"] == ["g"] and items["g"]["kind"] == "gate"   # an open gate becomes a gate node
+    ids = list(items)
+    assert ids.index("e1") < ids.index("blocked") and ids.index("g") < ids.index("gated")
 
 
 def test_unblocks_counts_real_dependents_not_children():
@@ -123,14 +123,6 @@ def test_done_and_parked_epics_are_not_pulled_again(tmp_path):
     run_campaign(cdir2, tmp_path, cfg(), b, {"experiment": lambda e, x: Result("parked", "needs human", reason="r")})
     parked = second["items"][0]["epic"]
     assert parked in store.excluded_epics(tmp_path) and parked not in store.excluded_epics(tmp_path, retry_parked=True)
-
-
-def test_pull_skips_epics_waiting_for_a_charter_or_plan(tmp_path):
-    b = beads()
-    b.epic("c1", "no charter yet", ["initiative:amoeba", "kind:experiment", "rphase:0", "needs:charter"])
-    b.epic("p1", "no tasks yet", ["initiative:amoeba", "kind:build", "rphase:0", "needs:plan"])
-    ids = [i["epic"] for i in pull(tmp_path, cfg(initiative="amoeba", campaign={"max_items": 9, "max_work": 999}), b, NOW)["items"]]
-    assert "c1" not in ids and "p1" not in ids and "e1" in ids
 
 
 def test_pull_nothing_ready(tmp_path):
