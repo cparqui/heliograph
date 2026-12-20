@@ -226,7 +226,8 @@ def park_sig(root: Path, epic: str) -> str | None:
 
 
 def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, owner: str,
-            campaign: str | None = None, retry_parked: bool = False, include_running: bool = False) -> list[Item]:
+            campaign: str | None = None, retry_parked: bool = False, include_running: bool = False,
+            gate_ok: Callable[[dict], bool] | None = None) -> list[Item]:
     gh = gh or default_gh
     items: list[Item] = []
     gate_pr: dict[str, str] = {}
@@ -288,6 +289,8 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
         except Exception:  # noqa: BLE001
             pass
         if campaign and g["id"] not in gate_pr:
+            continue
+        if gate_ok and not gate_ok(g):
             continue
         it = gate_item(g, Path(meta), owner, gh, gate_pr.get(g["id"]) or None)
         if g["id"] in awaited:
