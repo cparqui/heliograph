@@ -67,6 +67,11 @@ def urllib_transport(token: str) -> Transport:
     return call
 
 
+def _keyboard(actions) -> dict:
+    btns = [{"text": a.label, "url": a.url} if a.url else {"text": a.label, "callback_data": a.id} for a in actions]
+    return {"inline_keyboard": [btns[i:i + 2] for i in range(0, len(btns), 2)]}
+
+
 def _ref(chat, mid) -> str:
     return f"{chat}:{mid}"
 
@@ -100,7 +105,7 @@ class Telegram(Channel):
         for chat in self.allowed:
             body: dict = {"chat_id": chat, "text": clip(text)}
             if actions:
-                body["reply_markup"] = {"inline_keyboard": [[{"text": a.label, "callback_data": a.id} for a in actions]]}
+                body["reply_markup"] = _keyboard(actions)
             elif force_reply:
                 body["reply_markup"] = {"force_reply": True, "selective": True}
             if ref and ref.split(":", 1)[0] == chat:
@@ -108,6 +113,17 @@ class Telegram(Channel):
             res = self.call("sendMessage", body, 30) or {}
             first = first or _ref(chat, res.get("message_id", 0))
         return first
+
+    def edit(self, ref, text, actions=None):
+        chat, _, mid = ref.partition(":")
+        body = {"chat_id": chat, "message_id": int(mid), "text": clip(text),
+                "reply_markup": _keyboard(actions) if actions else {"inline_keyboard": []}}
+        try:
+            self.call("editMessageText", body, 30)
+        except TelegramError as e:
+            log.warning("editMessageText failed: %s", e)
+            return self.send(text, actions)
+        return ref
 
     def ack(self, reply, text=""):
         cid = reply.meta.get("callback_id")

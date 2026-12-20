@@ -71,3 +71,13 @@ See `examples/heliograph-channels.service`. Install to `~/.config/systemd/user/`
 
 `FileChannel` (`--channel file`, config `out:` / `inbox:`) writes JSON lines / stdout and reads replies from a
 JSONL inbox; tests inject a fake HTTP transport and a fake `br` (`tests/channels/`).
+
+## Guides and buttons
+
+Every gate message carries the same numbered guide as `campaign todo`; `/todo` sends the full list, one message per
+item. Buttons use `g:<id>:<verb>:<h8>` (the hash rejects stale buttons; only allowlisted chats are heard):
+gate `Approve`/`Revise`/`Check merged` (+ an `Open PR` URL button; Approve is offered only once the PR is MERGED and
+is re-checked on press via `gh pr view N --json state`; if `gh` is unavailable it warns but allows), draft
+`Approve campaign` then `Start campaign` (detached `campaign run`, log in `<campaign>/run.log`), running `Status`/`Pause`,
+paused `Resume`, parked `Retry next campaign`. After a press the message is edited to show the outcome and next step.
+Buttons never merge, push or delete, and no message contains the bot token.

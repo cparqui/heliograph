@@ -10,9 +10,21 @@ from . import store
 from .decisions import DecisionLog, iso
 
 
-def build_digest(root: Path, since: float, now: float, br=None) -> str:
+def todo_top(root: Path, meta: Path, cfg: dict, br, gh=None, k: int = 3) -> str:
+    """Top-k owner to-do items as text ("" when nothing waits or the lookup fails)."""
+    from . import guide
+    try:
+        items = guide.collect(root, meta, br, gh, cfg["continuation"]["gate_assignee"], None, cfg["retry_parked"])
+    except Exception:  # noqa: BLE001 - a digest must still go out
+        return ""
+    return guide.top(items, k) if items else ""
+
+
+def build_digest(root: Path, since: float, now: float, br=None, todo: str = "") -> str:
     cut = iso(since)
     lines = [f"# Campaign digest {iso(now)}", f"_Covering {cut} to {iso(now)}_", ""]
+    if todo:
+        lines += ["## Waiting on you (top 3; full steps: `campaign todo`)", todo, ""]
     done, parked, running, drafts, drift = [], [], [], [], []
     decisions: list[str] = []
     for cid in store.list_ids(root):

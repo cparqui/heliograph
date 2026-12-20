@@ -47,3 +47,12 @@ is stored as `paused`, the campaign halts as paused, and a later `run` retries i
 | `weekly_share` | 0.30 | share of the weekly limit the workflow may use before waiting for the reset |
 | `call_guard_usd` | 6 | `--max-budget-usd` for each worker call |
 | `probe_max_age_s` | 600 | re-probe when the reading is older |
+
+## What is waiting on me? (`campaign todo`)
+
+`campaign todo [--campaign ID] [--json]` lists everything that needs the owner, most-unblocking first, each as
+numbered, copy-pasteable steps: `gate:build-to-deploy` (review, merge the PR yourself, `git pull --ff-only`,
+`br close`), `gate:charter`, draft campaigns (`campaign show`, `campaign approve`, run), parked epics (what the
+reason means and the fix) and PAUSE/STOP files. A CONFLICTING PR is never presented as "merge it". `campaign show ID`
+prints a campaign. The digest (and so `notify_cmd`) starts with the top 3 items. The build handler also turns a bare
+"PR #N" in an integrator comment into the PR URL via `gh pr view N --json url`.

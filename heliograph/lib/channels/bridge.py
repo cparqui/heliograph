@@ -11,12 +11,14 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
+from campaign import guide, store as cstore
 from .base import Action, Channel, Reply
 
 log = logging.getLogger("channels.bridge")
 MAX_CB = 64
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-HELP = ("/gates - list open gates assigned to you (with buttons)\n"
+HELP = ("/todo - everything waiting on you, with numbered steps and buttons\n"
+        "/gates - list open gates assigned to you (with buttons)\n"
         "/status - campaign status\n"
         "/pause <campaign-id> - pause a campaign\n"
         "/help - this text\n"
@@ -65,8 +67,14 @@ def _issues(res: Any) -> list[dict]:
 class Bridge:
     def __init__(self, channel: Channel, br: Callable[..., Any], owner: str, state_path: str | Path,
                  campaigns_dir: str | Path | None = None, run: Callable[[list[str]], str] | None = None,
-                 actor: str = "channels"):
+                 actor: str = "channels", gh: Callable[[list[str]], str | None] | None = None,
+                 meta: str | Path | None = None, launch: Callable[[str], None] | None = None,
+                 retry_parked: Callable[[], bool] | None = None):
         self.ch, self.br, self.owner, self.actor = channel, br, owner, actor
+        self.gh = gh or guide.default_gh
+        self.meta = Path(meta) if meta else (Path(campaigns_dir).parent if campaigns_dir else Path("."))
+        self._launch = launch or self._default_launch
+        self._retry_parked = retry_parked or self._cfg_retry_parked
         self.state_path = Path(state_path)
         self.campaigns_dir = Path(campaigns_dir) if campaigns_dir else None
         self.run = run
@@ -107,11 +115,33 @@ class Bridge:
     def _cb(self, gid: str, verb: str, h: str) -> str:
         return f"g:{gid}:{verb}:{h}"
 
+    def _gate_item(self, g: dict) -> guide.Item:
+        return guide.gate_item(g, self.meta, self.owner, self.gh)
+
+    def _gate_ui(self, g: dict, it: guide.Item, h: str, merged_now: bool = False) -> tuple[str, list[Action]]:
+        """Message text + buttons for a gate: Approve only once its PR is merged (or when that cannot be checked)."""
+        gid, ex = g["id"], it.extra
+        text = f"Gate {gid}\n{g.get('title', '')}\n\n" + guide.render_item(it, steps_only=True)
+        acts: list[Action] = []
+        approve = Action(self._cb(gid, "a", h), "Approve")
+        if ex.get("pr"):
+            acts.append(Action("", f"Open PR #{ex['pr']}", url=ex["pr_url"]))
+            if ex.get("pr_state") is None:
+                text += "\n\nWarning: could not check the PR state (gh unavailable); Approve is allowed, make sure it is merged."
+                acts.append(approve)
+            elif ex["pr_state"] == "MERGED" or merged_now:
+                acts.append(approve)
+            else:
+                acts.append(Action(self._cb(gid, "c", h), "Check merged"))
+        else:
+            acts.append(approve)
+        acts.append(Action(self._cb(gid, "r", h), "Revise"))
+        return text, acts
+
     def _send_gate(self, g: dict) -> None:
         h = gate_hash(g)
-        desc = (g.get("description") or "").strip()
-        text = f"Gate {g['id']}\n{g.get('title', '')}" + (f"\n\n{desc}" if desc else "")
-        acts = [Action(self._cb(g["id"], "a", h), "Approve"), Action(self._cb(g["id"], "r", h), "Revise")]
+        it = self._gate_item(g)
+        text, acts = self._gate_ui(g, it, h)
         if any(len(a.id.encode()) > MAX_CB for a in acts):
             log.warning("gate id %s too long for button data; sending without buttons", g["id"])
             ref = self.ch.send(text + f"\n\n(id too long for buttons; run: br close {g['id']} --reason \"approved: ...\")")
@@ -152,23 +182,152 @@ class Bridge:
         self.ch.send("This gate changed, see the new message.", ref=r.ref)
 
     def _action(self, r: Reply) -> None:
-        m = re.fullmatch(r"g:(.+):([ar]):([0-9a-f]{8})", r.payload)
+        m = re.fullmatch(r"g:(.+):([A-Za-z]):([0-9a-f]{8})", r.payload)
         if not m:
             self.ch.ack(r, "unknown action")
             return
         gid, verb, h = m.groups()
+        if verb in ("a", "r", "c"):
+            return self._gate_action(r, gid, verb, h)
+        return self._item_action(r, gid, verb, h)
+
+    def _gate_action(self, r: Reply, gid: str, verb: str, h: str) -> None:
         g = self._get(gid)
         if not g or g.get("status") != "open" or gate_hash(g) != h:
             return self._stale(r)
-        if verb == "a":
-            self.br("close", gid, "--reason", "approved: via telegram", json=False)
-            self.state["gates"].pop(gid, None)
-            self.ch.ack(r, "approved")
-            self.ch.send(f"Approved {gid}.", ref=r.ref)
-        else:
+        it = self._gate_item(g)
+        ex = it.extra
+        if verb == "r":
             self.ch.ack(r, "send your revision")
             ref = self.ch.send(f"Revise {gid}: reply to this message with what should change.", ref=r.ref, force_reply=True)
             self.state["prompts"][ref] = {"gate": gid, "hash": h}
+            return
+        warn = ""
+        if ex.get("pr"):
+            state, mergeable = ex.get("pr_state"), ex.get("pr_mergeable")
+            n, repo = ex["pr"], ex["pr_repo"]
+            if state is None:
+                warn = "\nWarning: could not verify PR #%s is merged (gh unavailable)." % n
+            elif state != "MERGED":
+                why = (f"PR #{n} was closed without merging; request a revision instead" if state == "CLOSED" else
+                       f"PR #{n} has merge conflicts; the integrator must be re-dispatched, do not merge it" if mergeable == "CONFLICTING" else
+                       f"PR #{n} is still OPEN: merge it first on GitHub (`gh pr merge {n} -R {repo} --merge`)")
+                self.ch.ack(r, f"merge PR #{n} first" if state == "OPEN" else "not mergeable")
+                self.ch.send("Not approved: " + why + ".", ref=r.ref)
+                text, acts = self._gate_ui(g, it, h)
+                self.ch.edit(r.ref, text, acts)
+                return
+        if verb == "c":
+            self.ch.ack(r, "merged")
+            text, acts = self._gate_ui(g, it, h, merged_now=True)
+            self.ch.edit(r.ref, text + f"\n\nPR #{ex['pr']} is merged. Next: git -C {ex['local_repo']} pull --ff-only, then press Approve.", acts)
+            return
+        self.br("close", gid, "--reason", "approved: via telegram", json=False)
+        self.state["gates"].pop(gid, None)
+        self.ch.ack(r, "approved")
+        nxt = f" Next: git -C {ex['local_repo']} pull --ff-only" if ex.get("pr") else ""
+        self.ch.edit(r.ref, f"Approved {gid}.{nxt}{warn}")
+
+    # -- campaign / parked-epic buttons -------------------------------------
+    def _root(self) -> Path:
+        return self.campaigns_dir or self.meta / "campaigns"
+
+    def _icb(self, ref: str, verb: str, h: str) -> Action | None:
+        data = self._cb(ref, verb, h)
+        return Action(data, {"A": "Approve campaign", "S": "Start campaign", "s": "Status", "p": "Pause",
+                             "u": "Resume", "t": "Retry next campaign"}[verb])
+
+    def item_actions(self, it: guide.Item) -> list[Action]:
+        root, ref = self._root(), it.ref
+        verbs: list[str] = []
+        if it.kind == "draft":
+            verbs = ["A"]
+        elif it.kind == "running":
+            verbs = ["s", "p"]
+        elif it.kind == "control" and it.extra.get("control") == "paused":
+            verbs = ["u"]
+        elif it.kind == "parked" and it.extra.get("retryable"):
+            verbs = ["t"]
+        out = []
+        for v in verbs:
+            h = self._item_hash(root, ref, v)
+            if h:
+                out.append(self._icb(ref, v, h))
+        return out
+
+    def _item_hash(self, root: Path, ref: str, verb: str) -> str | None:
+        if verb == "t":
+            sig = guide.park_sig(root, ref)
+        elif (root / ref).is_dir() and (root / ref / "campaign.yaml").exists():
+            sig = guide.camp_sig(root / ref, verb)
+        else:
+            sig = None
+        return hashlib.sha256(f"{ref}|{verb}|{sig}".encode()).hexdigest()[:8] if sig else None
+
+    def _cfg_retry_parked(self) -> bool:
+        from campaign import config
+        return bool(config.load(self.meta).get("retry_parked"))
+
+    def _default_launch(self, cid: str) -> None:
+        cdir = self._root() / cid
+        env = {**os.environ, "HELIOGRAPH_META_REPO": str(self.meta),
+               "PYTHONPATH": str(Path(__file__).resolve().parents[1]) + os.pathsep + os.environ.get("PYTHONPATH", "")}
+        with open(cdir / "run.log", "a") as lf:
+            subprocess.Popen([sys.executable, "-m", "campaign", "run", cid], cwd=self.meta, env=env, stdout=lf, stderr=lf,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+
+    def _item_action(self, r: Reply, ref: str, verb: str, h: str) -> None:
+        root = self._root()
+        if verb not in "ASspSut" or not ID_RE.match(ref) or self._item_hash(root, ref, verb) != h:
+            return self._stale(r)
+        if not self.run and verb in "AuS":
+            self.ch.ack(r, "unavailable")
+            self.ch.send("No campaign runner configured.", ref=r.ref)
+            return
+        if verb == "A":
+            self.run(["campaign", "approve", ref, "--by", self.owner])
+            self.ch.ack(r, "approved")
+            self._edit_with(r, f"Approved {ref}. Next: start it.", ref, "S")
+        elif verb == "S":
+            self._launch(ref)
+            self.ch.ack(r, "started")
+            self._edit_with(r, f"Started {ref} in the background (log: campaigns/{ref}/run.log). Next: watch progress with Status.", ref, "s", "p")
+        elif verb == "s":
+            self.ch.ack(r, "status")
+            self.ch.send(self._status(ref), ref=r.ref)
+        elif verb == "p":
+            (root / ref / "PAUSE").write_text("paused via telegram\n")
+            self.ch.ack(r, "paused")
+            self._edit_with(r, f"Paused {ref}. It stops between steps. Next: press Resume when ready.", ref, "u")
+        elif verb == "u":
+            self.run(["campaign", "resume", ref])
+            self.ch.ack(r, "resumed")
+            self._edit_with(r, f"Resumed {ref}. The next tick continues it (or: campaign run {ref}).", ref, "s", "p")
+        elif verb == "t":
+            on = self._retry_parked()
+            self.ch.ack(r, "retry on" if on else "retry is off")
+            self.ch.edit(r.ref, f"{ref}: " + ("retry_parked is on, so the next campaign pulls it again. Nothing else to do." if on else
+                                               "retry_parked is OFF in .heliograph/campaign.yaml; set `retry_parked: true` to retry it."))
+
+    def _edit_with(self, r: Reply, text: str, ref: str, *verbs: str) -> None:
+        acts = [a for a in (self._icb(ref, v, self._item_hash(self._root(), ref, v)) for v in verbs
+                            if self._item_hash(self._root(), ref, v)) if a]
+        self.ch.edit(r.ref, text, acts)
+
+    def todo(self) -> int:
+        items = guide.collect(self._root(), self.meta, self.br, self.gh, self.owner, include_running=True)
+        if not items:
+            self.ch.send("Nothing is waiting on you.")
+        for n, it in enumerate(items, 1):
+            if it.kind == "gate":
+                g = self._get(it.ref) or {"id": it.ref, "title": it.title}
+                text, acts = self._gate_ui(g, it, gate_hash(g))
+            else:
+                text, acts = f"{n}. [{it.kind}] {it.title}\n" + guide.render_item(it, steps_only=True), self.item_actions(it)
+            ref = self.ch.send(text, acts or None)
+            if it.kind == "gate":
+                self.state["refs"][ref] = it.ref
+        return len(items)
 
     def _text(self, r: Reply) -> None:
         t = r.payload.strip()
@@ -199,6 +358,8 @@ class Bridge:
         arg = arg.strip()
         if cmd == "/help" or cmd == "/start":
             self.ch.send(HELP)
+        elif cmd == "/todo":
+            self.todo()
         elif cmd == "/gates":
             if not self.push_gates(force=True):
                 self.ch.send("No open gates.")
@@ -209,7 +370,7 @@ class Bridge:
         else:
             self.ch.send("Unknown command.\n" + HELP)
 
-    def _status(self) -> str:
+    def _status(self, only: str | None = None) -> str:
         if not self.run:
             return "status unavailable (no campaign runner configured)"
         try:
@@ -219,7 +380,7 @@ class Bridge:
         if not rows:
             return "no campaigns"
         out = []
-        for c in rows:
+        for c in [c for c in rows if only in (None, c["id"])]:
             out.append(f"{c['id']}  {c['status']}")
             out += [f"  {e}  {s}" for e, s in c.get("items", {}).items()]
         return "\n".join(out)
