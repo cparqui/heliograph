@@ -81,25 +81,42 @@ def _clock(t: float) -> str:
 
 
 class UsageGate:
-    def __init__(self, state_path: Path, cfg: dict | None = None,
+    def __init__(self, state_path: Path | None, cfg: dict | Callable[[], dict] | None = None,
                  probe: Callable[[], dict] | None = None,
                  now: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] = time.sleep,
-                 log: Callable[[str, dict], None] | None = None):
-        self.path = Path(state_path)
-        self.u = {**DEFAULTS, **(cfg or {})}
+                 log: Callable[[str, dict], None] | None = None,
+                 state: dict | None = None, persist: Callable[[], None] | None = None):
+        """`cfg` may be a callable, re-read on every pass (so edits to goals.yaml apply while waiting).
+        `state`, if given, is the caller's own dict (e.g. a series' state.json contents) used in place of
+        the gate's own file: missing keys are filled in, and `persist()` replaces writing `state_path`."""
+        self.path = Path(state_path) if state_path else None
+        self._cfg = cfg
         self.probe = probe or claude_probe
         self.now, self.sleep = now, sleep
         self.log = log or (lambda event, data: None)
-        self.st: dict[str, Any] = {"usage": {}, "baseline_weekly": None, "week_reset": None}
-        if self.path.is_file():
+        self._persist = persist
+        self.st: dict[str, Any] = state if state is not None else {}
+        for k, v in {"usage": {}, "baseline_weekly": None, "week_reset": None}.items():
+            self.st.setdefault(k, v)  # also migrates older state.json files lacking week_reset
+        if state is None and self.path is not None and self.path.is_file():
             try:
                 self.st.update(json.loads(self.path.read_text()))
             except (OSError, ValueError):
                 pass
 
     # -- state -------------------------------------------------------------
+    @property
+    def u(self) -> dict:
+        cfg = self._cfg() if callable(self._cfg) else self._cfg
+        return {**DEFAULTS, **(cfg or {})}
+
     def save(self) -> None:
+        if self._persist:
+            self._persist()
+            return
+        if self.path is None:
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.st, indent=1))
@@ -123,16 +140,20 @@ class UsageGate:
             self.sleep(min(30, max(0.0, end - self.now())) or 1)
 
     # -- the gate ----------------------------------------------------------
-    def wait_for_room(self, control: Callable[[], str | None] | None = None) -> None:
+    def wait_for_room(self, control: Callable[[], str | None] | None = None,
+                      claude_step: bool = True) -> None:
         """Block until there is room under the ceilings; raise UsageHalt if there never will be,
-        UsageInterrupted if `control()` returns "paused"/"stopped" meanwhile."""
-        u, failed = self.u, 0
+        UsageInterrupted if `control()` returns "paused"/"stopped" meanwhile.
+        With claude_step=False (the next step makes no Claude call) only the weekly limits apply and an
+        old reading is not refreshed."""
+        failed = 0
         while True:
+            u = self.u
             c = control() if control else None
             if c:
                 raise UsageInterrupted(c)
             us = self.st["usage"]
-            if not us or self.now() - us.get("read_at", 0) > u["probe_max_age_s"]:
+            if not us or (claude_step and self.now() - us.get("read_at", 0) > u["probe_max_age_s"]):
                 self._forget()
                 try:
                     self.record_usage(self.probe())
@@ -164,6 +185,8 @@ class UsageGate:
                     continue
                 raise UsageHalt(f"workflow has used {week - base:.0%} of the weekly limit "
                                 f"(share {u['weekly_share']:.0%})")
+            if not claude_step:
+                return
             reset = (us.get("resets") or {}).get("five_hour")
             if reset and reset <= self.now():
                 self._forget()  # that window is over
