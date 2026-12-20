@@ -290,3 +290,94 @@ def test_logs_every_decision(w):
     run(w)
     events = {e for e, _ in w.logs}
     assert {"plan", "capacity_wait", "dispatch", "wait", "park"} <= events
+
+
+# ---- pause / usage / review-loop (pl-heliograph-8zox.1) ---------------------------------------
+from usage import UsageHalt, UsageInterrupted  # noqa: E402
+
+
+def test_pause_park_is_retryable(w):
+    w.task("E1.1")
+    (w.camp / "PAUSE").write_text("")
+    r = run(w)
+    assert r.status == "parked" and r.retry is True
+
+
+def test_usage_gate_called_before_every_dispatch_incl_capacity_retry(w):
+    w.task("E1.1")
+    w.plans["E1.1"] = [w.ready()]
+    w.refuse = [{"ok": False, "capacity": True, "stderr": "capacity"}]
+    calls = []
+    r = run(w, usage_gate=lambda: calls.append(len(w.dispatched())))
+    assert len(calls) == 2 and r.status == "parked"        # refused attempt + real dispatch (then no integrator)
+
+
+def test_usage_halt_parks_retryable_without_dispatch(w):
+    w.task("E1.1")
+    def gate():
+        raise UsageHalt("weekly usage 71% reached the ceiling 70%")
+    r = run(w, usage_gate=gate)
+    assert r.status == "parked" and r.reason.startswith("usage ceiling:") and r.retry
+    assert w.dispatched() == []
+
+
+def test_usage_interrupted_by_pause(w):
+    w.task("E1.1")
+    def gate():
+        raise UsageInterrupted("paused")
+    r = run(w, usage_gate=gate)
+    assert r.reason == "paused" and r.retry and w.dispatched() == []
+
+
+def test_dispatch_passes_call_guard_env(monkeypatch, w):
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["env"] = kw["env"]
+        import types
+        return types.SimpleNamespace(returncode=0, stdout="id1\n", stderr="")
+    monkeypatch.setattr(build.subprocess, "run", fake_run)
+    ctx = w.ctx(budget={"call_guard_usd": 3})
+    build.default_dispatch(ctx, None)("E1.1", action="start")
+    assert seen["env"]["HELIOGRAPH_WORKER_BUDGET_USD"] == "3"
+
+
+def _zf7e(w, bounces):
+    """Real shapes of pl-heliograph-zf7e: integrator comments on the engineer, sets it back to
+    in_progress and sets ITSELF blocked."""
+    w.task("E1.1")
+    w.task("E1.2", assignee="ivy", deps=[("E1.1", "blocks")])
+    w.plans["E1.1"] = [w.ready() for _ in range(5)]
+
+    def review(world, tid):
+        world.comment("E1.1", "ivy", "changes needed: fix X")
+        world.issues["E1.1"]["status"] = "in_progress"
+        world.issues[tid]["status"] = "blocked"
+    w.plans["E1.2"] = [(20, review)] * bounces + [w.ready()]
+
+
+def test_integrator_blocked_with_revise_request_redispatches_engineer(w):
+    _zf7e(w, 1)
+    w.add("G1", "gate", assignee="tai", parent="E1", labels=["gate:build-to-deploy"])
+    w.issues["E1"]["comments"].append({"author": "ivy", "text": "PR https://github.com/o/r/pull/7"})
+    r = run(w, budget={"unmerged_deps": "proceed"})
+    assert [(c[1], c[2]) for c in w.calls if c[0] == "dispatch"] == [
+        ("E1.1", "start"), ("E1.2", "start"), ("E1.1", "revise"), ("E1.2", "start")]
+    assert any(c[0] == "br" and c[1][:4] == ("update", "E1.2", "--status", "open") for c in w.calls)
+    assert r.status == "done"
+
+
+def test_integrator_blocked_beyond_revision_limit_parks(w):
+    _zf7e(w, 3)
+    r = run(w, budget={"unmerged_deps": "proceed"})
+    assert r.status == "parked" and "limit reached" in r.reason
+
+
+def test_integrator_blocked_without_revise_request_parks_as_before(w):
+    w.task("E1.1")
+    w.task("E1.2", assignee="ivy")
+    w.plans["E1.1"] = [w.ready()]
+    w.plans["E1.2"] = [w.blocked("need a human decision")]
+    r = run(w)
+    assert r.status == "parked" and "blocked: need a human decision" in r.reason
+    assert not any(c[0] == "br" and c[1][0] == "update" for c in w.calls)

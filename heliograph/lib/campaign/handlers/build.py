@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..types import Ctx, Result
+from usage import UsageHalt, UsageInterrupted
 
 DEFAULTS: dict[str, Any] = {
     "task_timeout_s": 7200,          # per-task wait for ready_for_merge/blocked
@@ -79,7 +80,9 @@ def default_dispatch(ctx: Ctx, pm: str | None) -> Callable[..., dict]:
             cmd += ["--pm", pm]
         cmd.append(task_id)
         p = subprocess.run(cmd, cwd=ctx.meta_repo, capture_output=True, text=True,
-                           env={**os.environ, "HELIOGRAPH_META_REPO": str(ctx.meta_repo)})
+                           env={**os.environ, "HELIOGRAPH_META_REPO": str(ctx.meta_repo),
+                                **({"HELIOGRAPH_WORKER_BUDGET_USD": str(guard)}
+                                   if (guard := (ctx.budget or {}).get("call_guard_usd")) is not None else {})})
         out = p.stdout.strip()
         return {
             "ok": p.returncode == 0,
@@ -161,16 +164,16 @@ class _Build:
                 "wall_s": int(self.now() - self.t0)}
 
     def park(self, reason: str, summary: str | None = None, artifacts: list[str] | None = None,
-             status: str = "parked") -> _Exit:
+             status: str = "parked", retry: bool = False) -> _Exit:
         self.log("park" if status == "parked" else "fail", reason=reason)
         return _Exit(Result(status, summary or reason, reason,  # type: ignore[arg-type]
-                            (artifacts or []) + self.artifacts, self.cost()))
+                            (artifacts or []) + self.artifacts, self.cost(), retry))
 
     def check_control(self) -> None:
         d = Path(self.ctx.campaign_dir)
         for name, reason in (("STOP", "stopped"), ("PAUSE", "paused")):
             if (d / name).exists():
-                raise self.park(reason, f"{reason} by {name} file; no further dispatches")
+                raise self.park(reason, f"{reason} by {name} file; no further dispatches", retry=True)
 
     # -- br loading --------------------------------------------------------
     def show(self, issue_id: str) -> dict:
@@ -368,6 +371,17 @@ class _Build:
             return "revise" if self.review_pending(t) else "resume"
         return None
 
+    def usage_room(self) -> None:
+        """Block (via ctx.usage_gate) until usage has room for another dispatch."""
+        if not self.ctx.usage_gate:
+            return
+        try:
+            self.ctx.usage_gate()
+        except UsageHalt as exc:
+            raise self.park(f"usage ceiling: {exc}", retry=True)
+        except UsageInterrupted as exc:
+            raise self.park(exc.reason, f"{exc.reason} by control file; no further dispatches", retry=True)
+
     def do_dispatch(self, t: dict, action: str | None) -> None:
         tid = t["id"]
         if action == "revise" and self.revise_count(t) >= self.cfg["max_revisions"]:
@@ -378,6 +392,7 @@ class _Build:
         waited = 0.0
         while True:
             self.check_control()
+            self.usage_room()
             who = t.get("assignee") or ""
             busy = self.assignee_busy_elsewhere(who, tid)
             res: dict = {}
@@ -402,7 +417,18 @@ class _Build:
             self.log("dispatch_refused", task=tid, action=action, detail=err[:500])
             raise self.park(f"dispatch of {tid} refused: {err[:500]}", status="failed")
 
-    def wait_for(self, tid: str, accept: set[str], watch: Callable[[], str | None] | None = None) -> dict:
+    def revise_requested(self) -> list[dict]:
+        """Engineer tasks the integrator sent back: in_progress, not running, with a review
+        comment newer than their last dispatch."""
+        out = []
+        for t in self.engineer_tasks():
+            t = self.reload_task(t["id"])
+            if t.get("status") == "in_progress" and self.review_pending(t) and not self.task_live(t["id"]):
+                out.append(t)
+        return out
+
+    def wait_for(self, tid: str, accept: set[str], watch: Callable[[], str | None] | None = None,
+                 soft_blocked: Callable[[], bool] | None = None) -> dict:
         """Poll until task status ∈ accept. Parks on blocked/timeout/dead worker."""
         deadline = self.now() + self.cfg["task_timeout_s"]
         dead_polls = 0
@@ -414,6 +440,9 @@ class _Build:
                 self.log("wait_done", task=tid, status=st)
                 return t
             if st == "blocked":
+                if soft_blocked and soft_blocked():
+                    self.log("wait_interrupted", task=tid, why="blocked with revise request")
+                    return t
                 raise self.handle_blocked(t)
             if watch:
                 w = watch()
@@ -587,7 +616,15 @@ class _Build:
                 if i["status"] in TERMINAL_OK:
                     break
                 if i["status"] == "blocked":
-                    raise self.handle_blocked(i)
+                    # the integrator reviewed, sent an engineer task back and parked itself: a revise request
+                    sent_back = self.revise_requested()
+                    if not sent_back:
+                        raise self.handle_blocked(i)
+                    self.log("integrator_requested_changes", tasks=[t["id"] for t in sent_back],
+                             integrator_status="blocked")
+                    self.br("update", i["id"], "--status", "open",
+                            *(["--actor", self.pm] if self.pm else []), json=False)
+                    i = self.reload_task(i["id"])
                 if self.dispatch_count(i) >= self.cfg["max_integrator_dispatches"]:
                     raise self.park(f"integrator task {i['id']} dispatched "
                                     f"{self.dispatch_count(i)} times without completing")
@@ -606,7 +643,8 @@ class _Build:
                 watch = lambda: ("changes requested" if any(  # noqa: E731
                     self.reload_task(t["id"])["status"] == "in_progress"
                     for t in self.engineer_tasks()) and not self.task_live(i["id"]) else None)
-                self.wait_for(i["id"], TERMINAL_OK, watch=watch)
+                self.wait_for(i["id"], TERMINAL_OK, watch=watch,
+                              soft_blocked=lambda: bool(self.revise_requested()))
 
     def execute(self) -> Result:
         try:
