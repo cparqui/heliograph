@@ -94,6 +94,10 @@ class World:
             if "--status" in a:
                 self.issues[a[1]]["status"] = a[a.index("--status") + 1]
             return None
+        if cmd == "comments" and args[1] == "add":
+            self.comment(args[2], args[args.index("--actor") + 1] if "--actor" in args else "?",
+                         args[args.index("--message") + 1])
+            return None
         raise AssertionError(f"unexpected br call {args}")
 
     def dispatch(self, task_id, action=None, dry_run=False):

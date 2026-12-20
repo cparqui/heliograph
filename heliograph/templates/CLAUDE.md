@@ -73,5 +73,5 @@ Workflow scaffolding is rendered at bootstrap from the heliograph plugin's `temp
 ## Pointers
 
 - Authoritative conventions: `AGENTS.md`
-- Roles: `.claude/roles/{pm,architect,engineer,integrator,devops}.yaml`
+- Roles: `.claude/roles/{pm,architect,engineer,researcher,integrator,devops}.yaml`
 - Project memory index: Claude Code auto-manages a per-project memory directory under `~/.claude/projects/<this-project>/memory/` (see its `MEMORY.md`).
