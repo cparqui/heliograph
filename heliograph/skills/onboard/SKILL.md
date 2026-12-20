@@ -123,4 +123,4 @@ If a role's contract is wrong, edit the yaml — all future dispatches across al
 - **Birth:** `/birth <name>` — the first ceremony, creates the identity itself.
 - **Dispatch:** `/dispatch <task-id>` — uses identity + role yaml to launch a worker.
 - **Design doc:** `designs/heliograph-v1/birth-and-onboard.md`.
-- **Role yamls:** `.claude/roles/{pm,architect,engineer,integrator,devops}.yaml`.
+- **Role yamls:** `.claude/roles/{pm,architect,engineer,researcher,integrator,devops}.yaml`.

@@ -11,7 +11,9 @@ import yaml
 DEFAULTS: dict[str, Any] = {
     "initiative": None,            # only epics labelled initiative:<slug>; None = any
     "retry_parked": False,         # pull epics again after they parked or failed in an earlier campaign
-    "exclude_labels": ["needs:charter", "needs:plan"],  # a human clears these (charter approved / tasks planned)
+    "exclude_labels": ["needs:plan"],  # a human clears this (tasks planned)
+    # needs:charter epics are pulled only once a charter task exists (label charter:drafted or a role:researcher task)
+    "charter_required_label": "needs:charter",
     "require_kind": True,          # epics without a kind:<x> label are never pulled
     "campaigns_dir": "campaigns",  # relative to the meta repo
     "campaign": {"max_items": 4, "max_work": 12.0},

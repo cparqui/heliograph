@@ -163,4 +163,4 @@ The very first PM identity is born from a generic seed session (no prior identit
 - **Onboard:** `/onboard <name> <role>` — the second ceremony, grants role to existing identity.
 - **Dispatch:** `/dispatch <task-id>` — uses identity + role to launch a worker subprocess.
 - **Design doc:** `designs/heliograph-v1/birth-and-onboard.md`.
-- **Role yamls:** `.claude/roles/{pm,architect,engineer,integrator,devops}.yaml`.
+- **Role yamls:** `.claude/roles/{pm,architect,engineer,researcher,integrator,devops}.yaml`.

@@ -10,6 +10,11 @@ subprocess, mirrors the campaign's PAUSE/STOP onto the series PAUSE file, and ma
 
 A series whose state already shows a terminal halt (success, plateau, max_rounds) is NOT restarted.
 
+A series with no goals.yaml or no protected/ files first goes through the CHARTER stage: the `role:researcher`
+task of the epic is dispatched, a `gate:charter` is filed for the human and the epic is parked (retry) with
+"awaiting gate:charter <id>". Once that gate is closed `approved: ...` the series runs; `revise: <text>`
+re-dispatches the researcher once. Charter commits stay local on branch charter/<series> in the lab repo.
+
 Budget keys (ctx.budget): ``series`` (required), ``lab_root``, ``branch``, ``poll_interval_s``.
 """
 from __future__ import annotations
@@ -21,6 +26,7 @@ import time
 from pathlib import Path
 
 from ..types import Ctx, Result
+from .build import _Build, _Exit, _issues, _one
 
 LIB = Path(__file__).resolve().parents[2]  # heliograph/lib, the dir holding the `experiment` package
 if str(LIB) not in sys.path:  # pragma: no cover - import convenience
@@ -59,6 +65,112 @@ def _launch(series: "xd.Series", ctx: Ctx, poll: float) -> tuple[int, str]:
     return proc.returncode, tail
 
 
+CHARTER_GATE = "gate:charter"
+RESEARCHER_LABEL = "role:researcher"
+
+
+def charter_needed(series: "xd.Series") -> bool:
+    return not series.goals_file.exists() or not series.protected_hashes()
+
+
+def _git(lab: Path, *args: str) -> str:
+    p = subprocess.run(["git", "-C", str(lab), *args], capture_output=True, text=True)
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+class _Charter(_Build):
+    """Charter stage; reuses the build handler's dispatch / wait / park machinery."""
+
+    def __init__(self, epic_id: str, ctx: Ctx, series: "xd.Series"):
+        super().__init__(epic_id, ctx)
+        self.series = series
+
+    def researcher_task(self) -> dict | None:
+        ts = [t for t in self.tasks.values() if RESEARCHER_LABEL in (t.get("labels") or [])]
+        return ts[0] if ts else None
+
+    def charter_gates(self) -> list[dict]:
+        return [t for t in self.tasks.values() if t.get("issue_type") == "gate"
+                and CHARTER_GATE in (t.get("labels") or [])]
+
+    def diff_summary(self) -> str:
+        lab, br_name = self.series.lab_root, f"charter/{self.series.name}"
+        if not _git(lab, "rev-parse", "--verify", br_name):
+            return f"(no local branch {br_name} found in {lab}; check the researcher's comments)"
+        stat = _git(lab, "diff", "--stat", f"HEAD...{br_name}") or "(no diff against HEAD)"
+        hashes = self.series.protected_hashes()
+        return f"branch {br_name} (local, not pushed)\n{stat}\nprotected/: {len(hashes)} file(s)"
+
+    def file_gate(self) -> dict:
+        slug = next((l.split(":", 1)[1] for l in self.epic.get("labels") or [] if l.startswith("initiative:")), "unknown")
+        desc = (f"## What's being approved\n\nCharter of series {self.series.name} for {self.epic_id}: "
+                f"goals.yaml, protected/ scorer and tests, baseline numbers (CHARTER.md).\n\n"
+                f"{self.diff_summary()}\n\n## How to respond\n\nClose this task with --reason "
+                f"\"approved: ...\" to let the series run, or \"revise: <what to change>\" for one revision.")
+        args = ["create", f"Gate: charter — {self.series.name}", "--type", "gate", "--priority", "1",
+                "--assignee", self.cfg["gate_assignee"], "--labels", f"{CHARTER_GATE},initiative:{slug}",
+                "--parent", self.epic_id, "--description", desc]
+        if self.pm:
+            args += ["--actor", self.pm]
+        g = _one(self.br(*args))
+        self.log("gate_filed", gate=g.get("id"), kind="charter")
+        return g
+
+    def await_gate(self, task_id: str | None = None) -> _Exit:
+        g = self.file_gate()
+        return self.park(f"awaiting {CHARTER_GATE} {g.get('id')}", artifacts=[f"gate:{g.get('id')}"], retry=True)
+
+    def draft(self, action: str | None) -> _Exit:
+        t = self.researcher_task()
+        if t is None:
+            raise self.park(f"no {RESEARCHER_LABEL} task under {self.epic_id}: file one to draft the charter")
+        if self.ctx.dry_run:
+            raise _Exit(Result("done", f"dry run: would dispatch {t['id']} ({action or 'start'}) to draft the charter "
+                               f"of series {self.series.name}, then file {CHARTER_GATE}", None, [], self.cost()))
+        if action == "revise" and t["status"] in ("ready_for_merge", "closed"):
+            self.br("update", t["id"], "--status", "in_progress", *(["--actor", self.pm] if self.pm else []), json=False)
+            t = self.reload_task(t["id"])
+        if t["status"] not in ("ready_for_merge", "closed"):
+            if not (t["status"] == "in_progress" and self.task_live(t["id"])):  # else our earlier worker still runs
+                self.do_dispatch(t, action or ("start" if t["status"] == "open" else "resume"))
+            self.wait_for(t["id"], {"ready_for_merge", "closed"})
+        return self.await_gate(t["id"])
+
+    def execute(self) -> Result | None:  # type: ignore[override]
+        """None means the charter is in place and approved (or human-made): proceed to the series run."""
+        try:
+            self.check_control()
+            self.load()
+            gates = self.charter_gates()
+            open_g = [g for g in gates if g["id"] in self.gates_open]
+            if open_g:
+                raise self.park(f"awaiting {CHARTER_GATE} {open_g[-1]['id']}", retry=True,
+                                artifacts=[f"gate:{open_g[-1]['id']}"])
+            if gates:
+                g = sorted(gates, key=lambda x: x["id"])[-1]
+                why = (g.get("close_reason") or g.get("reason") or "").strip()
+                if not why:
+                    cs = self.comments(g)
+                    why = (cs[-1].get("text") or "").strip() if cs else ""
+                if why.lower().startswith("approved"):
+                    self.log("charter_approved", gate=g["id"])
+                    return None
+                if why.lower().startswith("revise"):
+                    t = self.researcher_task()
+                    if t is None or self.revise_count(t) >= 1:
+                        raise self.park(f"charter revision limit reached after {g['id']}: {why[:200]}")
+                    self.br("comments", "add", t["id"], "--actor", self.pm or "campaign", "--message",
+                            f"gate {g['id']} closed: {why}", json=False)
+                    self.log("charter_revise", gate=g["id"], text=why[:200])
+                    return self.draft("revise").result
+                raise self.park(f"{CHARTER_GATE} {g['id']} closed without approved:/revise: ({why[:100] or 'no reason'})")
+            if not charter_needed(self.series):
+                return None
+            return self.draft(None).result
+        except _Exit as e:
+            return e.result
+
+
 def run(epic_id: str, ctx: Ctx) -> Result:
     cfg = ctx.budget or {}
     name = cfg.get("series")
@@ -76,6 +188,12 @@ def run(epic_id: str, ctx: Ctx) -> Result:
 
     if not lab.is_dir():
         return parked(f"lab root not found: {lab}")
+    # the stage needs br (gates, researcher task); without br (no injected br, no .beads) fall back to the file check
+    has_br = ctx.br is not None or (Path(ctx.meta_repo) / ".beads").is_dir()
+    res = _Charter(epic_id, ctx, series).execute() if has_br else None
+    if res is not None:
+        res.artifacts = artifacts + res.artifacts
+        return res
     if not series.goals_file.exists():
         return parked(f"missing charter: {series.goals_file} (series needs a goals.yaml)")
 
