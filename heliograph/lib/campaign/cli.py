@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import config, report, store
+from . import config, guide, report, store
 from .decisions import DecisionLog, iso
 from .driver import run_campaign
 from .handlers import REGISTRY
@@ -39,6 +39,11 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("run", help="run an approved campaign in the foreground")
     p.add_argument("id")
     p.add_argument("--dry-run", action="store_true", help="handlers validate and plan only")
+    p = sub.add_parser("show", help="print a campaign: items, approval, state")
+    p.add_argument("id")
+    p = sub.add_parser("todo", help="everything waiting on the owner, as numbered steps")
+    p.add_argument("--campaign")
+    p.add_argument("--json", action="store_true")
     sub.add_parser("tick", help="one idempotent step for cron: start, continue, draft, report")
     sub.add_parser("report", help="write the digest now")
     p = sub.add_parser("status")
@@ -62,6 +67,12 @@ def main(argv: list[str] | None = None) -> int:
         store.approve(cdir, a.by, iso(now))
         DecisionLog(cdir).decision("approve", f"{a.id} approved by {a.by}", "manual approval")
         print(f"approved {a.id}")
+    elif a.cmd == "show":
+        cdir = root / a.id
+        print(json.dumps({"campaign": store.load_campaign(cdir), "state": store.load_state(cdir)}, indent=2))
+    elif a.cmd == "todo":
+        items = guide.collect(root, meta, br, None, cfg["continuation"]["gate_assignee"], a.campaign, cfg["retry_parked"])
+        print(json.dumps([i.to_dict() for i in items], indent=2) if a.json else guide.render(items))
     elif a.cmd == "run":
         st = run_campaign(root / a.id, meta, cfg, br, REGISTRY, dry_run=a.dry_run)
         print(f"{a.id}: {st['status']}")
@@ -73,7 +84,8 @@ def main(argv: list[str] | None = None) -> int:
             print("another tick is running")
     elif a.cmd == "report":
         root.mkdir(parents=True, exist_ok=True)
-        text = report.build_digest(root, now - cfg["report"]["every_h"] * 3600, now, br)
+        text = report.build_digest(root, now - cfg["report"]["every_h"] * 3600, now, br,
+                                   todo=report.todo_top(root, meta, cfg, br))
         path = report.write_digest(root, text, now)
         report.notify(cfg["report"].get("notify_cmd"), path, text)
         print(path)

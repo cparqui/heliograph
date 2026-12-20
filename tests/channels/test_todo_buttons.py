@@ -1,0 +1,180 @@
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "heliograph" / "lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "campaign"))
+
+from campaign import store  # noqa: E402
+from channels.base import FileChannel, Reply  # noqa: E402
+from channels.bridge import Bridge  # noqa: E402
+from channels.telegram import Telegram, _keyboard  # noqa: E402
+from channels.base import Action  # noqa: E402
+from test_channels import FakeBr, FakeTransport  # noqa: E402
+
+PR = "https://github.com/acme/heliograph/pull/6"
+
+
+class Gh:
+    def __init__(self, state="OPEN", mergeable="MERGEABLE", fail=False):
+        self.state, self.mergeable, self.fail = state, mergeable, fail
+
+    def __call__(self, args):
+        return None if self.fail else json.dumps({"state": self.state, "mergeable": self.mergeable, "url": PR})
+
+
+def setup(tmp_path, gh=None, **kw):
+    out = tmp_path / "out.jsonl"
+    ch = FileChannel(out)
+    runs, launched = [], []
+    b = Bridge(ch, FakeBr(), "tai", tmp_path / "state.json", tmp_path / "campaigns",
+               run=lambda argv: runs.append(argv) or "", gh=gh or Gh(), meta=tmp_path, launch=launched.append,
+               retry_parked=kw.get("retry", lambda: True))
+    b.br.gate("g1", desc=f"Merge PR {PR} for E1")
+    b.br.issues["g1"]["labels"] = ["gate:build-to-deploy", "repo:heliograph"]
+    return b, ch, out, runs, launched
+
+
+def msgs(out):
+    return [json.loads(l) for l in out.read_text().splitlines()]
+
+
+def press(b, out, idx, label, ref=None):
+    m = msgs(out)[idx]
+    a = next(a for a in m["actions"] if a["label"] == label)
+    b.handle(Reply("action", a["id"], "42", ref or m["ref"]))
+
+
+def test_gate_message_carries_guide_and_open_pr_has_no_approve(tmp_path):
+    b, ch, out, *_ = setup(tmp_path)
+    b.push_gates()
+    m = msgs(out)[0]
+    assert "Merge it yourself on GitHub" in m["text"] and "br close g1" in m["text"]
+    assert [a["label"] for a in m["actions"]] == ["Open PR #6", "Check merged", "Revise"]
+    assert m["actions"][0]["url"] == PR and len(m["text"]) <= 3500
+
+
+def test_check_merged_open_refuses_then_merged_offers_approve(tmp_path):
+    gh = Gh()
+    b, ch, out, *_ = setup(tmp_path, gh)
+    b.push_gates()
+    press(b, out, 0, "Check merged")
+    assert ("g:g1:c" in ch.acks[-1][0]) and ch.acks[-1][1] == "merge PR #6 first"
+    assert "still OPEN" in msgs(out)[-2]["text"] or "still OPEN" in msgs(out)[-1]["text"]
+    gh.state = "MERGED"
+    press(b, out, 0, "Check merged")
+    edit = msgs(out)[-1]
+    assert edit["edit_of"] == "f1" and "pull --ff-only" in edit["text"]
+    assert "Approve" in [a["label"] for a in edit["actions"]]
+    press_id = next(a["id"] for a in edit["actions"] if a["label"] == "Approve")
+    b.handle(Reply("action", press_id, "42", "f1"))
+    assert b.br.issues["g1"]["status"] == "closed" and b.br.issues["g1"]["reason"] == "approved: via telegram"
+    last = msgs(out)[-1]
+    assert last["edit_of"] == "f1" and last["text"].startswith("Approved g1. Next: git -C heliograph pull --ff-only")
+
+
+def test_approve_refused_while_open_even_with_old_button(tmp_path):
+    gh = Gh("MERGED")
+    b, ch, out, *_ = setup(tmp_path, gh)
+    b.push_gates()
+    gh.state = "OPEN"                       # someone reverted / stale message: re-checked on press
+    press(b, out, 0, "Approve")
+    assert b.br.issues["g1"]["status"] == "open"
+    assert "merge PR #6 first" in ch.acks[-1][1]
+    gh.mergeable = "CONFLICTING"
+    press(b, out, 0, "Approve")
+    assert b.br.issues["g1"]["status"] == "open" and "re-dispatched" in "\n".join(m["text"] for m in msgs(out))
+
+
+def test_gh_unavailable_warns_but_allows(tmp_path):
+    b, ch, out, *_ = setup(tmp_path, Gh(fail=True))
+    b.push_gates()
+    m = msgs(out)[0]
+    assert "could not check the PR state" in m["text"]
+    press(b, out, 0, "Approve")
+    assert b.br.issues["g1"]["status"] == "closed"
+    assert "Warning" in msgs(out)[-1]["text"]
+
+
+def mk(tmp_path, cid="c-1", status="draft", items=None, rec=None):
+    cdir = tmp_path / "campaigns" / cid
+    store.save_campaign(cdir, {"id": cid, "items": [{"epic": "e1", "kind": "build"}]})
+    store.save_state(cdir, {"status": status, "items": rec or {}})
+    return cdir
+
+
+def test_draft_approve_then_start(tmp_path):
+    b, ch, out, runs, launched = setup(tmp_path)
+    b.br.issues.clear()
+    mk(tmp_path)
+    b.todo()
+    assert [a["label"] for a in msgs(out)[0]["actions"]] == ["Approve campaign"]
+    cdir = tmp_path / "campaigns" / "c-1"
+
+    def fake_run(argv):
+        runs.append(argv)
+        if argv[1] == "approve":
+            store.approve(cdir, "tai", "t")
+        return ""
+    b.run = fake_run
+    press(b, out, 0, "Approve campaign")
+    assert runs == [["campaign", "approve", "c-1", "--by", "tai"]]
+    edit = msgs(out)[-1]
+    assert edit["edit_of"] == "f1" and "Next: start it" in edit["text"] and [a["label"] for a in edit["actions"]] == ["Start campaign"]
+    b.handle(Reply("action", edit["actions"][0]["id"], "42", "f1"))
+    assert launched == ["c-1"]
+    after = msgs(out)[-1]
+    assert "run.log" in after["text"] and [a["label"] for a in after["actions"]] == ["Status", "Pause"]
+    # the old Approve button is now stale
+    old = msgs(out)[0]["actions"][0]["id"]
+    b.handle(Reply("action", old, "42", "f1"))
+    assert len(runs) == 1 and "changed" in msgs(out)[-1]["text"]
+
+
+def test_pause_resume_status_buttons(tmp_path):
+    b, ch, out, runs, _ = setup(tmp_path)
+    b.br.issues.clear()
+    cdir = mk(tmp_path, status="running")
+    st = store.load_state(cdir)
+    st["pid"] = __import__("os").getpid()
+    store.save_state(cdir, st)
+    b.todo()
+    assert [a["label"] for a in msgs(out)[0]["actions"]] == ["Status", "Pause"]
+    press(b, out, 0, "Pause")
+    assert (cdir / "PAUSE").exists()
+    edit = msgs(out)[-1]
+    assert [a["label"] for a in edit["actions"]] == ["Resume"]
+    b.handle(Reply("action", edit["actions"][0]["id"], "42", "f1"))
+    assert runs[-1] == ["campaign", "resume", "c-1"]
+
+
+def test_retry_button(tmp_path):
+    b, ch, out, *_ = setup(tmp_path)
+    b.br.issues.clear()
+    mk(tmp_path, status="halted", rec={"e1": {"status": "paused", "reason": "usage ceiling"}})
+    b.todo()
+    press(b, out, 0, "Retry next campaign")
+    assert "retry_parked is on" in msgs(out)[-1]["text"]
+    b._retry_parked = lambda: False
+    press(b, out, 0, "Retry next campaign")
+    assert "OFF" in msgs(out)[-1]["text"]
+
+
+def test_telegram_url_button_and_edit_and_allowlist(tmp_path):
+    tr = FakeTransport()
+    t = Telegram(tr, ["42"], tmp_path / "off")
+    assert _keyboard([Action("", "Open", url="https://x"), Action("g:a:a:00000000", "Go")]) == {
+        "inline_keyboard": [[{"text": "Open", "url": "https://x"}, {"text": "Go", "callback_data": "g:a:a:00000000"}]]}
+    t.edit("42:7", "done")
+    assert tr.calls[-1][0] == "editMessageText" and tr.calls[-1][1]["message_id"] == 7
+    tr.updates = [{"update_id": 1, "callback_query": {"id": "c", "data": "g:c-1:A:12345678",
+                                                      "message": {"message_id": 5, "chat": {"id": 999}}}}]
+    assert t.poll() == [] and t.ignored == 1       # non-allowlisted chat never reaches the bridge
+
+
+def test_todo_command_and_foreign_ids_rejected(tmp_path):
+    b, ch, out, runs, _ = setup(tmp_path)
+    b.handle(Reply("text", "/todo", "42"))
+    assert "Merge it yourself" in msgs(out)[0]["text"]
+    b.handle(Reply("action", "g:../x:A:12345678", "42", "f1"))
+    assert runs == []

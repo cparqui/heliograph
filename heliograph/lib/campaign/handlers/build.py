@@ -37,6 +37,7 @@ SKIP_STATUSES = {"closed", "ready_for_merge", "deferred", "tombstone"}
 BLOCKING_DEP_TYPES = {"blocks", "conditional-blocks", "waits-for"}
 CAPACITY_RE = re.compile(r"capacity|already (has|have) .*(in[_ ]progress|running)|busy", re.I)
 PR_RE = re.compile(r"https?://[^\s)>\]\"']+/pull/\d+")
+BARE_PR_RE = re.compile(r"\bPR\s*#(\d+)", re.I)
 GATE_LABEL = "gate:build-to-deploy"
 
 
@@ -473,7 +474,25 @@ class _Build:
             if t.get("issue_type") == "gate":
                 texts += [t.get("description") or "", t.get("design") or ""]
         found = [m for s in texts for m in PR_RE.findall(s)]
-        return found[-1] if found else None
+        if found:
+            return found[-1]
+        for s in reversed(texts):             # a bare "PR #N" (integrators often write only that): resolve its URL
+            for n in reversed(BARE_PR_RE.findall(s)):
+                url = self.resolve_pr(n)
+                if url:
+                    self.log("pr_resolved", pr=n, url=url)
+                    return url
+        return None
+
+    def resolve_pr(self, n: str) -> str | None:
+        gh = self.cfg.get("gh")
+        if gh is None:
+            from .. import guide
+            slug = _label(self.epic, "repo")
+            cwd = Path(self.ctx.meta_repo) / slug if slug and (Path(self.ctx.meta_repo) / slug).is_dir() else None
+            gh = lambda a: guide.default_gh(a, cwd=cwd)  # noqa: E731
+        from .. import guide
+        return guide.resolve_pr_url(gh, n)
 
     def find_gate(self) -> dict | None:
         for g in self.tasks.values():          # parented under the epic (gate-tasks.md)
