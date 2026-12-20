@@ -263,6 +263,12 @@ def test_resume_at():
     assert xd.resume_at(U, 0.95, reset) == reset + 60  # above the final ceiling: wait for the reset
 
 
+def fake_win(five, week, five_reset=None, week_reset=None):
+    """The shared fake probe reading: a rate_limit_event `unifiedWindows` dict (as in tests/campaign/test_usage)."""
+    return {"five_hour": {"utilization": five, "resetsAt": five_reset},
+            "seven_day": {"utilization": week, "resetsAt": week_reset}}
+
+
 class Clock:
     def __init__(self, t):
         self.t, self.sleeps = t, []
@@ -286,11 +292,10 @@ def test_budget_waits_until_ceiling_rises(lab, monkeypatch):
     d = xd.Driver(s, sleep=clk.sleep, clock=clk, out=lambda *a, **k: None)
     probes = []
 
-    def probe(st):  # after the sleep, usage is re-read: the window is the same, usage unchanged
+    def probe():  # after the sleep, usage is re-read: the window is the same, usage unchanged
         probes.append(clk.t)
-        st["usage"] = {"five_hour": 0.80, "seven_day": 0.05,
-                       "resets": {"five_hour": reset, "seven_day": reset + 10**6}, "read_at": clk.t}
-    d.probe = probe
+        return fake_win(0.80, 0.05, reset, reset + 10**6)
+    d._probe = probe
     d.check_budget(st)
     assert probes  # it slept, then re-probed
     expected = xd.resume_at(U, 0.80, reset)
@@ -338,9 +343,9 @@ def test_weekly_share_waits_for_reset_else_halts(lab):
     st["usage"] = {"five_hour": 0.1, "seven_day": 0.40, "resets": {"seven_day": wk}, "read_at": clk.t}
     d = xd.Driver(s, sleep=clk.sleep, clock=clk, out=lambda *a, **k: None)
 
-    def probe(st):  # new week: low usage and a later reset
-        st["usage"] = {"five_hour": 0.1, "seven_day": 0.02, "resets": {"seven_day": wk + 7 * 86400}, "read_at": clk.t}
-    d.probe = probe
+    def probe():  # new week: low usage and a later reset
+        return fake_win(0.1, 0.02, None, wk + 7 * 86400)
+    d._probe = probe
     d.check_budget(st)
     assert clk.t > wk  # waited for the weekly reset
     assert st["baseline_weekly"] == 0.02  # the share renewed
@@ -362,3 +367,34 @@ def test_budget_wait_interrupted_by_pause(lab):
     d = xd.Driver(s, sleep=lambda x: (clk.sleep(x), s.pause.touch()), clock=clk, out=lambda *a, **k: None)
     with pytest.raises(xd.Halt, match="paused"):
         d.check_budget(st)
+
+
+def test_old_state_json_usage_fields_load_and_migrate(lab):
+    """A state.json from before the shared gate (no week_reset) still loads and gates correctly."""
+    s = series(lab)
+    clk = Clock(1_000_000.0)
+    st = s.load_state()
+    st.pop("week_reset", None)
+    st["usage"] = {"five_hour": 0.2, "seven_day": 0.1, "resets": {"seven_day": clk.t + 5000}, "read_at": clk.t}
+    st["baseline_weekly"] = 0.05
+    s.save_state(st)
+    st = s.load_state()
+    d = xd.Driver(s, sleep=clk.sleep, clock=clk, out=lambda *a, **k: None)
+    d.check_budget(st)
+    assert st["week_reset"] == clk.t + 5000 and st["baseline_weekly"] == 0.05 and clk.sleeps == []
+    assert s.load_state()["week_reset"] == clk.t + 5000  # persisted into state.json
+
+
+def test_goals_usage_keys_are_reread_while_waiting(lab):
+    """goals.yaml `usage:` edits (here weekly_share) apply on the next pass of a weekly-share wait."""
+    s = series(lab)
+    clk = Clock(1_000_000.0)
+    st = s.load_state()
+    st["baseline_weekly"] = 0.05
+    wk = clk.t + 5000
+    st["usage"] = {"five_hour": 0.1, "seven_day": 0.40, "resets": {"seven_day": wk}, "read_at": clk.t}
+    d = xd.Driver(s, sleep=lambda x: (clk.sleep(x), s.goals_file.write_text(
+        s.goals_file.read_text().replace("weekly_share:", "weekly_share: 0.9 #"))), clock=clk,
+        out=lambda *a, **k: None)
+    d.check_budget(st)  # raises the share, so the wait ends long before the weekly reset
+    assert clk.t < wk
