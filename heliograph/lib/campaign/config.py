@@ -22,6 +22,8 @@ DEFAULTS: dict[str, Any] = {
     "require_kind": True,          # epics without a kind:<x> label are never pulled
     "campaigns_dir": "campaigns",  # relative to the meta repo
     "campaign": {"max_items": 4, "max_work": 12.0},
+    "extend_max_work": None,       # cap on a campaign's total work after plan-approval extensions; None = 2x campaign.max_work
+    "plan_identity": None,         # identity that drafts plans (gets the architect task); None = first one holding the architect role
     "work_weights": {"gpu_h": 1.0, "claude": 20.0, "build_h": 1.0, "default": 1.0},
     "ranking": {"alternate_tracks": True},
     "continuation": {

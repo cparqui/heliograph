@@ -50,6 +50,39 @@ def gate_label(br: Callable[..., Any], gid: str | None) -> str:
     return next((lb.split(":", 1)[1] for lb in labels if lb.startswith("gate:")), "")
 
 
+def extension_nodes(br: Callable[..., Any], cfg: dict, cdir: Path, nodes: list[dict], epic: str) -> tuple[list[dict], list[dict]]:
+    """Nodes (children of a plan-approved `epic`, with their closures) to append to a campaign, and refusals.
+
+    Refused (with a reason, not appended): a child whose closure cannot be pulled, or that would take the
+    campaign's total work over `extend_max_work` (default 2x campaign.max_work). A closure is added atomically.
+    """
+    from . import pull
+    from .handlers import plan as plan_stage
+    have = {store.nid(n) for n in nodes}
+    cap = float(cfg.get("extend_max_work") or 2 * float(cfg["campaign"]["max_work"]))
+    total = sum(float(n.get("work", 0.0)) for n in nodes)
+    exclude = store.excluded_epics(Path(cdir).parent, retry_parked=bool(cfg.get("retry_parked", False))) - have
+    g = pull._Graph(br, cfg, exclude)
+    new: dict[str, dict] = {}
+    refused: list[dict] = []
+    for kid in plan_stage.child_epics(br, epic):
+        if kid.get("status") == "closed" or kid["id"] in have or kid["id"] in new:
+            continue
+        members, bad = g.closure(kid["id"])
+        if bad:
+            refused.append({"epic": kid["id"], "why": bad})
+            continue
+        add = [n for n in pull._nodes_for(g, members, cfg) if store.nid(n) not in have and store.nid(n) not in new]
+        work = sum(float(n.get("work", 0.0)) for n in add)
+        if total + work > cap:
+            refused.append({"epic": kid["id"], "why": f"extension cap: work {total:g} + {work:g} > extend_max_work {cap:g}"})
+            continue
+        for n in add:
+            new[store.nid(n)] = n
+        total += work
+    return list(new.values()), refused
+
+
 def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                  registry: dict[str, Callable], now: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] | None = None, dry_run: bool = False,
@@ -118,7 +151,36 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                 return True          # an approved gate; a finished stage (its gate node waits for the human)
             if epic_closed(n["epic"]):
                 return True
+            kids = [a[6:] for a in rec.get("artifacts") or [] if a.startswith("child:")]
+            if kids and all(epic_closed(k) for k in kids):    # an umbrella epic is done when its child epics are closed
+                from .handlers import plan as plan_stage
+                plan_stage.close_umbrella(br, n["epic"], actor)
+                closed_cache[n["epic"]] = True
+                return True
             return n["kind"] in done_kinds and not rec.get("awaiting")
+
+        def extend_after_plan(epic: str, gid: str, text: str) -> None:
+            """gate:plan approved: needs:plan -> plan:approved, then append the child epics to this campaign."""
+            from .handlers import plan as plan_stage
+            try:
+                if not dry_run:
+                    plan_stage.approve(br, epic, actor)
+                new, refused = extension_nodes(br, cfg, cdir, nodes, epic)
+                if refused:
+                    why = "; ".join(f"{r['epic']}: {r['why']}" for r in refused)
+                    log.decision("extend_refused", f"plan gate {gid}: {len(refused)} child epic(s) not added to {camp['id']}", why,
+                                 authority=gid, refused=refused)
+                    if not dry_run:
+                        _comment(br, epic, actor, f"campaign {camp['id']}: not extended with {len(refused)} child epic(s) of the "
+                                                  f"approved plan ({gid}): {why}. The next pull can pick them up.")
+                if new:
+                    entry = store.extend_campaign(cdir, camp, new, gid, iso(now()))
+                    by_id.update({store.nid(x): x for x in new})
+                    log.decision("campaign_extended", f"plan gate {gid} approved: appended {len(new)} node(s) to {camp['id']}",
+                                 text[:200], authority=gid, added=entry["added"], prefix_hash=entry["prefix_hash"],
+                                 hash=entry["hash"], total_work=camp["total_work"])
+            except Exception as exc:  # noqa: BLE001 - an extension failure must not take the campaign down
+                log.decision("extend_failed", f"plan gate {gid}: {exc}", traceback.format_exc(limit=3), authority=gid)
 
         def eval_gate(n: dict) -> str:
             """Look at a gate node: done | parked | reset (stage sent back for one revision) | waiting."""
@@ -130,6 +192,8 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
             state, text, n_rev = gate_verdict(br, gid)
             revisions = rec_of(of or nid).get("revisions", 0)
             if state == "approved":
+                if n.get("stage") == "plan" and of:
+                    extend_after_plan(n["epic"], gid, text)
                 put(nid, {"status": "done", "summary": f"gate {gid} {text[:120]}", "awaiting": gid, "finished": iso(now())})
                 log.decision("gate_approved", f"{nid}: gate {gid} approved", text[:200])
                 return "done"
@@ -171,6 +235,9 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                 if rec_of(n).get("status") == "done" and n["kind"] != "gate" and not n.get("stage") and rec_of(n).get("awaiting") \
                         and any(store.nid(n) in m["after"] for m in nodes):
                     poll_revise(n)
+            for n in nodes:            # an umbrella epic that ran while its child epics were open: close it once they are
+                if rec_of(n).get("status") == "done" and any(a.startswith("child:") for a in rec_of(n).get("artifacts") or []):
+                    satisfied(store.nid(n))
             ready, live, changed = [], [], False
             for n in nodes:
                 nid, rec = store.nid(n), rec_of(n)
@@ -207,6 +274,9 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                               budget={**cfg["budget"], **(camp.get("budget") or {}), "series": item.get("series")},
                               dry_run=dry_run, br=br, log=log.event, sleep=sleep, now=now,
                               usage_gate=usage_gate, awaiting_ok=True)
+                    for k in ("plan_identity", "work_weights"):
+                        if cfg.get(k) is not None:
+                            ctx.budget.setdefault(k, cfg[k])
                     budget_call_guard = (cfg.get("usage") or {}).get("call_guard_usd")
                     if budget_call_guard is not None:
                         ctx.budget.setdefault("call_guard_usd", budget_call_guard)
