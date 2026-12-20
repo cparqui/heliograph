@@ -50,10 +50,24 @@ def load_token(cfg: dict, env: dict | None = None) -> str:
     raise ConfigError(f"no Telegram bot token: set ${cfg.get('token_env') or TOKEN_ENV} or token_file in channels.yaml")
 
 
+def _multipart(fields: dict, doc: tuple[str, str]) -> tuple[bytes, str]:
+    bnd = "hg" + os.urandom(8).hex()
+    parts = [f'--{bnd}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields.items()]
+    name = doc[0].replace('"', "").replace("\r", "").replace("\n", "")
+    parts.append(f'--{bnd}\r\nContent-Disposition: form-data; name="document"; filename="{name}"\r\n'
+                 f'Content-Type: text/plain; charset=utf-8\r\n\r\n'.encode() + doc[1].encode() + b"\r\n")
+    parts.append(f"--{bnd}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={bnd}"
+
+
 def urllib_transport(token: str) -> Transport:
     def call(method: str, payload: dict, timeout: float):
-        req = urllib.request.Request(f"{API}/bot{token}/{method}", data=json.dumps(payload).encode(),
-                                     headers={"Content-Type": "application/json"})
+        doc = payload.get("document") if method == "sendDocument" else None
+        if isinstance(doc, tuple):   # (filename, text): multipart upload
+            data, ctype = _multipart({k: v for k, v in payload.items() if k != "document"}, doc)
+        else:
+            data, ctype = json.dumps(payload).encode(), "application/json"
+        req = urllib.request.Request(f"{API}/bot{token}/{method}", data=data, headers={"Content-Type": ctype})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 body = json.load(r)
@@ -111,6 +125,16 @@ class Telegram(Channel):
             if ref and ref.split(":", 1)[0] == chat:
                 body["reply_to_message_id"] = int(ref.split(":", 1)[1])
             res = self.call("sendMessage", body, 30) or {}
+            first = first or _ref(chat, res.get("message_id", 0))
+        return first
+
+    def send_document(self, filename, text, ref=None):
+        first = None
+        for chat in self.allowed:
+            body: dict = {"chat_id": chat, "document": (filename, text)}
+            if ref and ref.split(":", 1)[0] == chat:
+                body["reply_to_message_id"] = int(ref.split(":", 1)[1])
+            res = self.call("sendDocument", body, 60) or {}
             first = first or _ref(chat, res.get("message_id", 0))
         return first
 
