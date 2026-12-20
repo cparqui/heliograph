@@ -151,7 +151,7 @@ def charter_gate(g: dict, meta: Path, owner: str) -> Item:
     series = m.group(1) if m else "<series>"
     steps = [f"Read the charter diff in the lab repo: `git -C <lab-repo> diff main...charter/{series}` "
              f"(or `git -C <lab-repo> log -p main..charter/{series}`)",
-             f"Approve: `br close {gid} --reason \"approved: <note>\" --actor {owner}`. Epics labelled needs:charter are then ready to pull.",
+             f"Approve: `br close {gid} --reason \"approved: <note>\" --actor {owner}`. The campaign then runs the epic behind it.",
              f"To request changes: `br comments add {gid} --message \"revise: <what to change>\" --actor {owner}`, leave the gate open; "
              "the architect revises charter/" + series + "."]
     return Item("gate", gid, g.get("title", gid), steps, extra={"gate": gid, "series": series})
@@ -179,7 +179,7 @@ def gate_item(g: dict, meta: Path, owner: str, gh: GhFn, pr_hint: str | None = N
 
 
 def draft_item(cid: str, camp: dict, st: dict, owner: str) -> Item:
-    eps = ", ".join(i["epic"] for i in camp["items"])
+    eps = ", ".join(store.nid(i) for i in camp["items"])
     gate = st.get("gate_id")
     return Item("draft", cid, f"Campaign {cid} awaits approval ({eps})",
                 [f"Look at it: `campaign show {cid}` (items: {eps})",
@@ -230,12 +230,13 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
     gh = gh or default_gh
     items: list[Item] = []
     gate_pr: dict[str, str] = {}
+    awaited: dict[str, tuple[str, list[str]]] = {}
     cids = [c for c in store.list_ids(root) if campaign in (None, c)]
     for cid in cids:
         cdir = Path(root) / cid
         camp, st = store.load_campaign(cdir), store.load_state(cdir)
         for it in camp["items"]:
-            rec = st["items"].get(it["epic"], {})
+            rec = st["items"].get(store.nid(it), {})
             arts = rec.get("artifacts") or []
             pr = next((a[3:] for a in arts if a.startswith("pr:")), None)
             for a in arts:
@@ -243,9 +244,15 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
                     gate_pr[a[5:]] = pr
             if rec.get("status") in ("parked", "failed", "paused"):
                 meaning, steps, retry = park_fix(rec.get("reason"), it["epic"], owner, retry_parked)
-                items.append(Item("parked", it["epic"], f"{it['epic']} {rec['status']} in {cid}: {meaning}",
+                if rec["status"] == "blocked":
+                    continue
+                items.append(Item("parked", store.nid(it), f"{store.nid(it)} {rec['status']} in {cid}: {meaning}",
                                   [f"Why: {_clip(rec.get('reason') or rec.get('summary') or '', 200)}"] + steps,
                                   extra={"campaign": cid, "retryable": retry}))
+        for e in st.get("awaited") or []:   # gates a waiting / halted campaign is held up by, with what each unblocks
+            if e.get("gate"):
+                awaited[e["gate"]] = (cid, e["unblocks"])
+                gate_pr.setdefault(e["gate"], "")
         if st["status"] == "draft":
             items.append(draft_item(cid, camp, st, owner))
         flag = store.control(cdir)
@@ -266,6 +273,15 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
         gates = _issues(br("list", "--type", "gate", "--status", "open", "--assignee", owner))
     except Exception:  # noqa: BLE001
         gates = []
+    listed = {g["id"] for g in gates}
+    for gid in awaited:                      # an awaited gate not assigned to the owner is still the owner's problem
+        if gid not in listed:
+            try:
+                g = _one(br("show", gid))
+            except Exception:  # noqa: BLE001
+                continue
+            if g and g.get("status") != "closed":
+                gates.append(g)
     for g in gates:
         try:
             g = _one(br("show", g["id"])) or g
@@ -273,7 +289,13 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
             pass
         if campaign and g["id"] not in gate_pr:
             continue
-        items.append(gate_item(g, Path(meta), owner, gh, gate_pr.get(g["id"])))
+        it = gate_item(g, Path(meta), owner, gh, gate_pr.get(g["id"]) or None)
+        if g["id"] in awaited:
+            cid, unblocks = awaited[g["id"]]
+            it.steps.append(f"Unblocks in campaign {cid}: {', '.join(unblocks) or 'nothing yet'}")
+            it.unblocks = max(it.unblocks, len(unblocks))
+            it.extra["unblocks_nodes"] = ", ".join(unblocks)
+        items.append(it)
     items.sort(key=lambda i: (-i.unblocks, KIND_ORDER.get(i.kind, 9)))
     return items
 

@@ -56,3 +56,44 @@ numbered, copy-pasteable steps: `gate:build-to-deploy` (review, merge the PR you
 reason means and the fix) and PAUSE/STOP files. A CONFLICTING PR is never presented as "merge it". `campaign show ID`
 prints a campaign. The digest (and so `notify_cmd`) starts with the top 3 items. The build handler also turns a bare
 "PR #N" in an integrator comment into the PR URL via `gh pr view N --json url`.
+
+## Campaign subgraph (closure pull, stage nodes, awaited gates)
+
+A campaign is a subgraph of nodes, listed topologically in `campaign.yaml`; each has `id`, `kind`, `epic`,
+`stage` (optional), `after: [node ids]` (ties broken by rank). `after` is part of the approval hash.
+
+| node | id | kind |
+|---|---|---|
+| epic | the epic id | its `kind:` label (build / experiment / design) |
+| stage | `<epic>#plan`, `<epic>#charter` | `plan`, `charter` (epics labelled `needs:plan` / `needs:charter`) |
+| gate | `<epic>#plan-gate`, `<epic>#charter-gate`, or an open gate task's own id | `gate` |
+
+**Pull.** Seeds are ranked as before (phase, track balance, unblocks, cost) but need not be unblocked. A seed is
+pulled with its *closure*: itself, its transitive open blockers (parent-child edges ignored) and the stage nodes of
+every member. The epic comes `after` its stage gate and its blockers; the first stage has no `after`, so plan and
+charter gates reach you early. A closure is added atomically: `max_items` counts epic and stage nodes (not gates),
+`max_work` uses `stage_work` for stages; only nodes not already chosen count, so a shared blocker is paid once. A
+closure that does not fit is skipped and a later, smaller one may fit. Nothing is excluded for needing a plan or a
+charter. Excluded: epics with an `exclude_labels` label (default `hold`), no `kind:` label, or a `kind:` not in
+`kinds`; a seed with an excluded or already-campaigned blocker is skipped. Each reason is in `decisions.jsonl`
+(`left_out`, `skipped`; `seeds` lists what each seed pulled in).
+
+**Run.** A node runs when every `after` node is satisfied; other ready nodes keep running while some wait.
+Satisfied = the epic is closed in beads, or an `experiment` epic (config `satisfied_by_done_kinds`) whose handler
+returned done, or a gate closed `approved: ...`. A build epic at `gate:build-to-deploy` is *not* satisfied until the
+epic is closed (its code is not on main yet). A parked/failed node makes its dependents `blocked` ("blocked-by <id>"):
+not dispatched, not counted in `max_consecutive_failures`, re-evaluated on resume.
+
+**Gates are awaited, not parked.** A handler that filed a gate returns `Result("done", ..., awaiting=<gate id>)`.
+When only gates are outstanding the campaign status is `waiting`: it polls beads every `gate_poll_s` (60), honours
+PAUSE/STOP and the usage gate, and fires `report.notify_cmd` once per newly awaited gate. After `wait_gate_h` (24) it
+ends `halted: awaiting human` (not parked; its epics stay reserved) and `campaign run <id>` resumes it; `campaign tick`
+restarts it by itself once an awaited gate has been closed. A `revise: <text>` comment (or a gate closed `revise:`)
+re-runs the stage once; a second revise is not honoured.
+
+`plan` stage handler is a stub that parks "plan handler not installed" until the plan-stage epic lands; `charter`
+reuses the experiment handler's charter stage.
+
+**What is waiting on me.** `campaign show <id>`, `campaign todo` and the digest list every awaited gate with the
+exact action (`br close <gate> --reason "approved: ..."`, a `revise:` comment, or "merge the PR, then close the
+gate") and the nodes it unblocks.
