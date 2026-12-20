@@ -121,3 +121,27 @@ children close, and the driver then closes the umbrella epic itself.
 **What is waiting on me.** `campaign show <id>`, `campaign todo` and the digest list every awaited gate with the
 exact action (`br close <gate> --reason "approved: ..."`, a `revise:` comment, or "merge the PR, then close the
 gate") and the nodes it unblocks.
+
+## Keeping project repos current (`gitsync`)
+
+The campaign and `dispatch.sh` keep project checkouts up to date so the owner never has to pull after merging.
+`lib/gitsync.py: sync_repo(path)` runs `git fetch origin --prune` (no network = status `offline`, never an error) and then
+`git merge --ff-only origin/<default>` **only** when the checkout is on the default branch, its tracked files are clean and
+origin is a fast-forward of HEAD. In every other case it changes nothing and reports why: `dirty`, `diverged`,
+`branch` (e.g. `on branch exp/e0`), `detached`. It never forces, resets, stashes, switches branches or touches untracked files.
+Other statuses: `updated`, `current`, `no-remote`, `error`. CLI: `python3 -m gitsync <repo>`; `--start-ref <repo>` prints
+`origin/<default>` when a new branch should be cut from the remote tip.
+
+- **dispatch.sh** syncs the task's repo before creating an epic branch and cuts it from `origin/<default>` when that is ahead
+  of (or diverged from) local main, else from local main; it logs the commit the branch started from. `HELIOGRAPH_SYNC=0` skips it.
+- **Campaign**: at start (every repo in `repos:` plus the repos of the campaign's epics) and again before each stage
+  (plan, charter, build, ...) the driver syncs and logs `repo_sync <repo> <status>` in the decision log. If a repo the stage
+  needs (the epic's `repo:` label) is `dirty` or `diverged`, the item is parked as a **transient** park with the reason
+  "amoeba-agent has local changes, so it was not updated; commit or stash them" and retries by the usual transient backoff
+  once the owner fixes it. `offline` is only logged. Repos in `repos:` that the stage does not need never park it.
+- After a `gate:build-to-deploy` gate is approved/closed, that repo is synced.
+
+```yaml
+repos: [heliograph, mirmir]   # slug under the meta repo (or a path); default [] = just the epics' own repos
+sync: {enabled: true}         # false switches all of the above off
+```

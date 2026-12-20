@@ -416,12 +416,27 @@ fi
 EPIC_BRANCH="epic/$EPIC_ID"
 if ! git -C "$INNER_REPO_PATH" show-ref --verify --quiet "refs/heads/$EPIC_BRANCH"; then
   if [[ "$ACTION" == "start" ]]; then
+    # Refresh the checkout (fetch; fast-forward only when clean, on the default branch and strictly behind), then
+    # cut from origin/<default> when it is ahead of local main, so a dirty or diverged main can never yield a
+    # stale epic branch. No remote / offline: cut from local main as before.
+    START_REF="main"
+    if [[ "${HELIOGRAPH_SYNC:-1}" != 0 ]]; then
+      if [[ "$DRY_RUN" == 1 ]]; then
+        FRESH_REF="$(PYTHONPATH="$SCRIPT_DIR/../../lib" python3 -m gitsync --start-ref "$INNER_REPO_PATH" 2>/dev/null || true)"
+      else
+        SYNC_OUT="$(PYTHONPATH="$SCRIPT_DIR/../../lib" python3 -m gitsync "$INNER_REPO_PATH" 2>&1 || true)"
+        info "repo sync $TASK_REPO_SLUG: ${SYNC_OUT:-no result}"
+        FRESH_REF="$(PYTHONPATH="$SCRIPT_DIR/../../lib" python3 -m gitsync --start-ref "$INNER_REPO_PATH" 2>/dev/null || true)"
+      fi
+      [[ -n "$FRESH_REF" ]] && START_REF="$FRESH_REF"
+    fi
     if [[ "$DRY_RUN" == 1 ]]; then
-      info "(dry-run) would create epic branch $EPIC_BRANCH off main in $TASK_REPO_SLUG"
+      info "(dry-run) would create epic branch $EPIC_BRANCH off $START_REF in $TASK_REPO_SLUG"
     else
-      info "creating epic branch $EPIC_BRANCH off main in $TASK_REPO_SLUG"
-      git -C "$INNER_REPO_PATH" branch "$EPIC_BRANCH" main \
-        || die "failed to create epic branch $EPIC_BRANCH (does 'main' exist in $TASK_REPO_SLUG?)"
+      info "creating epic branch $EPIC_BRANCH off $START_REF in $TASK_REPO_SLUG"
+      git -C "$INNER_REPO_PATH" branch "$EPIC_BRANCH" "$START_REF" \
+        || die "failed to create epic branch $EPIC_BRANCH (does '$START_REF' exist in $TASK_REPO_SLUG?)"
+      info "epic branch $EPIC_BRANCH started from $(git -C "$INNER_REPO_PATH" rev-parse --short "$EPIC_BRANCH") ($START_REF)"
     fi
   else
     die "epic branch $EPIC_BRANCH does not exist in $TASK_REPO_SLUG (ACTION=$ACTION refuses to create)"

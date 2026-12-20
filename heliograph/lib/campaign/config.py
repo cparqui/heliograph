@@ -48,6 +48,8 @@ DEFAULTS: dict[str, Any] = {
         "call_guard_usd": 6,
         "probe_max_age_s": 600,
     },
+    "repos": [],                   # repos (slug under the meta repo, or a path) synced at campaign start; [] = only the epics' own
+    "sync": {"enabled": True},     # fetch + fast-forward project repos (lib/gitsync.py); never touches dirty/diverged checkouts
     "max_wall_h": 48,
     "max_consecutive_failures": 2,
     "actor": "campaign",
