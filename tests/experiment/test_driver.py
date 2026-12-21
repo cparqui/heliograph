@@ -398,3 +398,19 @@ def test_goals_usage_keys_are_reread_while_waiting(lab):
         out=lambda *a, **k: None)
     d.check_budget(st)  # raises the share, so the wait ends long before the weekly reset
     assert clk.t < wk
+
+
+def test_series_calls_are_leased_from_the_shared_ledger(lab, tools, monkeypatch, tmp_path):
+    """With the machine-wide ledger on, every Claude call but the probe gets a lease (its --max-budget-usd) and
+    returns it with the call's cost; nothing stays outstanding afterwards."""
+    from ledger import Ledger
+    monkeypatch.setenv("HELIOGRAPH_USAGE_DIR", str(tmp_path / "usage"))
+    git(lab, "checkout", "-q", "-b", "work")
+    monkeypatch.setenv("FAKE_PRECISION", "0.9")
+    monkeypatch.setenv("FAKE_HOLD", "0.9")
+    halted = xd.run_series(series(lab))
+    assert xd.halt_kind(halted["reason"]) == "success"
+    L = Ledger(tmp_path / "usage" / "ledger.json").read()
+    assert L["leases"] == {}
+    assert [s[2] for s in L["spend"]] == ["s1/plan", "s1/implement"]
+    assert L["reading"]["five_hour"] == 0.1

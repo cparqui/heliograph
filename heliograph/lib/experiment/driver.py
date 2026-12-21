@@ -37,6 +37,7 @@ import yaml
 LIB = Path(__file__).resolve().parents[1]
 if str(LIB) not in sys.path:  # pragma: no cover - import convenience
     sys.path.insert(0, str(LIB))
+from ledger import default_ledger  # noqa: E402
 from usage import (WINDOW_S, UsageGate, UsageHalt, UsageInterrupted,  # noqa: E402,F401
                    five_hour_ceiling, resume_at)
 
@@ -269,10 +270,24 @@ class Driver:
     # -- Claude calls and usage --------------------------------------------------------------
     def claude(self, st: dict, prompt: str, model: str, label: str) -> str:
         g = self.goals()
+        # every call but the usage probe is granted its budget by the shared ledger first (see USAGE.md)
+        lease = None if label == "probe" else self.lease(st, label)
+        usd = lease.usd if lease else g["usage"]["call_guard_usd"]
         cmd = ["claude", "-p", prompt, "--model", model, "--output-format", "stream-json", "--verbose",
-               "--max-budget-usd", str(g["usage"]["call_guard_usd"]), "--permission-mode", "acceptEdits",
+               "--max-budget-usd", f"{usd:g}", "--permission-mode", "acceptEdits",
                "--allowedTools", TOOLS, "--add-dir", str(self.s.runs)]
         t0 = time.time()
+        try:
+            text = self._call(st, cmd, model, label, t0)
+        except BaseException:
+            if lease:
+                lease.release()
+            raise
+        if lease:
+            lease.release(st["calls"][-1]["usd_est"])
+        return text
+
+    def _call(self, st: dict, cmd: list[str], model: str, label: str, t0: float) -> str:
         proc = subprocess.run(cmd, cwd=self.s.lab_root, capture_output=True, text=True)
         text, cost, win, usage, turns, failed = "", None, None, {}, None, False
         for line in proc.stdout.splitlines():
@@ -304,10 +319,21 @@ class Driver:
         return text
 
     def gate(self, st: dict) -> UsageGate:
-        """The shared usage gate, working directly on this run's state dict (state.json `usage` etc.)."""
+        """The shared usage gate, working directly on this run's state dict (state.json `usage` etc.),
+        on the machine-wide ledger so campaigns and other series see this series' usage and leases."""
         return UsageGate(None, lambda: self.goals()["usage"], probe=lambda: self.probe_windows(st),
                          now=self.clock, sleep=self.sleep, log=self._gate_log, state=st,
-                         persist=lambda: self.s.save_state(st))
+                         persist=lambda: self.s.save_state(st), ledger=default_ledger())
+
+    def lease(self, st: dict, label: str):
+        """Wait for room, then the budget (a usage.Lease) for one Claude call; Halt if there never will be."""
+        def control() -> None:
+            self.check_pause_or_stop(st)  # raises Halt
+        try:
+            return self.gate(st).acquire(f"{self.s.name}/{label}", kind="experiment", control=control,
+                                         pid=os.getpid())
+        except UsageHalt as exc:
+            raise Halt(str(exc)) from exc
 
     def probe_windows(self, st: dict) -> dict:
         """One tiny call to learn current utilization; returns its rate-limit windows."""

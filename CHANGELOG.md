@@ -7,6 +7,13 @@ still moving).
 
 ## [Unreleased]
 
+- usage: one budget for every run on the machine. A shared ledger (`~/.heliograph/usage/ledger.json`) holds the
+  latest reading, the weekly baseline and a **lease** per live run; before a worker dispatch or an experiment
+  Claude call the gate grants the run a share of the remaining 5-hour room as its `--max-budget-usd`, so
+  concurrent campaigns and series split one budget. The 5-hour ceiling now ramps from 30% to 100% by the
+  reset. Workers report their cost (`run_worker.sh`, `<log>.result.json`), which calibrates $ per window.
+  While the owner is active (busy flag, a local interactive Claude session, or usage rising with no run live)
+  the ceiling drops 20 points and grants shrink. `python3 -m usage status | busy 2h | idle`.
 - channels: `/status` counts only human waits and describes umbrella nodes as waiting for their child epics; `/todo` is
   campaign-first (Needs you now / Stopped in this campaign / one line on earlier ones) with Retry, Drop and Answer
   buttons; resolved items (epic closed, finished in another campaign, dropped) are never listed; new `/parked`.

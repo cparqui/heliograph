@@ -80,7 +80,7 @@ def test_reprobe_when_reading_older_than_max_age(tmp_path):
 
 
 def test_five_hour_wait_until_ceiling_passes_usage(tmp_path):
-    g, c, probes = gate(tmp_path, [win(five=0.75), win(five=0.75)])
+    g, c, probes = gate(tmp_path, [win(five=0.75), win(five=0.75)], **U)
     g.wait_for_room()
     # ceiling reaches 0.75 halfway through the window; slept to there (+60s), then re-probed
     assert c.t >= T0 + WINDOW_S / 2 + 60 and c.t < T0 + WINDOW_S / 2 + 200
@@ -89,7 +89,7 @@ def test_five_hour_wait_until_ceiling_passes_usage(tmp_path):
 
 def test_five_hour_wait_for_reset_when_above_top_ceiling(tmp_path):
     new = win(five=0.1, five_reset=T0 + 2 * WINDOW_S, week_reset=T0 + 86400 * 3)
-    g, c, probes = gate(tmp_path, [win(five=0.95), new])
+    g, c, probes = gate(tmp_path, [win(five=0.95), new], **U)
     g.wait_for_room()
     assert c.t >= T0 + WINDOW_S + 60
 
@@ -165,7 +165,7 @@ def test_claude_probe_parses_rate_limit_event(monkeypatch):
 
 def test_defaults_in_config():
     u = config.DEFAULTS["usage"]
-    assert u == {"five_hour_ceiling": 0.60, "five_hour_ceiling_at_reset": 0.90, "weekly_ceiling": 0.70,
+    assert u == {"five_hour_ceiling": 0.30, "five_hour_ceiling_at_reset": 1.00, "weekly_ceiling": 0.70,
                  "weekly_share": 0.30, "call_guard_usd": 6, "probe_max_age_s": 600}
 
 

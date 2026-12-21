@@ -1,52 +1,107 @@
 # Usage gate
 
-`lib/usage.py` keeps a campaign inside the Claude subscription limits. It is a port of the
+`lib/usage.py` keeps every automated run inside the Claude subscription limits. It is a port of the
 budget logic of the original series driver (`amoeba-lab/workflows/experiment/driver.py`:
-`check_budget`, `five_hour_ceiling`, `resume_at`, `record_usage`).
+`check_budget`, `five_hour_ceiling`, `resume_at`, `record_usage`), extended with a machine-wide
+ledger (`lib/ledger.py`) and an owner-activity check (`lib/activity.py`).
+
+## One budget for all runs (the ledger)
+
+Every campaign, `run-epic` and experiment series on the machine shares
+`~/.heliograph/usage/ledger.json` (`HELIOGRAPH_USAGE_DIR` moves it; `HELIOGRAPH_USAGE_DIR=off` turns it off and
+each gate works alone, as before). Under an flock it holds the latest reading (one probe serves every run),
+the weekly baseline (the weekly share counts all runs together), the live **leases**, the learned
+**$ per 5-hour window** and the owner's busy flag.
 
 ## What it decides
 
-The gate decides whether the **next step may start**. The driver calls it before every handler
-call and the build handler calls it before every dispatch (capacity retries included). A worker
-that is already running is not stopped by it; a running worker is only bounded by the per-call
-cap `--max-budget-usd` (`call_guard_usd`, passed through `HELIOGRAPH_WORKER_BUDGET_USD` to
-`dispatch.sh`).
+1. **Whether the next step may start** (`wait_for_room`): the driver calls it before every handler call and
+   while waiting on gates.
+2. **How much budget a run gets, before it launches** (`acquire` -> a `Lease`): the build handler takes a
+   lease before every worker dispatch and the experiment driver before every Claude call. The lease is the
+   run's `--max-budget-usd`, so a running worker can no longer spend past what the window has room for.
+
+A grant is `run_share` (0.5) of the headroom `ceiling(t) - usage - outstanding`, where *outstanding* is what
+live leases were granted minus how far usage has risen since the oldest of them started. It is turned into
+dollars with the learned `$ per window` and clamped to `[min_run_usd, call_guard_usd]`. Below `min_run_pct`
+(2% of the window) the run waits instead of launching. Two campaigns started together therefore split one
+budget instead of each spending up to the ceiling.
+
+A lease ends when its run ends: the experiment driver releases it with the call's cost; a dispatched worker
+writes `<log>.result.json` (`skills/dispatch/run_worker.sh` runs it with `--output-format json`; the log stays
+plain text, ending `[worker exit N, cost $X]`), and the next pass of any gate reads the cost from it. A lease
+whose run never reports back expires after `lease_ttl_s`; one tied to a pid ends when the pid is gone.
+
+**Calibration.** When a run that had the window to itself ends, `cost / usage rise` is one sample of
+"$ per window"; the ledger keeps an average (`calib.usd_per_window`, seeded by `usd_per_window`). Overlapping
+runs or a rise caused by the owner give no sample, and owner usage can only make the estimate smaller, so
+grants err on the small side.
 
 ## How usage is read
 
 One tiny call, `claude -p "Reply OK" --model haiku --output-format stream-json --verbose
 --max-budget-usd 0.05`, whose `rate_limit_event` carries `unifiedWindows` (`five_hour`,
-`seven_day`: `utilization` and `resetsAt`). The reading is cached in
-`<campaign_dir>/usage.json` (with the weekly baseline and the week's reset time) and renewed
-when older than `probe_max_age_s`. The probe is injectable (`UsageGate(probe=...)`,
-`run_campaign(probe=...)`). A failing probe with no reading is retried every 10 minutes, and
-halts after 36 failures.
+`seven_day`: `utilization` and `resetsAt`). Every experiment call refreshes the reading too. The reading is
+shared through the ledger (and cached in `<campaign_dir>/usage.json`); it is renewed when older than
+`probe_max_age_s`, or `grant_max_age_s` before a grant. The probe is injectable (`UsageGate(probe=...)`,
+`run_campaign(probe=...)`). A failing probe with no reading is retried every 10 minutes, and halts after 36
+failures.
 
 ## Rules
 
-- **5-hour window:** the ceiling rises linearly from `five_hour_ceiling` (window opens) to
-  `five_hour_ceiling_at_reset` (window resets). At or above it the gate sleeps until the ceiling
-  passes the current usage, or the window resets, then re-probes.
+- **5-hour window:** the ceiling rises linearly from `five_hour_ceiling` (30% when the window opens) to
+  `five_hour_ceiling_at_reset` (100% when it resets), so early in a window runs leave most of it alone and by
+  its end they may use all that is left. Usage plus outstanding grants at or above it: the gate sleeps until
+  the ceiling passes them, a lease ends or the window resets (at most 5 minutes while leases are live or the
+  owner is active), then re-probes.
 - **Weekly ceiling:** utilization >= `weekly_ceiling` raises `UsageHalt`.
-- **Weekly share:** once the workflow has used `weekly_share` of the weekly limit (utilization
-  minus the baseline from the first reading; renewed when a new week begins) the gate waits for
-  the weekly reset (halts if the reset is unknown or passed).
+- **Weekly share:** once all runs together have used `weekly_share` of the weekly limit (utilization minus the
+  shared baseline; renewed when a new week begins) the gate waits for the weekly reset (halts if the reset is
+  unknown or passed).
 - While sleeping the gate polls a `control()` callable (PAUSE/STOP files); it raises
   `UsageInterrupted("paused"|"stopped")`.
 
 A `UsageHalt` becomes a parked result with reason `usage ceiling: ...` and `retry=True`: the item
 is stored as `paused`, the campaign halts as paused, and a later `run` retries it.
 
-## Config (`usage:` in `.heliograph/campaign.yaml`)
+## Owner activity: hold back while you work
+
+While the owner counts as active, the ceiling is lowered by `owner_active.reserve` (20 points) and runs are
+granted `owner_active.run_share` (0.25) of the headroom instead of 0.5. Running workers are never stopped. Active
+means any of:
+
+- **Busy flag:** `python3 -m usage busy 2h` (from `heliograph/lib`); `python3 -m usage idle` ends it.
+- **Local session:** an interactive `claude` process (on a terminal, not `-p`) whose project transcript in
+  `~/.claude/projects/` changed in the last `local_idle_s` (10 min). If its transcript cannot be found it counts
+  as active.
+- **Usage nobody here explains:** the 5-hour usage rose by `foreign_min_rise` (1 point) between two readings
+  while no lease was live: claude.ai, the phone, another machine. It counts for `hold_s` (20 min).
+
+`python3 -m usage status` prints usage, the ceiling now, outstanding grants, live leases, the learned
+$ per window and whether (and why) the owner counts as active.
+
+## Config (`usage:` in `.heliograph/campaign.yaml`; `usage:` in a series' goals.yaml)
 
 | key | default | meaning |
 |---|---|---|
-| `five_hour_ceiling` | 0.60 | ceiling when the 5-hour window opens |
-| `five_hour_ceiling_at_reset` | 0.90 | ceiling when it resets |
+| `five_hour_ceiling` | 0.30 | ceiling when the 5-hour window opens |
+| `five_hour_ceiling_at_reset` | 1.00 | ceiling when it resets |
 | `weekly_ceiling` | 0.70 | halt at this weekly utilization |
-| `weekly_share` | 0.30 | share of the weekly limit the workflow may use before waiting for the reset |
-| `call_guard_usd` | 6 | `--max-budget-usd` for each worker call |
+| `weekly_share` | 0.30 | share of the weekly limit all runs may use before waiting for the reset |
+| `call_guard_usd` | 6 | upper bound on one run's `--max-budget-usd` |
 | `probe_max_age_s` | 600 | re-probe when the reading is older |
+| `grant_max_age_s` | 120 | re-probe before a grant when the reading is older |
+| `run_share` | 0.5 | share of the current headroom one run may be granted |
+| `min_run_pct` | 0.02 | wait rather than launch a run with less than this fraction of the window |
+| `min_run_usd` | 0.5 | smallest `--max-budget-usd` granted |
+| `usd_per_window` | 100 | seed for "$ that fill the 5-hour window" until runs have calibrated it |
+| `lease_ttl_s` | 7200 | a lease whose run never reports back is dropped after this |
+| `owner_active.reserve` | 0.20 | ceiling is lowered by this while the owner is active |
+| `owner_active.run_share` | 0.25 | `run_share` while the owner is active |
+| `owner_active.hold_s` | 1200 | unexplained usage counts as activity for this long |
+| `owner_active.local_idle_s` | 600 | a local session counts if its transcript changed this recently |
+| `owner_active.foreign_min_rise` | 0.01 | smallest unexplained rise that counts |
+| `owner_active.detect_local` | true | look for local interactive sessions |
 
 ## What is waiting on me? (`campaign todo`)
 
