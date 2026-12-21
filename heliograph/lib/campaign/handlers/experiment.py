@@ -100,13 +100,42 @@ class _Charter(_Build):
         return [t for t in self.tasks.values() if t.get("issue_type") == "gate"
                 and CHARTER_GATE in (t.get("labels") or [])]
 
+    def task_branch(self) -> str | None:
+        t = self.researcher_task()
+        return f"agent-{t['assignee']}/task-{t['id']}" if t and t.get("assignee") else None
+
+    def sync_charter_branch(self) -> str:
+        """Point local charter/<series> at the researcher's task-branch tip (create or move; never pushed).
+        Returns a note: "" on success, else why the ref was left alone."""
+        lab, br_name, src = self.series.lab_root, f"charter/{self.series.name}", self.task_branch()
+        if not src:
+            return "no researcher task branch known"
+        tip = _git(lab, "rev-parse", "--verify", "--quiet", f"refs/heads/{src}^{{commit}}")
+        if not tip:
+            return f"researcher branch {src} not found in {lab}"
+        for line in _git(lab, "worktree", "list", "--porcelain").splitlines():
+            if line == f"branch refs/heads/{br_name}":   # never move a checked-out branch under its worktree
+                return f"{br_name} is checked out; left where it is"
+        if _git(lab, "rev-parse", "--verify", "--quiet", f"refs/heads/{br_name}") == tip:
+            return ""
+        p = subprocess.run(["git", "-C", str(lab), "update-ref", f"refs/heads/{br_name}", tip],
+                           capture_output=True, text=True)
+        if p.returncode != 0:
+            return f"could not update {br_name}: {p.stderr.strip()}"
+        self.log("charter_branch", branch=br_name, tip=tip[:12], source=src)
+        return ""
+
     def diff_summary(self) -> str:
         lab, br_name = self.series.lab_root, f"charter/{self.series.name}"
+        note = self.sync_charter_branch()
+        src = self.task_branch()
         if not _git(lab, "rev-parse", "--verify", br_name):
-            return f"(no local branch {br_name} found in {lab}; check the researcher's comments)"
+            return (f"(no local branch {br_name} found in {lab}: {note or 'check the researcher comments'})"
+                    + (f"\nResearcher branch: {src}" if src else ""))
         stat = _git(lab, "diff", "--stat", f"HEAD...{br_name}") or "(no diff against HEAD)"
         hashes = self.series.protected_hashes()
-        return f"branch {br_name} (local, not pushed)\n{stat}\nprotected/: {len(hashes)} file(s)"
+        return (f"branch {br_name} (local, not pushed)\n{stat}\nprotected/: {len(hashes)} file(s)"
+                + (f"\nResearcher branch: {src}" if src else "") + (f"\n({note})" if note else ""))
 
     def file_gate(self) -> dict:
         slug = next((l.split(":", 1)[1] for l in self.epic.get("labels") or [] if l.startswith("initiative:")), "unknown")

@@ -21,6 +21,7 @@ from .base import MAX_TEXT
 
 GitFn = Callable[[Path, list[str]], "str | None"]
 PLAN_PATH_RE = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*designs/[\w.-]+/[\w.-]+-plan\.md)\b")
+TASK_BRANCH_RE = re.compile(r"agent-[\w.-]+/task-[\w.-]+")
 CHARTER_RE = re.compile(r"charter/([\w.-]+)")
 CHARTER_NAMES = re.compile(r"(?i)^(goals\.ya?ml|(?:charter|readme|notes)[\w.-]*\.(?:md|txt)|score[\w.-]*\.py)$")
 DATA_SUFFIXES = {".json", ".jsonl", ".csv", ".tsv", ".parquet", ".pkl", ".npy", ".npz", ".db", ".sqlite", ".bin", ".gz", ".zip"}
@@ -146,8 +147,15 @@ def charter_view(g: dict, lab_root: Path, git: GitFn = default_git) -> list[Doc]
         raise ViewError("The gate does not name a charter branch, so there is nothing to show.")
     lab = Path(lab_root)
     br = f"charter/{series}"
-    if not lab.is_dir() or git(lab, ["rev-parse", "--verify", "--quiet", br]) is None:
+    if not lab.is_dir():
         raise ViewError(f"The charter branch {br} was not found in the lab repo ({lab.name}).")
+    if git(lab, ["rev-parse", "--verify", "--quiet", br]) is None:
+        m = TASK_BRANCH_RE.search(gate_text(g))   # fall back to the researcher's task branch named in the gate
+        tb = m.group(0) if m else None
+        if not tb or git(lab, ["rev-parse", "--verify", "--quiet", tb]) is None:
+            raise ViewError(f"Neither the charter branch {br} nor a researcher task branch was found in the lab repo "
+                            f"({lab.name}), so there is nothing to show.")
+        br = tb
     out: list[Doc] = []
     stat = git(lab, ["diff", "--stat", f"main...{br}"]) or git(lab, ["diff", "--stat", f"HEAD...{br}"])
     out.append(Doc("branch-diff-stat.txt", f"git diff --stat main...{br}\n\n{(stat or '(no changes against main)').strip()}"))

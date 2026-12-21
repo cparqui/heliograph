@@ -169,7 +169,19 @@ def test_charter_view_sends_only_allowed_files_never_protected_data(tmp_path):
 def test_charter_missing_branch_says_so(tmp_path):
     b, out = setup(tmp_path, "charter", "Charter of series s1: branch charter/s1", git=FakeGit({}), lab=tmp_path)
     b.handle(Reply("text", "/view g1", "42"))
-    assert "charter branch charter/s1 was not found" in msgs(out)[-1]["text"]
+    t = msgs(out)[-1]["text"]
+    assert "charter branch charter/s1" in t and "nothing to show" in t
+
+
+def test_charter_view_falls_back_to_researcher_task_branch(tmp_path):
+    tb = "agent-rae/task-E1.1"
+    files = {tb: {"wf/series/s1/goals.yaml": "TB-GOALS", "wf/series/s1/protected/score.py": "TB-SCORE"}}
+    desc = f"Charter of series s1: branch charter/s1\nResearcher branch: {tb}"
+    b, out = setup(tmp_path, "charter", desc, git=FakeGit(files), lab=tmp_path)
+    b.push_gates()
+    press_view(b, out)
+    sent = "\n".join(m["text"] for m in msgs(out)[1:])
+    assert "TB-GOALS" in sent and "TB-SCORE" in sent and tb in sent
 
 
 def test_allowed_charter_file_rules():

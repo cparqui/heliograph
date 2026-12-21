@@ -200,3 +200,56 @@ def test_charter_waits_for_experiment_blocker_only_when_its_result_is_required()
     assert nodes(blocker_kind="experiment")["X#charter"]["after"] == ["X#plan-gate", "B"]
     n = nodes({"satisfied_by_done_kinds": []}, blocker_kind="experiment")
     assert n["X#charter"]["after"] == ["X#plan-gate"]
+
+
+def _git(lab, *a):
+    return subprocess.run(["git", "-C", str(lab), "-c", "user.email=a@b", "-c", "user.name=a", *a],
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _lab_with_task_branch(series):
+    lab = series.lab_root
+    _git(lab, "commit", "--allow-empty", "-m", "init")
+    _git(lab, "checkout", "-q", "-b", "agent-rae/task-E1.1")
+    write_charter(series)
+    _git(lab, "add", "-A")
+    _git(lab, "commit", "-m", "charter")
+    _git(lab, "checkout", "-q", "-")
+    return lab
+
+
+def test_gate_creates_and_moves_charter_branch(tmp_path):
+    w, series = setup(tmp_path)
+    lab = _lab_with_task_branch(series)
+    w.plans["E1.1"] = [World.ready()]
+    run(w, lab)
+    (g,) = gates(w)
+    tip = _git(lab, "rev-parse", "agent-rae/task-E1.1")
+    assert _git(lab, "rev-parse", "charter/s1") == tip
+    q0 = h._Charter("E1", w.ctx(budget={"series": "s1"}), series)
+    q0.load()
+    summ = q0.diff_summary()
+    assert "branch charter/s1 (local, not pushed)" in summ and "goals.yaml" in summ
+    assert "Researcher branch: agent-rae/task-E1.1" in summ
+    # revised charter: task branch advances, ref follows
+    _git(lab, "checkout", "-q", "agent-rae/task-E1.1")
+    (series.dir / "CHARTER.md").write_text("v2\n")
+    _git(lab, "add", "-A")
+    _git(lab, "commit", "-m", "rev")
+    _git(lab, "checkout", "-q", "-")
+    new = _git(lab, "rev-parse", "agent-rae/task-E1.1")
+    q = h._Charter("E1", w.ctx(budget={"series": "s1"}), series)
+    q.load()
+    assert q.sync_charter_branch() == "" and _git(lab, "rev-parse", "charter/s1") == new != tip
+
+
+def test_checked_out_charter_branch_is_not_moved(tmp_path):
+    w, series = setup(tmp_path)
+    lab = _lab_with_task_branch(series)
+    _git(lab, "branch", "charter/s1", "HEAD")
+    old = _git(lab, "rev-parse", "charter/s1")
+    _git(lab, "checkout", "-q", "charter/s1")
+    q = h._Charter("E1", w.ctx(budget={"series": "s1"}), series)
+    q.load()
+    assert "checked out" in q.sync_charter_branch()
+    assert _git(lab, "rev-parse", "charter/s1") == old
