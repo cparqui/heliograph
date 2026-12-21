@@ -22,8 +22,8 @@ plateau: {rounds: 10, min_gain: 0.0}   # FROM-SOURCE (rounds > max_rounds disabl
 max_consecutive_failures: 2
 
 usage:                           # fractions of the subscription limits; copy the lab's usual values
-  five_hour_ceiling: 0.60
-  five_hour_ceiling_at_reset: 0.90
+  five_hour_ceiling: 0.30        # shared with every campaign through the usage ledger (USAGE.md)
+  five_hour_ceiling_at_reset: 1.00
   weekly_ceiling: 0.70
   weekly_share: 0.30
   call_guard_usd: 6

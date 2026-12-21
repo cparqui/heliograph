@@ -854,15 +854,19 @@ info "Launching $WORKER ($ROLE) on $TASK_ID — log: $LOG_PATH"
 # would otherwise block the worker silently (no interactive prompt path).
 # Worker is already sandboxed to its worktree via the worktree-fence directive
 # so the broader permission relaxation is acceptable here.
+#
+# run_worker.sh runs the worker with --output-format json: its result (total_cost_usd, read by the
+# campaign's usage ledger to close the run's budget lease) lands in $RESULT_PATH when it exits, and the
+# result text + "[worker exit N, cost $X]" goes to $LOG_PATH, which stays empty while the worker runs.
+RESULT_PATH="${LOG_PATH%.log}.result.json"
 (
   cd "$META_REPO"
-  printf '%s' "$ENVELOPE" | setsid claude -p \
+  printf '%s' "$ENVELOPE" | setsid bash "$SCRIPT_DIR/run_worker.sh" "$RESULT_PATH" "$LOG_PATH" \
     --settings "$SETTINGS_JSON" \
     --allowedTools "$TOOLS_LIST" \
     --permission-mode acceptEdits \
     --max-budget-usd "${HELIOGRAPH_WORKER_BUDGET_USD:-6}" \
-    --output-format text \
-    >"$LOG_PATH" 2>&1 &
+    >/dev/null 2>&1 &
   disown
 ) 2>/dev/null
 

@@ -40,9 +40,9 @@ DEFAULTS: dict[str, Any] = {
     },
     "report": {"every_h": 24, "notify_cmd": None},
     "budget": {},                  # passed to handlers as ctx.budget
-    "usage": {                     # Claude usage gate, see USAGE.md
-        "five_hour_ceiling": 0.60,
-        "five_hour_ceiling_at_reset": 0.90,
+    "usage": {                     # Claude usage gate, see USAGE.md (more keys: lib/usage.py DEFAULTS)
+        "five_hour_ceiling": 0.30,
+        "five_hour_ceiling_at_reset": 1.00,
         "weekly_ceiling": 0.70,
         "weekly_share": 0.30,
         "call_guard_usd": 6,

@@ -82,8 +82,9 @@ def default_dispatch(ctx: Ctx, pm: str | None) -> Callable[..., dict]:
         cmd.append(task_id)
         p = subprocess.run(cmd, cwd=ctx.meta_repo, capture_output=True, text=True,
                            env={**os.environ, "HELIOGRAPH_META_REPO": str(ctx.meta_repo),
-                                **({"HELIOGRAPH_WORKER_BUDGET_USD": str(guard)}
-                                   if (guard := (ctx.budget or {}).get("call_guard_usd")) is not None else {})})
+                                **({"HELIOGRAPH_WORKER_BUDGET_USD": f"{guard:g}"}
+                                   if (guard := ctx.worker_usd if ctx.worker_usd is not None
+                                       else (ctx.budget or {}).get("call_guard_usd")) is not None else {})})
         out = p.stdout.strip()
         return {
             "ok": p.returncode == 0,
@@ -385,6 +386,24 @@ class _Build:
         except UsageInterrupted as exc:
             raise self.park(exc.reason, f"{exc.reason} by control file; no further dispatches", retry=True)
 
+    def usage_lease(self, label: str) -> Any:
+        """Block until usage has room, then a lease (the run's budget) from ctx.usage_lease; None without one."""
+        if not self.ctx.usage_lease:
+            self.usage_room()
+            return None
+        try:
+            return self.ctx.usage_lease(label)
+        except UsageHalt as exc:
+            raise self.park(f"usage ceiling: {exc}", retry=True, kind="transient")
+        except UsageInterrupted as exc:
+            raise self.park(exc.reason, f"{exc.reason} by control file; no further dispatches", retry=True)
+
+    def result_path(self, tid: str, dispatch_id: str | None) -> Path | None:
+        """Where dispatch.sh writes the worker's `--output-format json` result (cost) for this dispatch."""
+        ms = [m for m in self.metas(task_id=tid) if not dispatch_id or m.get("dispatch_id") == dispatch_id]
+        log = (ms[-1].get("log") if ms else None) or ""
+        return Path(log[:-4] + ".result.json") if log.endswith(".log") else None
+
     def do_dispatch(self, t: dict, action: str | None) -> None:
         tid = t["id"]
         if action == "revise" and self.revise_count(t) >= self.cfg["max_revisions"]:
@@ -395,19 +414,29 @@ class _Build:
         waited = 0.0
         while True:
             self.check_control()
-            self.usage_room()
             who = t.get("assignee") or ""
             busy = self.assignee_busy_elsewhere(who, tid)
             res: dict = {}
+            lease = None
             if busy:
+                self.usage_room()
                 res = {"ok": False, "capacity": True, "stderr": f"{who} busy on {busy}"}
             else:
-                res = self.dispatch_fn(tid, action=action, dry_run=False)
+                lease = self.usage_lease(f"{self.epic_id}/{tid} {action or 'start'}")
+                self.ctx.worker_usd = lease.usd if lease else None
+                try:
+                    res = self.dispatch_fn(tid, action=action, dry_run=False)
+                finally:
+                    self.ctx.worker_usd = None
                 self.dispatches += 1 if res.get("ok") else 0
             if res.get("ok"):
+                if lease:
+                    lease.attach(result=self.result_path(tid, res.get("dispatch_id")))
                 self.log("dispatch", task=tid, action=action, worker=who,
-                         dispatch_id=res.get("dispatch_id"))
+                         dispatch_id=res.get("dispatch_id"), **({"budget_usd": lease.usd} if lease else {}))
                 return
+            if lease:
+                lease.release()
             err = (res.get("stderr") or res.get("stdout") or "").strip()
             if res.get("capacity") or CAPACITY_RE.search(err):
                 if waited >= self.cfg["capacity_max_wait_s"]:

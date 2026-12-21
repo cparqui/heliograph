@@ -11,6 +11,7 @@ from typing import Any, Callable
 from . import report, reposync, store
 from .decisions import DecisionLog, iso
 from .types import Ctx, Result
+from ledger import default_ledger
 from usage import UsageGate, UsageHalt, UsageInterrupted
 
 
@@ -63,12 +64,12 @@ def build_ctx(meta_repo: Path, campaign_id: str, cdir: Path, cfg: dict, br: Call
               series: str | None, camp_budget: dict | None = None, *, dry_run: bool = False,
               log: Callable[[str, dict], None], sleep: Callable[[float], None] | None = None,
               now: Callable[[], float] = time.time, usage_gate: Callable[[], None] | None = None,
-              awaiting_ok: bool = False) -> Ctx:
+              awaiting_ok: bool = False, usage_lease: Callable[[str], Any] | None = None) -> Ctx:
     """The one place a handler's Ctx is wired; shared by run_campaign and run_epic."""
     ctx = Ctx(meta_repo=Path(meta_repo), campaign_id=campaign_id, campaign_dir=Path(cdir),
               budget={**cfg["budget"], **(camp_budget or {}), "series": series},
               dry_run=dry_run, br=br, log=log, sleep=sleep, now=now,
-              usage_gate=usage_gate, awaiting_ok=awaiting_ok)
+              usage_gate=usage_gate, awaiting_ok=awaiting_ok, usage_lease=usage_lease)
     for k in ("plan_identity", "work_weights"):
         if cfg.get(k) is not None:
             ctx.budget.setdefault(k, cfg[k])
@@ -111,6 +112,15 @@ def extension_nodes(br: Callable[..., Any], cfg: dict, cdir: Path, nodes: list[d
     return list(new.values()), refused
 
 
+def make_gate(cdir: Path, cfg: dict, probe: Callable[[], dict] | None, now: Callable[[], float],
+              sleep: Callable[[float], None], log: Callable[[str, dict], None]) -> tuple[Any, Any]:
+    """The usage gate of one campaign/run-epic, on the machine-wide ledger: (wait-for-room, lease) callables."""
+    gate = UsageGate(cdir / "usage.json", cfg.get("usage"), probe=probe, now=now, sleep=sleep, log=log,
+                     ledger=default_ledger())
+    control = lambda: store.control(cdir)  # noqa: E731
+    return (lambda: gate.wait_for_room(control)), (lambda label: gate.acquire(label, control=control))
+
+
 def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                  registry: dict[str, Callable], now: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] | None = None, dry_run: bool = False,
@@ -145,9 +155,7 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
         st.pop("wait_since", None)
         store.save_state(cdir, st)
         t0, fails = now(), 0
-        gate = None if dry_run else UsageGate(cdir / "usage.json", cfg.get("usage"), probe=probe, now=now,
-                                              sleep=sleep_fn, log=log.event)
-        usage_gate = (lambda: gate.wait_for_room(lambda: store.control(cdir))) if gate else None
+        usage_gate, usage_lease = (None, None) if dry_run else make_gate(cdir, cfg, probe, now, sleep_fn, log.event)
         halted: str | None = None
         retry_halt = False
         do_sync = reposync.enabled(cfg) and not dry_run
@@ -419,7 +427,7 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                 else:
                     ctx = build_ctx(meta_repo, camp["id"], cdir, cfg, br, item.get("series"), camp.get("budget"),
                                     dry_run=dry_run, log=log.event, sleep=sleep, now=now,
-                                    usage_gate=usage_gate, awaiting_ok=True)
+                                    usage_gate=usage_gate, awaiting_ok=True, usage_lease=usage_lease)
                     put(nid, {"status": "in_progress", "started": iso(now())})
                     stuck = None
                     if do_sync:   # refresh the repos this stage needs; local changes park it transiently, offline is only logged
@@ -580,11 +588,10 @@ def run_epic(epic_id: str, cdir_root: Path, meta_repo: Path, cfg: dict, br: Call
     actor = cfg.get("actor", "campaign")
     sleep_fn = sleep or time.sleep
     with store.lock(cdir / ".lock"):
-        gate = None if dry_run else UsageGate(cdir / "usage.json", cfg.get("usage"), probe=probe, now=now,
-                                              sleep=sleep_fn, log=log.event)
-        usage_gate = (lambda: gate.wait_for_room(lambda: store.control(cdir))) if gate else None
+        usage_gate, usage_lease = (None, None) if dry_run else make_gate(cdir, cfg, probe, now, sleep_fn, log.event)
         ctx = build_ctx(meta_repo, f"epic-{epic_id}", cdir, cfg, br, cand.series, dry_run=dry_run,
-                        log=log.event, sleep=sleep, now=now, usage_gate=usage_gate, awaiting_ok=False)
+                        log=log.event, sleep=sleep, now=now, usage_gate=usage_gate, awaiting_ok=False,
+                        usage_lease=usage_lease)
         log.decision("run_epic", f"{epic_id} ({cand.kind}): running in the foreground", "run-epic, no campaign")
         ctl = store.control(cdir)
         try:
