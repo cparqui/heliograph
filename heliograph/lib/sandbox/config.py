@@ -1,0 +1,124 @@
+"""Sandbox profiles from `.heliograph/sandbox.yaml`.
+
+The file is always read from a git ref (the local `main` by default), never from the working tree, so code under
+development cannot loosen its own sandbox. Anything not understood is an error.
+"""
+from __future__ import annotations
+
+import re
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+
+import yaml
+
+CONFIG_PATH = ".heliograph/sandbox.yaml"
+DEFAULT_REF = "refs/heads/main"  # fully qualified: a tag called "main" must not win
+BACKENDS = ("container", "vm")
+COMMANDS = ("build", "up", "ready", "seed", "test", "down")
+PROFILE_KEYS = {"extends", "backend", "image", "network", "limits", "env", "env_files", *COMMANDS}
+LIMIT_DEFAULTS = {"cpus": 4, "memory": "8G", "disk": None, "minutes": 30}
+_SIZE = re.compile(r"^[1-9]\d*[kKmMgG]$")
+_ENV_KEY = re.compile(r"^[A-Za-z_]\w*$")
+_IMAGE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-/:@]*$")
+
+
+class ConfigError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Profile:
+    name: str
+    backend: str
+    image: str
+    allow: tuple[str, ...] = ()
+    limits: dict = field(default_factory=lambda: dict(LIMIT_DEFAULTS))
+    env: dict = field(default_factory=dict)
+    env_files: tuple[str, ...] = ()
+    commands: dict = field(default_factory=dict)  # step -> argv
+
+
+def _mapping(value, where: str, keys: set | None = None) -> dict:
+    if not isinstance(value, dict):
+        raise ConfigError(f"{where} must be a mapping")
+    if keys is not None and set(value) - keys:
+        raise ConfigError(f"{where}: unknown keys {sorted(map(str, set(value) - keys))}")
+    return value
+
+
+def _strings(value, where: str) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+        raise ConfigError(f"{where} must be a list of non-empty strings")
+    return value
+
+
+def _resolve(name: str, profiles: dict, seen: tuple = ()) -> dict:
+    """Merge a profile over the one it extends. `limits` and `env` merge by key; everything else is replaced."""
+    if name not in profiles:
+        raise ConfigError(f"unknown profile {name!r}")
+    if name in seen:
+        raise ConfigError(f"extends cycle: {' -> '.join([*seen, name])}")
+    raw = _mapping(profiles[name], f"profile {name!r}", PROFILE_KEYS)
+    for key in ("limits", "env"):
+        if key in raw:
+            _mapping(raw[key], f"{name}.{key}", set(LIMIT_DEFAULTS) if key == "limits" else None)
+    if "extends" not in raw:
+        return dict(raw)
+    out = _resolve(raw["extends"], profiles, (*seen, name))
+    for key, value in raw.items():
+        out[key] = {**out.get(key, {}), **value} if key in ("limits", "env") else value
+    return out
+
+
+def _profile(name: str, raw: dict) -> Profile:
+    backend = raw.get("backend", "container")
+    if backend not in BACKENDS:
+        raise ConfigError(f"{name}.backend must be one of {BACKENDS}")
+    image = raw.get("image")
+    if not isinstance(image, str) or not _IMAGE.match(image):
+        raise ConfigError(f"{name}.image is required and must be an image reference")
+    network = _mapping(raw.get("network", {}), f"{name}.network", {"allow"})
+    limits = {**LIMIT_DEFAULTS, **raw.get("limits", {})}
+    for key in ("cpus", "minutes"):
+        v = limits[key]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v < float("inf"):
+            raise ConfigError(f"{name}.limits.{key} must be a positive number")
+    for key in ("memory", "disk"):
+        v = limits[key]
+        if not (key == "disk" and v is None) and not (isinstance(v, str) and _SIZE.match(v)):
+            raise ConfigError(f"{name}.limits.{key} must be a size such as 512M or 8G")
+    env = raw.get("env", {})
+    if not all(isinstance(k, str) and _ENV_KEY.match(k) and isinstance(v, (str, int, float)) for k, v in env.items()):
+        raise ConfigError(f"{name}.env must map variable names to values")
+    env_files = _strings(raw.get("env_files", []), f"{name}.env_files")
+    for f in env_files:
+        p = PurePosixPath(f)
+        if p.is_absolute() or ".." in p.parts or not p.parts or "," in f:
+            raise ConfigError(f"{name}.env_files: {f!r} must be a path inside the repo, without commas")
+    return Profile(name=name, backend=backend, image=image,
+                   allow=tuple(_strings(network.get("allow", []), f"{name}.network.allow")),
+                   limits=limits, env={k: str(v) for k, v in env.items()}, env_files=tuple(env_files),
+                   commands={s: _strings(raw[s], f"{name}.{s}") for s in COMMANDS if s in raw})
+
+
+def parse(text: str, profile: str | None = None) -> Profile:
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        raise ConfigError(f"{CONFIG_PATH} is not valid YAML: {e}") from e
+    doc = _mapping(doc, CONFIG_PATH, {"default", "profiles"})
+    profiles = _mapping(doc.get("profiles"), "profiles")
+    # Validate every profile, so a mistake in one shows up before the day it is picked.
+    built = {name: _profile(name, _resolve(name, profiles)) for name in profiles}
+    name = profile or doc.get("default")
+    if name not in built:
+        raise ConfigError(f"unknown profile {name!r}" if name else "no profile given and no default set")
+    return built[name]
+
+
+def load_profile(repo: str | Path, profile: str | None = None, ref: str = DEFAULT_REF) -> Profile:
+    p = subprocess.run(["git", "-C", str(repo), "show", f"{ref}:{CONFIG_PATH}"], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise ConfigError(f"cannot read {CONFIG_PATH} at {ref} in {repo}: {p.stderr.strip()}")
+    return parse(p.stdout, profile)

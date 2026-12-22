@@ -7,6 +7,9 @@ still moving).
 
 ## [Unreleased]
 
+- sandbox: new `lib/sandbox` with profiles from `.heliograph/sandbox.yaml` on `main`, a Docker `container` backend
+  reached over SSH, and `python3 -m sandbox up|down`. Per-host network lists are refused and disk limits are not
+  enforced on all storage drivers (see its README). No `vm` backend yet.
 - usage: one budget for every run on the machine. A shared ledger (`~/.heliograph/usage/ledger.json`) holds the
   latest reading, the weekly baseline and a **lease** per live run; before a worker dispatch or an experiment
   Claude call the gate grants the run a share of the remaining 5-hour room as its `--max-budget-usd`, so
