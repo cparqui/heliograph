@@ -27,7 +27,8 @@ Other epic kinds keep their current gates.
 
 - **Feature**: an epic with `kind:feature`, driven by a new campaign handler.
 - **Round**: one pass of build -> integrate -> QA.
-- **Sandbox**: an isolated environment in which the built system is deployed and used.
+- **Sandbox**: a container or VM in which the built system is deployed and used.
+- **Probe**: one exploratory command or script that tries to break the system.
 - **Case**: one reproducible check against the running system.
 - **Finding**: a confirmed failure, with a reproduction.
 
@@ -77,14 +78,17 @@ stop:
   max_rounds: 6
   plateau_rounds: 2        # rounds without fewer open serious findings
   quiet_rounds: 1          # exploration rounds with no new serious finding
+explore:
+  max_probes: 40           # per round
+  patience: 15             # end exploration after this many probes in a row with nothing new
 usage: {}                  # same keys as experiment goals.yaml
 ```
 
 Approval records a hash of `charter.yaml`, `protected/` and each repo's sandbox config. The handler refuses to
 continue if any of them changes. Changing the charter means a new `gate:charter`.
 
-Hashing detects edits, not reads. Hidden cases are only hidden once engineer workers can no longer read the meta repo
-(see [Worker isolation](#worker-isolation)).
+Hashing detects edits, not reads. Hidden cases are withheld from the engineer's instructions, but workers run on the
+host and could read them (see [Where things run](#where-things-run)).
 
 ## Plan and build
 
@@ -97,8 +101,8 @@ tells it to do; the dispatch envelope needs to say which mode it is in.
 
 ## QA
 
-A new `qa` role. It gets the charter and the running sandbox. It does not get the engineer's notes or task comments,
-and it does not fix code.
+A new `qa` role, running in Claude Code on the host and working in the sandbox over SSH. It gets the charter and
+access to the running sandbox. It is not given the engineer's notes or task comments, and it does not fix code.
 
 Each round:
 
@@ -106,10 +110,12 @@ Each round:
 2. **Run cases.** The handler, not an agent, runs every acceptance case and every earlier reproduction, and records
    exit codes and timings.
 3. **Explore.** The QA agent tries to break the system: empty, malformed and very large inputs, repeated and
-   concurrent use, restarts, failing dependencies, upgrade from existing data.
+   concurrent use, restarts, failing dependencies, upgrade from existing data. It runs at most `max_probes` probes,
+   and stops early after `patience` probes in a row find nothing new.
 4. **Confirm.** The handler reruns each reported reproduction. It counts only if it fails on the current commits.
    Intermittent failures are reported as such with their failure rate.
 5. **Score** into `metrics.json` and a short report, then apply the stop rules.
+6. **Tear down** the sandbox. This also happens when a round fails or is interrupted.
 
 A finding holds: id, severity, reproduction command, expected and observed behaviour, and the charter line or evident
 defect (crash, data loss, hang) that makes it wrong. Something that is merely debatable is a note for the owner, not a
@@ -133,7 +139,8 @@ hidden cases it gets a description of the failing behaviour, not the case. Each 
 - **Success:** every acceptance case passes, every metric limit holds, no open blocker or major finding, and
   `quiet_rounds` exploration rounds found nothing new that is serious.
 - **Give up:** `max_rounds`, plateau, budget exhausted, or a question the charter cannot answer. The feature is parked
-  with the report. No merge gate is filed. The owner can raise limits, re-charter, or drop it.
+  with the report. No PR is opened and no merge gate is filed. The report gives the command to view the changes in
+  each repo (`git diff main...feature/<feature-id>`). The owner can raise limits, re-charter, or drop it.
 
 A sandbox that fails to start for infrastructure reasons is retried as transient and does not count as a round.
 
@@ -141,6 +148,15 @@ A sandbox that fails to start for infrastructure reasons is retried as transient
 
 Minor choices: the agent picks one, records it in the round report, and continues. A choice that would invalidate the
 result parks the feature. Frequent parks of this kind mean the charter step is asking too little.
+
+## Budget
+
+One budget covers the whole workflow (`usage` in the charter); nothing is reserved per stage. Exploration is the
+open-ended part, so it is bounded by probe count instead.
+
+The defaults of 40 probes and patience 15 are starting guesses, not measurements. Each round records the probe number
+at which every finding appeared and the cost of exploration, so the defaults can be tuned after a few features. A QA
+worker also needs a per-run cost cap large enough for its probe limit.
 
 ## Metrics
 
@@ -154,11 +170,24 @@ After success, one integrator task:
 
 1. merges current `main` into the feature branch;
 2. if that changed anything, redeploys and reruns all cases;
-3. opens the PR to `main` and files `gate:build-to-deploy` with the QA report, metrics, open minor findings, the
-   agent's recorded choices, and any change to sandbox config.
+3. opens one PR to `main` per repo and files a single `gate:build-to-deploy` for the feature, with the PRs and their
+   merge order, the QA report, metrics, open minor findings, the agents' recorded choices, any change to sandbox
+   config, and the command to start the sandbox.
 
-Closing the gate `approved:` merges through the existing devops path. Closing it `revise: <text>` starts another round
+Closing the gate `approved:` merges the PRs in the stated order through the existing devops path. The merges are not
+atomic: if one fails, the rest stop and the owner is told. Closing it `revise: <text>` starts another round
 with that text as findings, so bugs the owner hits by hand go straight back into the loop.
+
+## Trying the result
+
+The owner can start a feature's final build with one command and remove it with another:
+
+```
+sandbox up <feature-id>      # deploys the recorded commits, prints how to reach them
+sandbox down <feature-id>
+```
+
+Agents never leave a sandbox running. One the owner starts stays up until the owner removes it.
 
 ## Sandbox configuration
 
@@ -184,7 +213,7 @@ profiles:
     seed: ["./scripts/seed.sh"]
     down: ["docker", "compose", "down", "-v"]
     env: {PAYMENTS_URL: "http://fake-payments:8080"}
-    secrets: [TEST_API_KEY]     # names only; values come from the host, test credentials only
+    env_files: [".env.sandbox"] # local files on the host, mounted into the sandbox; never committed
 ```
 
 The charter picks a profile per repo.
@@ -196,31 +225,42 @@ it goes through the merge gate and applies to later features.
 
 | Backend | Use | Note |
 |---|---|---|
-| `container` | libraries, CLIs, single processes | never given the host Docker socket |
-| `vm` | service stacks | compose files run with their own daemon, so fixed ports and container names do not collide |
+| `container` | libraries, CLIs, single processes | Docker on the host; never given the host Docker socket |
+| `vm` | service stacks | local VM with its own Docker daemon, so fixed ports and container names do not collide |
 
-Rules for every backend: a fresh instance per round; network denied except what the profile allows; no host
-filesystem beyond the checkout and a results directory; no production credentials or data. External services need
-fakes, recordings or test accounts. Building these is likely the largest per-repo cost.
+The backend is an interface (create, wait for SSH, copy in, run, destroy), so cloud backends can be added later.
 
-## Worker isolation
+Rules for every backend: a fresh instance per round, reachable over SSH with a key made for that instance; network
+denied except what the profile allows; no host filesystem beyond the checkout, the listed `env_files` and a results
+directory. External services need fakes, recordings or test accounts. Building these is likely the largest per-repo
+cost.
 
-Workers today run on the host with unrestricted `Bash`; the worktree fence is a prompt instruction. Removing human
-checkpoints raises the stakes:
+## Where things run
 
-- The "no merge to `main` without a gate" rule must be enforced outside the prompt: branch protection on the remote,
-  and no credentials that can merge to `main` in any loop worker.
-- Engineer and QA workers should themselves run isolated, with access to their checkout, the sandbox and the model
-  API. This is also what makes hidden cases hidden.
+| What | Where |
+|---|---|
+| Campaign handler, engineer, integrator and QA agents | Claude Code on the owner's host |
+| The system under test | a container or VM, which agents reach over SSH |
+
+The sandbox contains the system under test, not the agents. Model access and the host's credentials never need to
+enter it.
+
+Secrets the system needs come from local `.env` files listed in the profile. Whatever those files hold is usable by
+the code under test and by QA probes, so they should carry test credentials.
+
+Known limits of running agents on the host with unrestricted `Bash`:
+
+- "Use the sandbox", "do not read hidden cases" and "do not merge without a gate" are instructions, not enforcement.
+- Branch protection on the remote is recommended, so that merging to `main` does not depend on an instruction alone.
 
 ## Changes needed
 
 | Area | Change |
 |---|---|
 | `lib/campaign` | `kind:feature` handler with a round state machine, stop rules, hash checks |
-| `lib/sandbox` (new) | profile loading, `container` and `vm` backends, lifecycle commands |
+| `lib/sandbox` (new) | profile loading, `container` and `vm` backends, SSH access, `up`/`down` commands |
 | `lib/experiment` | share the usage gate, state and halt handling rather than copy them |
-| `skills/dispatch` | per-epic base ref; feature mode in the envelope; isolated workers |
+| `skills/dispatch` | per-epic base ref; feature mode and sandbox access in the envelope |
 | `roles` | new `qa.yaml`; feature mode for the integrator |
 | `skills/plan`, templates | `kind:feature`, charter template |
 
@@ -228,19 +268,10 @@ checkpoints raises the stakes:
 
 Each phase is usable on its own.
 
-1. **Loop on a simple repo.** Feature handler, charter and gate, rounds, `container` profile. Try it on heliograph.
-2. **Isolated workers** and enforced protection of `main`. Required before unattended use on anything with credentials.
-3. **VM backend** and the first service-stack profile with its fakes.
-4. **Metrics trends** and a per-repo QA playbook.
+1. **Loop on a simple repo.** Feature handler, charter and gate, rounds, `container` profile with SSH,
+   `sandbox up`/`down`. Try it on heliograph.
+2. **VM backend** and the first service-stack profile with its fakes and `.env` files.
+3. **Metrics trends** and a per-repo QA playbook.
 
 Judge it by **bugs the owner still finds after handback**. Each one is added to the repo's QA playbook
 (`.heliograph/qa-playbook.md`), which the QA role reads.
-
-## Open questions
-
-1. Where do QA and engineer agents run relative to the system under test, and how do they get model access without
-   exposing the host's credentials?
-2. Should a parked feature offer the partial result for review, or only the report?
-3. Do multi-repo features merge atomically, or one repo at a time in a stated order?
-4. Should the owner be able to keep the final sandbox running to try the feature before approving?
-5. What share of the budget is reserved for QA, so building cannot use all of it?
