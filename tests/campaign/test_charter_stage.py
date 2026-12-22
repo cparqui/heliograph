@@ -295,3 +295,38 @@ def test_gate_filed_without_a_commit_refuses_a_branch_changed_after_approval(tmp
              description="filed before commits were recorded")
     r = run(w, lab)
     assert r.status == "parked" and "changed after" in r.reason
+def _blocked_and_answered(tmp_path):
+    w, series = setup(tmp_path)
+    w.issues["E1.1"]["status"] = "blocked"
+    w.comment("E1.1", "ann", "QUESTION: which scorer?")
+    w.comment("E1.1", "tai", "OWNER ANSWER: the protected one")
+    return w, series
+
+
+def test_answered_task_is_redispatched_and_waited_for(tmp_path):
+    w, series = _blocked_and_answered(tmp_path)
+    w.plans["E1.1"] = [World.ready()]          # status stays blocked until the worker finishes
+    r = run(w, series.lab_root)
+    assert w.dispatched() == ["E1.1"] and r.reason.startswith("awaiting gate:charter")
+
+
+def test_new_question_after_redispatch_is_kind_question(tmp_path):
+    w, series = _blocked_and_answered(tmp_path)
+    w.plans["E1.1"] = [World.blocked("QUESTION: which baseline?")]
+    r = run(w, series.lab_root)
+    assert r.status == "parked" and r.kind == "question" and "which baseline?" in r.reason
+
+
+def test_owner_comment_is_never_the_block_reason(tmp_path):
+    w, series = _blocked_and_answered(tmp_path)
+    w.plans["E1.1"] = [(30, lambda world, tid: None)]     # worker exits without a word
+    r = run(w, series.lab_root)
+    assert r.kind == "question" and "which scorer?" in r.reason and "OWNER" not in r.reason
+
+
+def test_worker_already_dispatched_by_the_owner_is_not_doubled(tmp_path):
+    w, series = _blocked_and_answered(tmp_path)
+    w.plans["E1.1"] = [World.ready()]
+    w.dispatch("E1.1", action="revise")        # what the bridge does when the owner answers
+    r = run(w, series.lab_root)
+    assert w.dispatched() == ["E1.1"] and r.reason.startswith("awaiting gate:charter")

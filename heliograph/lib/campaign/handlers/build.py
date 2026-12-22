@@ -358,7 +358,9 @@ class _Build:
         gate = next((g for g in cand if g in self.gates_open), None)
         if gate:
             return self.park(f"task {t['id']} blocked on gate {gate}", artifacts=[f"gate:{gate}"])
-        real = [c for c in cs if not (c.get("text") or "").startswith("dispatch ")]
+        owner = self.cfg["gate_assignee"]        # the owner's answer is never the reason for the block
+        real = [c for c in cs if not (c.get("text") or "").startswith(("dispatch ", "OWNER ANSWER"))
+                and c.get("author") != owner]
         text = (real[-1].get("text") if real else "") or "(no comment)"
         asked = "question" in text.lower()
         return self.park(f"task {t['id']} blocked: {text.strip()}", artifacts=[f"task:{t['id']}"],
@@ -471,7 +473,8 @@ class _Build:
             if st in accept:
                 self.log("wait_done", task=tid, status=st)
                 return t
-            if st == "blocked":
+            # a live worker may not have flipped the status yet: `blocked` is only final once it exits
+            if st == "blocked" and not self.task_live(tid):
                 if soft_blocked and soft_blocked():
                     self.log("wait_interrupted", task=tid, why="blocked with revise request")
                     return t
@@ -593,7 +596,7 @@ class _Build:
         if gate:
             raise self.park(f"blocked on open gate {gate}", artifacts=[f"gate:{gate}"])
         for t in self.engineer_tasks():
-            if t.get("status") == "blocked":
+            if t.get("status") == "blocked" and not self.task_live(t["id"]):
                 raise self.handle_blocked(t)
         if unassigned:
             raise self.park("tasks without an engineer/integrator assignee: " + ", ".join(unassigned),
@@ -635,7 +638,7 @@ class _Build:
             self.check_control()
             for t in self.engineer_tasks():
                 self.reload_task(t["id"])
-                if self.tasks[t["id"]].get("status") == "blocked":
+                if self.tasks[t["id"]].get("status") == "blocked" and not self.task_live(t["id"]):
                     raise self.handle_blocked(self.tasks[t["id"]])
             gate = self.open_gate_blockers()
             if gate:
@@ -644,7 +647,7 @@ class _Build:
             if not pending:
                 return
             # a live worker (ours from a previous run) is waited on first
-            live = next((t for t in pending if t["status"] == "in_progress"
+            live = next((t for t in pending if t["status"] in ("in_progress", "blocked")
                          and self.task_live(t["id"])), None)
             if live:
                 self.log("resume_wait", task=live["id"])
@@ -674,7 +677,7 @@ class _Build:
                 i = self.reload_task(i["id"])
                 if i["status"] in TERMINAL_OK:
                     break
-                if i["status"] == "blocked":
+                if i["status"] == "blocked" and not self.task_live(i["id"]):
                     # the integrator reviewed, sent an engineer task back and parked itself: a revise request
                     sent_back = self.revise_requested()
                     if not sent_back:
@@ -693,7 +696,7 @@ class _Build:
                     self.log("integrator_requested_changes", tasks=[t["id"] for t in regress])
                     self.run_engineers()          # allows at most max_revisions revise per task
                     continue
-                if i["status"] == "in_progress" and self.task_live(i["id"]):
+                if i["status"] in ("in_progress", "blocked") and self.task_live(i["id"]):
                     self.log("integrator_live", task=i["id"])
                 else:
                     action = "start" if i["status"] == "open" else "resume"
