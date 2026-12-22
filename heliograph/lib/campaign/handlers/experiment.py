@@ -20,9 +20,11 @@ Budget keys (ctx.budget): ``series`` (required), ``lab_root``, ``branch``, ``pol
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 from ..types import Ctx, Result
@@ -85,6 +87,7 @@ class _Charter(_Build):
         super().__init__(epic_id, ctx)
         self.series = series
         self.awaiting_ok = awaiting_ok   # the campaign `charter` stage: a filed gate is awaited, not parked
+        self.approved_gate: str | None = None
 
     def awaiting(self, gate_id: str) -> _Exit:
         if self.awaiting_ok:
@@ -139,9 +142,11 @@ class _Charter(_Build):
 
     def file_gate(self) -> dict:
         slug = next((l.split(":", 1)[1] for l in self.epic.get("labels") or [] if l.startswith("initiative:")), "unknown")
+        summary = self.diff_summary()   # also points charter/<series> at the researcher's tip
+        sha = _git(self.series.lab_root, "rev-parse", "--verify", "--quiet", f"refs/heads/charter/{self.series.name}^{{commit}}")
         desc = (f"## What's being approved\n\nCharter of series {self.series.name} for {self.epic_id}: "
                 f"goals.yaml, protected/ scorer and tests, baseline numbers (CHARTER.md).\n\n"
-                f"{self.diff_summary()}\n\n## How to respond\n\nClose this task with --reason "
+                f"{summary}\n" + (f"Charter commit: {sha}\n" if sha else "") + f"\n## How to respond\n\nClose this task with --reason "
                 f"\"approved: ...\" to let the series run, or \"revise: <what to change>\" for one revision.")
         args = ["create", f"Gate: charter — {self.series.name}", "--type", "gate", "--priority", "1",
                 "--assignee", self.cfg["gate_assignee"], "--labels", f"{CHARTER_GATE},initiative:{slug}",
@@ -155,6 +160,27 @@ class _Charter(_Build):
     def await_gate(self, task_id: str | None = None) -> _Exit:
         g = self.file_gate()
         return self.awaiting(g.get("id"))
+
+    def approved_commit(self) -> str | None:
+        """The commit the owner approved: recorded on the gate. Gates filed before that was recorded fall back to
+        charter/<series>, unless it has commits newer than the approval."""
+        if not self.approved_gate:
+            return None
+        g = _one(self.br("show", self.approved_gate))
+        if m := re.search(r"^Charter commit: ([0-9a-f]{40,64})$", g.get("description") or "", re.M):
+            return m.group(1)
+        lab, ref = self.series.lab_root, f"refs/heads/charter/{self.series.name}"
+        out = _git(lab, "log", "-1", "--format=%H %ct", ref, "--")
+        if not out:
+            return None
+        sha, ct = out.split()
+        closed = g.get("closed_at")
+        if closed:
+            when = datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", closed).replace("Z", "+00:00"))
+            if int(ct) > when.timestamp():
+                raise xd.Refused(f"charter/{self.series.name} changed after {self.approved_gate} was approved; "
+                                 "file the charter for approval again")
+        return sha
 
     def draft(self, action: str | None) -> _Exit:
         t = self.researcher_task()
@@ -189,6 +215,7 @@ class _Charter(_Build):
                     why = (cs[-1].get("text") or "").strip() if cs else ""
                 if why.lower().startswith("approved"):
                     self.log("charter_approved", gate=g["id"])
+                    self.approved_gate = g["id"]
                     return None
                 if why.lower().startswith("revise"):
                     t = self.researcher_task()
@@ -242,10 +269,18 @@ def run(epic_id: str, ctx: Ctx) -> Result:
         return parked(f"lab root not found: {lab}")
     # the stage needs br (gates, researcher task); without br (no injected br, no .beads) fall back to the file check
     has_br = ctx.br is not None or (Path(ctx.meta_repo) / ".beads").is_dir()
-    res = _Charter(epic_id, ctx, series).execute() if has_br else None
+    charter = _Charter(epic_id, ctx, series) if has_br else None
+    res = charter.execute() if charter else None
     if res is not None:
         res.artifacts = artifacts + res.artifacts
         return res
+    if charter and not ctx.dry_run and xd.halt_kind((series.load_state().get("halted") or {}).get("reason")) not in xd.TERMINAL_KINDS:
+        try:
+            if sha := charter.approved_commit():
+                if xd.apply_charter(series, sha):
+                    log("charter_applied", commit=sha[:12], branch=series.branch)
+        except xd.Refused as e:
+            return parked(str(e))
     if not series.goals_file.exists():
         return parked(f"missing charter: {series.goals_file} (series needs a goals.yaml)")
 

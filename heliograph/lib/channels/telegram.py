@@ -83,7 +83,16 @@ def urllib_transport(token: str) -> Transport:
 
 def _keyboard(actions) -> dict:
     btns = [{"text": a.label, "url": a.url} if a.url else {"text": a.label, "callback_data": a.id} for a in actions]
-    return {"inline_keyboard": [btns[i:i + 2] for i in range(0, len(btns), 2)]}
+    rows: list[list[dict]] = []
+    pair = False      # the last row is a single narrow button that can take a neighbour
+    for a, b in zip(actions, btns):
+        if pair and not a.wide:
+            rows[-1].append(b)
+            pair = False
+        else:
+            rows.append([b])
+            pair = not a.wide
+    return {"inline_keyboard": rows}
 
 
 def _ref(chat, mid) -> str:

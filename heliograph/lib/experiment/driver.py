@@ -220,6 +220,69 @@ def ensure_branch(s: Series) -> str:
     return s.branch
 
 
+def apply_charter(s: Series, sha: str) -> bool:
+    """Commit the series directory of the approved charter commit `sha` onto the series branch (local only).
+    True if something was committed. Refused on a dirty tree or a conflict; nothing is changed then."""
+    lab, mark = s.lab_root, f"Charter-Commit: {sha}"
+    rel = s.dir.relative_to(lab).as_posix()
+
+    def tree(rev: str) -> dict[str, str]:
+        p = git(lab, "ls-tree", "-r", "-z", rev, "--", rel + "/")
+        if p.returncode != 0:
+            raise Refused(f"cannot read commit {rev[:12]} in {lab}")
+        return {path: meta for meta, _, path in (e.partition("\t") for e in p.stdout.split("\0") if e)}
+
+    def done() -> bool:   # brought over before (later edits on the series branch are the owner's), or already merged
+        return (git(lab, "merge-base", "--is-ancestor", sha, s.branch).returncode == 0
+                or bool(git(lab, "log", "-1", "--format=%H", "-F", f"--grep={mark}", s.branch, "--").stdout.strip()))
+
+    if done():
+        ensure_branch(s)
+        return False
+    if git(lab, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+        raise Refused(f"lab repo {lab} has uncommitted changes, so the approved charter was not brought in; commit them and retry")
+    ensure_branch(s)
+    theirs, ours = tree(sha), tree("HEAD")
+    if not theirs:
+        raise Refused(f"approved commit {sha[:12]} has no files under {rel}/")
+    mb = git(lab, "merge-base", "HEAD", sha).stdout.strip()
+    base = tree(mb) if mb else {}
+    write, delete, conflicts = [], [], []
+    for path, blob in theirs.items():
+        if ours.get(path) == blob:
+            continue
+        if ours.get(path) != base.get(path):
+            conflicts.append(path)
+            continue
+        f = lab / path
+        if path not in ours and f.exists() and git(lab, "hash-object", "--", path).stdout.strip() != blob.split()[-1]:
+            conflicts.append(path)   # an untracked file is in the way
+            continue
+        write.append(path)
+    for path, blob in ours.items():
+        if path in theirs:
+            continue
+        if base.get(path) == blob:
+            delete.append(path)
+        elif path.startswith(rel + "/protected/"):
+            conflicts.append(path)
+    extra = git(lab, "ls-files", "-z", "--others", "--", rel + "/protected/").stdout.split("\0")
+    conflicts += [p for p in extra if p and p not in theirs and "__pycache__" not in p]
+    if conflicts:
+        raise Refused(f"approved charter conflicts with {s.branch} on {', '.join(sorted(conflicts)[:5])}; "
+                      "resolve it in the lab repo and retry")
+    if not write and not delete:
+        return False
+    steps = ([["checkout", "-q", sha, "--", *write]] if write else []) + ([["rm", "-q", "--", *delete]] if delete else []) + [
+        ["commit", "-q", "-m", f"charter: bring approved {s.name} charter into {s.branch}\n\n{mark}", "--", *write, *delete]]
+    for args in steps:
+        p = git(lab, *args)
+        if p.returncode != 0:
+            git(lab, "restore", "--source=HEAD", "--staged", "--worktree", "--", *write, *delete)
+            raise Refused(f"could not commit the approved charter on {s.branch}: {p.stderr.strip()[:200]}")
+    return True
+
+
 # --- Formatting helpers ---------------------------------------------------------------------
 
 

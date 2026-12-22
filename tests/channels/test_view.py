@@ -120,7 +120,7 @@ def test_stale_hash_is_refused_like_approve(tmp_path):
     b, out = setup(tmp_path, "plan", PLAN_DESC)
     b.push_gates()
     press_view(b, out, "deadbeef")
-    assert msgs(out)[-1]["text"] == "This gate changed, see the new message." and len(msgs(out)) == 2
+    assert msgs(out)[-1]["text"] == "This gate changed, see the new message. Nothing was recorded." and len(msgs(out)) == 2
 
 
 def test_path_outside_meta_repo_is_refused_and_missing_is_plain(tmp_path):
