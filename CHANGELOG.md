@@ -7,6 +7,13 @@ still moving).
 
 ## [Unreleased]
 
+- channels: `/todo` now sends one message with a titled button per item (paged, 8 per page); the full item and its
+  actions are sent only when tapped.
+- channels: fixed answers and Retry/Drop being dropped when an older campaign held the same ref (the current campaign,
+  running else newest, now wins) and buttons on `<epic>#<stage>` items being rejected. A rejected press now says that
+  nothing was recorded.
+- experiment: an approved charter is committed from the approved commit (recorded on the gate) onto the series branch,
+  local only; a dirty lab tree or a conflict parks with the reason. Retrying an item parked on a missing charter works.
 - usage: one budget for every run on the machine. A shared ledger (`~/.heliograph/usage/ledger.json`) holds the
   latest reading, the weekly baseline and a **lease** per live run; before a worker dispatch or an experiment
   Claude call the gate grants the run a share of the remaining 5-hour room as its `--max-budget-usd`, so

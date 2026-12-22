@@ -88,8 +88,11 @@ JSONL inbox; tests inject a fake HTTP transport and a fake `br` (`tests/channels
 
 ## Guides and buttons
 
-Every gate message carries the same numbered guide as `campaign todo`; `/todo` sends the full list, one message per
-item. Buttons use `g:<id>:<verb>:<h8>` (the hash rejects stale buttons; only allowlisted chats are heard):
+Every gate message carries the same numbered guide as `campaign todo`. `/todo` sends one message listing the to-do
+items with one button per item (titles, 8 per page); tapping one sends that item in full with its action buttons
+(`t:i:<key>` / `t:p:<page>` callbacks; an item that changed or vanished since is answered with "Nothing was
+recorded"). Retry/Drop/Answer always act on the current campaign's record of an item (running, else newest).
+Buttons use `g:<id>:<verb>:<h8>` (the hash rejects stale buttons; only allowlisted chats are heard):
 gate `Approve`/`Revise`/`Check merged` (+ an `Open PR` URL button; Approve is offered only once the PR is MERGED and
 is re-checked on press via `gh pr view N --json state`; if `gh` is unavailable it warns but allows), draft
 `Approve campaign` then `Start campaign` (detached `campaign run`, log in `<campaign>/run.log`), running `Status`/`Pause`,

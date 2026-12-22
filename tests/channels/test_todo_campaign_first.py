@@ -116,22 +116,24 @@ def test_todo_sections_in_order_and_stale_items_absent(tmp_path):
     br, _ = world(tmp_path)
     b, say = bridge(tmp_path, br)
     ms = say("/todo")
-    texts = [m["text"] for m in ms]
-    # section 1: the plan gate of the current campaign, in words, with steps and the View button
-    assert texts[0].startswith("Needs you now\n\n1. Approve the plan for E3: Round runner")
-    assert "It delivers: The plan for the round runner" in texts[0] and "br close g-plan" in texts[0]
-    assert [a["label"] for a in ms[0]["actions"]] == ["Approve", "Revise", "View"]
-    # the question needs the owner: in full, as its own message, Answer / Accept defaults / Drop
-    assert texts[1].startswith("2. A0.2: Judge drift: waiting for your answer\n\nshould the judge use the held-out set or the dev set?")
-    assert [a["label"] for a in ms[1]["actions"]] == ["Answer", "Accept defaults", "Drop"]
-    # section 2: the other stopped child, title + one-sentence reason + Retry/Drop
-    assert texts[2].startswith("Stopped in this campaign\n\n1. A0.3: Cost model: review loop exhausted after 2 revisions")
-    assert [a["label"] for a in ms[2]["actions"]] == ["Retry", "Drop"]
-    # section 3: one line; z1 (epic closed) and z2 (finished in another campaign) are gone, z3 and z4 remain
-    assert texts[3] == "2 epics stopped in earlier campaigns. /parked to review them"
-    assert texts[4].startswith("1 other open gate not tied to this campaign")      # g-old; g-other is another project
-    assert len(texts) == 5
-    blob = "\n".join(texts)
+    assert len(ms) == 1                                            # one message; nothing else until asked
+    menu = ms[0]["text"]
+    assert [a["label"] for a in ms[0]["actions"]] == [
+        "1. Approve the plan for E3: Round runner", "2. A0.2: Judge drift", "3. A0.3: Cost model"]
+    assert menu.index("Needs you now") < menu.index("Stopped in this campaign") < menu.index("stopped in earlier campaigns")
+    assert "2 epics stopped in earlier campaigns. /parked to review them" in menu
+    assert "1 other open gate not tied to this campaign" in menu   # g-old; g-other is another project
+    seen = [ms[0]]
+    for a, labels in zip(ms[0]["actions"], (["Approve", "Revise", "View"], ["Answer", "Accept defaults", "Drop"], ["Retry", "Drop"])):
+        n = len((tmp_path / "out.jsonl").read_text().splitlines())
+        b.handle(Reply("action", a["id"], "42", ms[0]["ref"]))
+        got = [json.loads(l) for l in (tmp_path / "out.jsonl").read_text().splitlines()[n:]]
+        assert len(got) == 1 and [x["label"] for x in got[0]["actions"]] == labels
+        seen.append(got[0])
+    assert "It delivers: The plan for the round runner" in seen[1]["text"] and "br close g-plan" in seen[1]["text"]
+    assert "should the judge use the held-out set or the dev set?" in seen[2]["text"]
+    assert "review loop exhausted after 2 revisions" in seen[3]["text"]
+    blob = "\n".join(m["text"] for m in seen)
     assert "g-other" not in blob and "pl-z1" not in blob and "Closed long ago" not in blob and "Finished later" not in blob
     # ids only inside copy-paste commands
     assert not re.search(r"pl-\w+", re.sub(r"`[^`]*`", "", blob))
@@ -157,7 +159,8 @@ def test_nothing_needs_you_says_what_the_campaign_is_doing(tmp_path):
     store.save_state(tmp_path / "campaigns" / "c-20251220-1", st)
     _, say = bridge(tmp_path, br)
     ms = say("/todo")
-    assert ms[0]["text"].startswith("Nothing needs you. The campaign is ") and ms[0]["text"].endswith(".")
+    assert ms[0]["text"].startswith("Nothing needs you. The campaign is ") and ms[0]["text"].split("\n\n")[0].endswith(".")
+    assert len(ms) == 1
     assert "Stopped in this campaign" not in "".join(m["text"] for m in ms)
 
 
@@ -167,7 +170,9 @@ def test_answer_button_comments_on_the_task_and_redispatches(tmp_path):
     b, say = bridge(tmp_path, br)
     b.run = lambda cmd: runs.append(cmd)
     runs = []
-    ms = say("/todo")
+    menu = say("/todo")[0]
+    b.handle(Reply("action", menu["actions"][1]["id"], "42", menu["ref"]))
+    ms = [None, json.loads((tmp_path / "out.jsonl").read_text().splitlines()[-1])]
     ans = next(a for a in ms[1]["actions"] if a["label"] == "Answer")
     b.handle(Reply("action", ans["id"], "42", ms[1]["ref"]))
     prompt = json.loads(Path(tmp_path / "out.jsonl").read_text().splitlines()[-1])

@@ -14,12 +14,14 @@ from typing import Any, Callable
 
 from campaign import guide, store as cstore
 from . import describe, view
-from .base import Action, Channel, Reply
+from .base import Action, Channel, Reply, clip
 
 log = logging.getLogger("channels.bridge")
 MAX_CB = 64
 ACCEPT_DEFAULTS = "OWNER ANSWER: accept the proposed defaults as listed"
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+NODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._#-]*$")   # campaign node ids carry a stage: <epic>#charter
+PAGE = 8
 HELP = ("/todo - what needs you in the current campaign, with steps and buttons\n"
         "/parked - epics stopped in earlier campaigns that are still open\n"
         "/gates - list open gates assigned to you (with buttons)\n"
@@ -258,12 +260,19 @@ class Bridge:
 
     def _stale(self, r: Reply) -> None:
         self.ch.ack(r, "gate changed")
-        self.ch.send("This gate changed, see the new message.", ref=r.ref)
+        self.ch.send("This gate changed, see the new message. Nothing was recorded.", ref=r.ref)
+
+    def _rejected(self, r: Reply) -> None:
+        self.ch.ack(r, "nothing recorded")
+        self.ch.send("Nothing was recorded: this item changed or is no longer waiting since that message was sent. "
+                     "Send /todo for the current list.", ref=r.ref)
 
     def _action(self, r: Reply) -> None:
+        if t := re.fullmatch(r"t:([ip]):([0-9a-f]+)", r.payload):
+            return self._menu_action(r, *t.groups())
         m = re.fullmatch(r"g:(.+):([A-Za-z]+):([0-9a-f]{8})", r.payload)
         if not m:
-            self.ch.ack(r, "unknown action")
+            self.ch.ack(r, "unknown action, nothing recorded")
             return
         gid, verb, h = m.groups()
         if verb == "view":
@@ -407,8 +416,8 @@ class Bridge:
 
     def _item_action(self, r: Reply, ref: str, verb: str, h: str) -> None:
         root = self._root()
-        if verb not in "ASspSutRDWK" or not ID_RE.match(ref) or self._item_hash(root, ref, verb) != h:
-            return self._stale(r)
+        if verb not in "ASspSutRDWK" or not NODE_RE.match(ref) or self._item_hash(root, ref, verb) != h:
+            return self._rejected(r)
         if verb in ("R", "D", "W", "K"):
             return self._park_action(r, ref, verb)
         if not self.run and verb in "AuS":
@@ -445,10 +454,10 @@ class Bridge:
 
     def _stopped(self, ref: str) -> tuple[str, str, str] | None:
         """(epic, task, kind) of a stopped campaign item, from the campaign's state."""
-        for cid in cstore.list_ids(self._root()):
-            cdir = self._root() / cid
-            rec = cstore.load_state(cdir)["items"].get(ref)
-            if rec and rec.get("status") in ("parked", "failed"):
+        found = guide.resolve_ref(self._root(), ref)
+        if found:
+            cdir, rec = self._root() / found[0], found[1]
+            if rec.get("status") in ("parked", "failed"):
                 it = next((i for i in cstore.load_campaign(cdir)["items"] if cstore.nid(i) == ref), None)
                 task = next((a[5:] for a in rec.get("artifacts") or [] if a.startswith("task:")), "")
                 return (it["epic"] if it else ref), task, rec.get("kind") or "other"
@@ -458,7 +467,7 @@ class Bridge:
         """Retry / Drop / Answer on a stopped item: the running campaign sees the owner's marker and resumes it."""
         found = self._stopped(ref)
         if not found:
-            return self._stale(r)
+            return self._rejected(r)
         epic, task, kind = found
         if verb in "RD":
             word = "retry" if verb == "R" else "drop"
@@ -468,7 +477,7 @@ class Bridge:
                                 f" (if it already ended, `campaign run <id>` continues it).")
             return
         if kind != "question" or not task:
-            return self._stale(r)
+            return self._rejected(r)
         if verb == "K":
             self.ch.ack(r, "accepting defaults")
             return self._answer(r, {"answer": task, "item": ref, "epic": epic}, ACCEPT_DEFAULTS)
@@ -500,45 +509,82 @@ class Bridge:
         return guide.build_todo(self._root(), self.meta, self.br, self.gh, self.owner, list(self.initiatives),
                                 self._retry_parked(), gate_ok=lambda g: in_scope(g, self.initiatives))
 
-    def _send_question(self, n: int, it: guide.Item, head: str = "") -> None:
+    def _send_question(self, n: int, it: guide.Item) -> None:
         """A question in full as its own message(s), split on line breaks; the buttons go on the last one."""
-        chunks = view.split_lines(f"{head}{n}. {it.title}\n\n{it.extra['question']}")
+        chunks = view.split_lines(f"{n}. {it.title}\n\n{it.extra['question']}")
         acts = self.item_actions(it) or None
         for i, c in enumerate(chunks):
             self.ch.send(c, acts if i == len(chunks) - 1 else None)
 
-    def _send_item(self, n: int, it: guide.Item, head: str = "") -> None:
+    def _send_item(self, n: int, it: guide.Item) -> None:
         if it.kind == "parked" and it.extra.get("question"):
-            return self._send_question(n, it, head)
+            return self._send_question(n, it)
         if it.kind == "gate":
             g = self._get(it.ref) or {"id": it.ref, "title": it.title}
             text, acts = self._gate_ui(g, it, gate_hash(g))
-            ref = self.ch.send(f"{head}{n}. {text}", acts)
+            ref = self.ch.send(f"{n}. {text}", acts)
             self.state["refs"][ref] = it.ref
             return
         if it.kind == "parked":
-            text = f"{head}{n}. {it.title}"
+            text = f"{n}. {it.title}"
         else:
-            text = f"{head}{n}. {it.title}\n" + guide.render_item(it, steps_only=True)
+            text = f"{n}. {it.title}\n" + guide.render_item(it, steps_only=True)
         self.ch.send(text, self.item_actions(it) or None)
 
-    def todo(self) -> int:
-        """Campaign-first: what needs you now, what stopped in this campaign, one line about earlier ones."""
-        t = self._todo_data()
-        if t.needs:
-            for n, it in enumerate(t.needs, 1):
-                self._send_item(n, it, "Needs you now\n\n" if n == 1 else "")
-        else:
+    @staticmethod
+    def _item_key(it: guide.Item) -> str:
+        return hashlib.sha256(f"{it.kind}|{it.ref}".encode()).hexdigest()[:12]
+
+    def _menu(self, t: guide.Todo, page: int = 0) -> tuple[str, list[Action]]:
+        """The one /todo message: titles and a button each, PAGE per page."""
+        items = [("Needs you now", i) for i in t.needs] + [("Stopped in this campaign", i) for i in t.stopped]
+        tail = ([guide.old_line(t)] if t.old else []) + (
+            [f"{t.other_gates} other open gate{'s' if t.other_gates != 1 else ''} not tied to this campaign. /gates to see them"]
+            if t.other_gates else [])
+        acts: list[Action] = []
+        if not items:
             running = next((c["id"] for c, st in guide.current_campaigns(self._root(), self.br, list(self.initiatives))
                             if st.get("status") in ("running", "waiting")), None)
-            acts = self.item_actions(guide.Item("running", running, "", [])) if running else []
-            self.ch.send(f"Nothing needs you. {guide.doing_line(self._root(), self.br, list(self.initiatives))}", acts or None)
-        for n, it in enumerate(t.stopped, 1):
-            self._send_item(n, it, "Stopped in this campaign\n\n" if n == 1 else "")
-        if t.old:
-            self.ch.send(guide.old_line(t))
-        if t.other_gates:
-            self.ch.send(f"{t.other_gates} other open gate{'s' if t.other_gates != 1 else ''} not tied to this campaign. /gates to see them")
+            if running:
+                acts = self.item_actions(guide.Item("running", running, "", []))
+            head = f"Nothing needs you. {guide.doing_line(self._root(), self.br, list(self.initiatives))}"
+            return "\n\n".join([head, *tail]), acts
+        pages = (len(items) + PAGE - 1) // PAGE
+        page = max(0, min(page, pages - 1))
+        lines = [f"To do: {len(items)}. Tap one to see it." + (f" Page {page + 1} of {pages}." if pages > 1 else "")]
+        section = None
+        for n, (sec, it) in enumerate(items[page * PAGE:(page + 1) * PAGE], page * PAGE + 1):
+            if sec != section:
+                lines.append(f"\n{sec}")
+                section = sec
+            lines.append(f"{n}. {clip(it.title, 200)}")
+            acts.append(Action(f"t:i:{self._item_key(it)}", clip(f"{n}. {it.extra.get('label') or it.title}", 60), wide=True))
+        if page:
+            acts.append(Action(f"t:p:{page - 1}", "‹ Previous"))
+        if page < pages - 1:
+            acts.append(Action(f"t:p:{page + 1}", "Next ›"))
+        return "\n".join(lines) + ("\n\n" + "\n".join(tail) if tail else ""), acts
+
+    def _menu_action(self, r: Reply, what: str, arg: str) -> None:
+        t = self._todo_data()
+        if what == "p":
+            if not arg.isdigit():
+                return self._rejected(r)
+            self.ch.ack(r)
+            text, acts = self._menu(t, int(arg))
+            self.ch.edit(r.ref, text, acts)
+            return
+        for n, it in enumerate(t.needs + t.stopped, 1):
+            if self._item_key(it) == arg:
+                self.ch.ack(r)
+                return self._send_item(n, it)
+        self._rejected(r)
+
+    def todo(self) -> int:
+        """One message listing what needs you and what stopped; each item is sent only when its button is pressed."""
+        t = self._todo_data()
+        text, acts = self._menu(t)
+        self.ch.send(text, acts or None)
         return len(t.needs) + len(t.stopped)
 
     def parked(self) -> int:
@@ -558,7 +604,7 @@ class Bridge:
             g = self._get(p["gate"])
             if not g or g.get("status") != "open" or gate_hash(g) != p["hash"]:
                 del self.state["prompts"][r.ref]
-                self.ch.send("This gate changed, see the new message.", ref=r.ref)
+                self.ch.send("This gate changed, see the new message. Nothing was recorded.", ref=r.ref)
                 return
             self.br("close", p["gate"], "--reason", f"revise: {t}", json=False)
             del self.state["prompts"][r.ref]
