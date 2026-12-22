@@ -73,3 +73,11 @@ Default injectables: `br` shells out to `br --json` in `meta_repo`; `dispatch` r
 
 ## Tests
 `python3 -m pytest tests/campaign` (needs pytest; fakes in `tests/campaign/fakes.py`).
+
+## Base branch and feature mode
+
+An epic's ```` ```campaign ```` block may set `base: <branch>`: `dispatch.sh` cuts `epic/<id>` from it instead of
+main. Adding `mode: feature` (the base must not be main/master, and must exist locally) makes the integrator merge
+`epic/<id>` into the base, with no PR and no gate. The handler then returns `done` with artifacts
+`["branch:epic/<id>", "base:<branch>"]`, after checking with `git merge-base` that the merge happened; if it did
+not, the epic is parked (kind `review`). An invalid setting parks the epic before any dispatch.

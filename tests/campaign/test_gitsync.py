@@ -132,4 +132,4 @@ def test_dispatch_cuts_epic_branch_from_fresh_origin_even_when_main_is_dirty(tmp
 
 def test_dispatch_sh_uses_sync_and_start_ref():
     src = (Path(__file__).resolve().parents[2] / "heliograph/skills/dispatch/dispatch.sh").read_text()
-    assert "gitsync" in src and "--start-ref" in src and 'branch "$EPIC_BRANCH" "$START_REF"' in src
+    assert "gitsync" in src and "--start-ref" in src and 'branch --no-track "$EPIC_BRANCH" "$START_REF"' in src

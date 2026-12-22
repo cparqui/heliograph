@@ -7,6 +7,9 @@ still moving).
 
 ## [Unreleased]
 
+- campaign/dispatch: an epic's `campaign` block can name a `base:` branch its epic branch is cut from (default main),
+  and `mode: feature`: the integrator merges into that branch with no PR and no gate, and the build handler counts the
+  epic done once the merge is verified.
 - usage: one budget for every run on the machine. A shared ledger (`~/.heliograph/usage/ledger.json`) holds the
   latest reading, the weekly baseline and a **lease** per live run; before a worker dispatch or an experiment
   Claude call the gate grants the run a share of the remaining 5-hour room as its `--max-budget-usd`, so

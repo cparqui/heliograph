@@ -77,7 +77,7 @@ A sidecar metadata JSON is written alongside the log at `.claude/dispatch-logs/<
 | d | Role granted to identity (in `.claude/agents/<name>/roles.yaml`) | Error |
 | e | Hindsight bank exists (REST `GET /v1/default/banks/<bank_id>`) | Error: re-run `/birth <name>` |
 | f | Role yaml exists at `.claude/roles/<role>.yaml` | Error |
-| g | Epic branch exists in target repo | If `ACTION=start`: create from `main`. Else: error |
+| g | Epic branch exists in target repo | If `ACTION=start`: create from the epic's `base:` (campaign block), else `main`. Else: error |
 | h | Worktree path collision with a different task | Error: clean up first |
 | i | (For `ACTION=revise`) integrator comment present | Warn only — proceeds |
 
