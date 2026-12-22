@@ -226,7 +226,7 @@ class _Plan(_Build):
             self.br("update", t["id"], "--status", "in_progress", *(["--actor", self.pm] if self.pm else []), json=False)
             t = self.reload_task(t["id"])
         if t["status"] not in READY:
-            if not (t["status"] == "in_progress" and self.task_live(t["id"])):   # else our earlier worker still runs
+            if not (t["status"] in ("in_progress", "blocked") and self.task_live(t["id"])):   # else our earlier worker still runs
                 self.do_dispatch(t, action or ("start" if t["status"] == "open" else "resume"))
             self.wait_for(t["id"], READY)
         return self.file_gate()
