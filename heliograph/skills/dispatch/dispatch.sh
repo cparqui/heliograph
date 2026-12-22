@@ -357,6 +357,21 @@ INITIATIVE="$(echo "$EPIC_JSON" | json_label_value initiative)"
 [[ -n "$INITIATIVE" ]] \
   || die "epic $EPIC_ID has no 'initiative:<slug>' label"
 
+# Per-epic base ref and feature mode: `base:` / `mode: feature` in the epic's ```campaign block.
+BRANCHING="$(echo "$EPIC_JSON" | PYTHONPATH="$SCRIPT_DIR/../../lib" python3 -c '
+import json, sys
+from campaign.epic import branching
+d = json.load(sys.stdin)
+if isinstance(d, list):
+    d = d[0] if d else {}
+try:
+    base, feature = branching(d.get("description"))
+except ValueError as exc:
+    sys.exit(f"dispatch.sh: {exc}")
+print(base or "", "feature" if feature else "")
+')" || die "epic $EPIC_ID has an invalid base/mode setting"
+read -r BASE_BRANCH EPIC_MODE <<<"$BRANCHING" || true
+
 # ---------------------------------------------------------------------------
 # Determine ACTION.
 # - explicit override wins
@@ -411,7 +426,7 @@ fi
 
 # ---------------------------------------------------------------------------
 # Validation #g: Epic branch exists in target repo.
-# For ACTION=start: create from 'main' if missing. For other ACTIONs: error.
+# For ACTION=start: create if missing, from the epic's base branch or else 'main'. For other ACTIONs: error.
 # ---------------------------------------------------------------------------
 EPIC_BRANCH="epic/$EPIC_ID"
 if ! git -C "$INNER_REPO_PATH" show-ref --verify --quiet "refs/heads/$EPIC_BRANCH"; then
@@ -430,11 +445,27 @@ if ! git -C "$INNER_REPO_PATH" show-ref --verify --quiet "refs/heads/$EPIC_BRANC
       fi
       [[ -n "$FRESH_REF" ]] && START_REF="$FRESH_REF"
     fi
+    if [[ -n "$BASE_BRANCH" ]]; then
+      # A declared base is never substituted: missing means stop, not fall back to main. Prefer origin's copy
+      # only when it is strictly ahead (the integrator merges into the local branch, which may be unpushed).
+      LOCAL_BASE="refs/heads/$BASE_BRANCH"
+      REMOTE_BASE="refs/remotes/origin/$BASE_BRANCH"
+      if git -C "$INNER_REPO_PATH" show-ref --verify --quiet "$LOCAL_BASE"; then
+        START_REF="$BASE_BRANCH"
+        if git -C "$INNER_REPO_PATH" merge-base --is-ancestor "$LOCAL_BASE" "$REMOTE_BASE" 2>/dev/null; then
+          START_REF="origin/$BASE_BRANCH"
+        fi
+      elif [[ "$EPIC_MODE" != feature ]] && git -C "$INNER_REPO_PATH" show-ref --verify --quiet "$REMOTE_BASE"; then
+        START_REF="origin/$BASE_BRANCH"
+      else
+        die "base branch $BASE_BRANCH of epic $EPIC_ID does not exist in $TASK_REPO_SLUG — create it first"
+      fi
+    fi
     if [[ "$DRY_RUN" == 1 ]]; then
       info "(dry-run) would create epic branch $EPIC_BRANCH off $START_REF in $TASK_REPO_SLUG"
     else
       info "creating epic branch $EPIC_BRANCH off $START_REF in $TASK_REPO_SLUG"
-      git -C "$INNER_REPO_PATH" branch "$EPIC_BRANCH" "$START_REF" \
+      git -C "$INNER_REPO_PATH" branch --no-track "$EPIC_BRANCH" "$START_REF" \
         || die "failed to create epic branch $EPIC_BRANCH (does '$START_REF' exist in $TASK_REPO_SLUG?)"
       info "epic branch $EPIC_BRANCH started from $(git -C "$INNER_REPO_PATH" rev-parse --short "$EPIC_BRANCH") ($START_REF)"
     fi
@@ -703,6 +734,38 @@ LOG_DIR="$META_REPO/.claude/dispatch-logs"
 LOG_PATH="$LOG_DIR/${DISPATCH_ID}-${WORKER}-${TASK_ID}.log"
 
 # ---------------------------------------------------------------------------
+# Base branch / feature mode additions to the envelope (all empty by default).
+# ---------------------------------------------------------------------------
+BASE_HEADER=""
+BASE_SECTION=""
+if [[ -n "$BASE_BRANCH" ]]; then
+  BASE_HEADER=$'\n'"BASE_BRANCH: $BASE_BRANCH"
+fi
+if [[ "$EPIC_MODE" == feature ]]; then
+  BASE_HEADER="$BASE_HEADER"$'\n'"MODE: feature"
+  BASE_SECTION="## Feature mode (overrides the role directives and reminders above)
+
+This epic is one round of a feature. \`$EPIC_BRANCH\` was cut from \`$BASE_BRANCH\` and goes back into it.
+Do NOT open a pull request. Do NOT file \`gate:build-to-deploy\` or any other merge gate. Never merge into main."
+  if [[ "$ROLE" == integrator ]]; then
+    BASE_SECTION="$BASE_SECTION
+
+Once the task branches are reviewed, tested and merged into \`$EPIC_BRANCH\`, merge it into the feature branch:
+
+1. \`git -C $INNER_REPO_PATH worktree add $META_REPO/.worktrees/$TASK_REPO_SLUG/$EPIC_ID-merge $BASE_BRANCH\`
+2. In that worktree: \`git merge --no-ff $EPIC_BRANCH\`, then run the tests.
+3. Remove that worktree. Keep \`$EPIC_BRANCH\`: the campaign checks that it is merged. No push is needed.
+
+If the merge cannot be done, comment why on your task and set it to blocked."
+  fi
+  BASE_SECTION="$BASE_SECTION"$'\n\n'
+elif [[ -n "$BASE_BRANCH" && "$ROLE" == integrator ]]; then
+  BASE_SECTION="## Base branch
+
+\`$EPIC_BRANCH\` was cut from \`$BASE_BRANCH\`: open its pull request against \`$BASE_BRANCH\`, not main."$'\n\n'
+fi
+
+# ---------------------------------------------------------------------------
 # Compose envelope.
 # ---------------------------------------------------------------------------
 ENVELOPE=$(cat <<ENVELOPE_EOF
@@ -715,7 +778,7 @@ INITIATIVE: $INITIATIVE
 REPO_SLUG: $TASK_REPO_SLUG
 WORKTREE: $WORKTREE
 TASK_BRANCH: $TASK_BRANCH
-EPIC_BRANCH: $EPIC_BRANCH
+EPIC_BRANCH: $EPIC_BRANCH${BASE_HEADER}
 ACTION: $ACTION
 DISPATCH_ID: $DISPATCH_ID
 ---
@@ -765,7 +828,7 @@ $DIRECTIVES_MD
 ## Role-specific reminders
 
 ${REMINDERS_MD}
----
+${BASE_SECTION}---
 
 Begin by \`cd\`-ing to your worktree and reading any references you need. When you finish, transition the task status as described above.
 ENVELOPE_EOF

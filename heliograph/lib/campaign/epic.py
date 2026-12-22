@@ -25,6 +25,32 @@ def parse_block(description: str | None) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def branching(description: str | None) -> tuple[str | None, bool]:
+    """(base branch, feature mode) from the ```campaign block's `base:` and `mode: feature`.
+
+    `base` is what dispatch.sh cuts `epic/<id>` from (None: the default, main). In feature mode the integrator
+    merges `epic/<id>` into `base` with no PR and no gate, so `base` must not be the main line.
+    Raises ValueError on a setting that cannot be honoured; an unparsable block that sets neither is ignored."""
+    try:
+        block = parse_block(description)
+    except yaml.YAMLError as exc:
+        m = _BLOCK.search(description or "")
+        if m and re.search(r"(^|[{,])\s*(base|mode)\s*:", m.group(1), re.M):
+            raise ValueError(f"unparsable campaign block: {exc}") from exc
+        return None, False
+    base, mode = block.get("base"), block.get("mode")
+    if base is not None and (not isinstance(base, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]*", base)
+                             or base.startswith(("refs/", "origin/")) or base == "HEAD"):
+        raise ValueError(f"campaign `base:` must be a plain branch name, got {base!r}")
+    if mode is None:
+        return base, False
+    if mode != "feature":
+        raise ValueError(f"unknown campaign `mode: {mode}` (only `feature`)")
+    if base is None or base in ("main", "master"):
+        raise ValueError("campaign `mode: feature` needs a `base:` feature branch other than main/master")
+    return base, True
+
+
 def work_of(cost: dict | None, weights: dict) -> tuple[float, bool]:
     """Weighted work estimate and whether it came from a real estimate."""
     if not cost:
