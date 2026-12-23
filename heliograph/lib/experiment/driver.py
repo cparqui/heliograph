@@ -24,6 +24,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -95,6 +96,16 @@ def halt_kind(reason: str | None) -> str:
 
 
 TERMINAL_KINDS = {"success", "plateau", "max_rounds"}
+
+
+def error_line(log: Path, limit: int = 200) -> str:
+    """The last line of a log that says what went wrong, else its last line."""
+    try:
+        lines = [l.strip() for l in log.read_text(errors="replace")[-20000:].splitlines() if l.strip()]
+    except OSError:
+        return ""
+    hits = [l for l in lines if re.search(r"(?i)error\b|error:|exception|fatal|failed|refused|not found|no such|not supported", l)]
+    return (hits or lines or [""])[-1][:limit]
 
 
 # --- Thresholds -----------------------------------------------------------------------------
@@ -564,6 +575,45 @@ class Driver:
             st["round"] += 1
         self.commit(f"round {st['round']} {step}")
 
+    def keep_log(self, log: Path) -> Path:
+        """Copy a failed step's log into the git dir: no branch switch or `git add` of the series folder can move it."""
+        common = git(self.s.lab_root, "rev-parse", "--git-common-dir", check=True).stdout.strip()
+        kept = (self.s.lab_root / common).resolve() / "heliograph-logs" / self.s.name
+        kept.mkdir(parents=True, exist_ok=True)
+        dest = kept / f"round-{log.parent.name}-{time.strftime('%Y%m%dT%H%M%S')}-{log.name}"
+        shutil.copyfile(log, dest)
+        return dest
+
+    def logged(self, name: str, cmd: list[str], log: Path, timeout: int) -> None:
+        """Run a round command into `log`; on failure raise with the error line first, then the kept log's path."""
+        why = None
+        with log.open("w") as out:
+            try:
+                rc = subprocess.run(cmd, cwd=self.s.lab_root, stdout=out, stderr=subprocess.STDOUT, timeout=timeout).returncode
+                why = f"exit code {rc}" if rc else None
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                why = str(exc)
+                out.write(f"\nerror: {why}\n")
+        if why:
+            out_line = error_line(log) or why
+            raise RuntimeError(f"{name} failed: {out_line} (log: {self.keep_log(log)})")
+
+    def preflight(self) -> None:
+        """Run the charter's optional `preflight` command (imports, server support) before a round is spent."""
+        cmd = self.goals().get("preflight")
+        if not cmd:
+            return
+        try:
+            p = subprocess.run(cmd, shell=True, cwd=self.s.lab_root, capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired as exc:
+            raise Refused("preflight failed: no answer within 120s") from exc
+        if p.returncode:
+            log = self.s.dir / "preflight.log"
+            log.write_text(p.stdout + p.stderr)
+            line = error_line(log) or f"exit code {p.returncode}"
+            log.unlink()
+            raise Refused(f"preflight failed: {line}")
+
     def evaluate_other_models(self, g: dict, cmd: list[str], rd: Path, timeout: int, scorer: str, out_name: str) -> None:
         """Report-only: run the round's command for each `also_evaluate` model and score it with the same scorer.
 
@@ -592,11 +642,8 @@ class Driver:
         if g.get("tuning_model"):  # the model being tuned is fixed by the owner, whatever the planner wrote
             spec["run_cmd"] = set_flag(spec["run_cmd"], "--model", g["tuning_model"])
         timeout = spec.get("timeout_s", 7200)
-        root = self.s.lab_root
         for name, cmd in (("run", spec["run_cmd"]), ("score", g["scorer"]["tune_cmd"].format(round_dir=rd).split())):
-            with (rd / f"{name}.log").open("w") as log:
-                if subprocess.run(cmd, cwd=root, stdout=log, stderr=subprocess.STDOUT, timeout=timeout).returncode:
-                    raise RuntimeError(f"{name} failed; see {rd / (name + '.log')}")
+            self.logged(name, cmd, rd / f"{name}.log", timeout)
         metrics = json.loads((rd / "metrics.json").read_text())
         self.evaluate_other_models(g, spec["run_cmd"], rd, timeout, g["scorer"]["tune_cmd"], "metrics_by_model.json")
         short = sum(threshold_gap(k, t, metrics) for k, t in g["thresholds"].items())
@@ -604,9 +651,7 @@ class Driver:
         if short == 0:
             hold = g["scorer"]["holdout_cmd"]
             if hold:
-                with (rd / "holdout.log").open("w") as log:
-                    subprocess.run(hold.format(round_dir=rd).split(), cwd=root, stdout=log, stderr=subprocess.STDOUT,
-                                   check=True)
+                self.logged("holdout", hold.format(round_dir=rd).split(), rd / "holdout.log", timeout)
                 hm = json.loads((rd / "metrics_holdout.json").read_text())
                 self.evaluate_other_models(g, spec["run_cmd"], rd, timeout, hold, "metrics_holdout_by_model.json")
                 margin = g.get("holdout_margin", 0.0)
@@ -625,6 +670,7 @@ class Driver:
     def run_loop(self) -> dict:
         """Run until a halt; returns the `halted` record ({"reason", "at"}). Raises Refused if it will not start."""
         self.check_goals()  # before any state change, usage probe or Claude call
+        self.preflight()
         st = self.s.load_state()
         st["halted"] = None
         saved = {k: v for k, v in st["protected"].items() if "__pycache__" not in k}  # older state files hashed .pyc
