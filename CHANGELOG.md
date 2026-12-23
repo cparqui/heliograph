@@ -7,6 +7,8 @@ still moving).
 
 ## [Unreleased]
 
+- experiment: keys omitted from a series' `goals.yaml` (such as `usage`) now get defaults (`thresholds` is still required), and new
+  `exp/<series>` branches start from the lab's default branch instead of whatever is checked out.
 - campaign: `kind:feature` epics are pulled and routed to a new handler. So far it covers the charter step: the
   researcher drafts `features/<epic>/charter.yaml` and `protected/`, `gate:charter` approves their hashes and each
   repo's sandbox config, and `feature/<epic>` is created. Build and QA rounds are not implemented yet.
