@@ -37,7 +37,9 @@ import yaml
 LIB = Path(__file__).resolve().parents[1]
 if str(LIB) not in sys.path:  # pragma: no cover - import convenience
     sys.path.insert(0, str(LIB))
+from gitsync import default_branch  # noqa: E402
 from ledger import default_ledger  # noqa: E402
+from usage import DEFAULTS as USAGE_DEFAULTS  # noqa: E402
 from usage import (WINDOW_S, UsageGate, UsageHalt, UsageInterrupted,  # noqa: E402,F401
                    five_hour_ceiling, resume_at)
 
@@ -51,6 +53,15 @@ TOOLS = "Read,Grep,Glob,Edit,Write,Bash(python3 -I:*),Bash(uv run:*),Bash(git di
 CLAUDE_STEPS = {"baseline", "plan", "implement"}  # "run" uses local models only
 NEXT = {"baseline": "plan", "plan": "implement", "implement": "run", "run": "plan"}
 COMMIT_PATHS = ("docs", "workflows", "lab", "tests")
+# What a charter may leave out of goals.yaml. `thresholds` has no default: an empty one would mean instant success.
+GOAL_DEFAULTS = {
+    "usage": USAGE_DEFAULTS,
+    "models": {"analyze": "opus", "plan": "opus", "implement": "sonnet"},
+    "scorer": {"tune_cmd": "", "holdout_cmd": ""},
+    "plateau": {"rounds": sys.maxsize, "min_gain": 0.0},  # off
+    "max_rounds": 10,
+    "max_consecutive_failures": 2,
+}
 
 
 class Halt(Exception):
@@ -152,8 +163,13 @@ class Series:
     def runs(self) -> Path:
         return self.lab_root / RUNS_REL
 
+    def goals_on_branch(self) -> str | None:
+        """goals.yaml as committed on the series branch, for when another branch is checked out."""
+        p = git(self.lab_root, "show", f"refs/heads/{self.branch}:{self.goals_file.relative_to(self.lab_root).as_posix()}")
+        return p.stdout if p.returncode == 0 else None
+
     def require_charter(self) -> None:
-        if not self.goals_file.exists():
+        if not self.goals_file.exists() and self.goals_on_branch() is None:
             raise Refused(f"no such series: {self.dir} (needs a goals.yaml)")
 
     def first_step(self) -> str:
@@ -202,8 +218,18 @@ def current_branch(root: Path) -> str | None:
     return p.stdout.strip() or None if p.returncode == 0 else None
 
 
-def ensure_branch(s: Series) -> str:
-    """Make the lab repo's HEAD the series branch (creating it if missing). Refuse on main/master."""
+def base_ref(root: Path) -> str | None:
+    """The ref new series branches start from: the lab's default branch, local if there is one."""
+    name = default_branch(root)
+    refs = [f"refs/heads/{name}", f"refs/remotes/origin/{name}"] if name else [f"refs/heads/{b}" for b in PROTECTED_BRANCHES]
+    return next((r for r in refs if git(root, "rev-parse", "--verify", "--quiet", r).returncode == 0), None)
+
+
+def ensure_branch(s: Series, *, carry: bool = True) -> str:
+    """Make the lab repo's HEAD the series branch. Refuse on main/master.
+
+    A missing branch is created from the base branch, so it holds no other series' commits. With `carry`, a series
+    directory committed on the current branch but absent from the base is committed onto the new branch."""
     if git(s.lab_root, "rev-parse", "--git-dir").returncode != 0:
         raise Refused(f"lab root {s.lab_root} is not a git repository")
     cur = current_branch(s.lab_root)
@@ -214,9 +240,21 @@ def ensure_branch(s: Series) -> str:
     if cur == s.branch:
         return s.branch
     exists = git(s.lab_root, "show-ref", "--verify", "--quiet", f"refs/heads/{s.branch}").returncode == 0
-    p = git(s.lab_root, "checkout", "-q", s.branch) if exists else git(s.lab_root, "checkout", "-q", "-b", s.branch)
+    base = None if exists else base_ref(s.lab_root)
+    rel = s.dir.relative_to(s.lab_root).as_posix()
+    prev = git(s.lab_root, "rev-parse", "--verify", "--quiet", "HEAD").stdout.strip()
+    bring = bool(carry and base and prev and git(s.lab_root, "ls-tree", prev, "--", rel).stdout
+                 and not git(s.lab_root, "ls-tree", base, "--", rel).stdout)
+    args = [s.branch] if exists else ["--no-track", "-b", s.branch, *([base] if base else [])]
+    p = git(s.lab_root, "checkout", "-q", *args)
     if p.returncode != 0:
         raise Refused(f"cannot switch lab repo to {s.branch}: {p.stderr.strip()[:300]}")
+    if bring:
+        for step in (["checkout", "-q", prev, "--", rel],
+                     ["commit", "-q", "-m", f"workflow: bring series {s.name} into {s.branch}", "--", rel]):
+            p = git(s.lab_root, *step)
+            if p.returncode != 0:
+                raise Refused(f"could not bring series {s.name} into {s.branch}: {p.stderr.strip()[:300]}")
     return s.branch
 
 
@@ -237,11 +275,11 @@ def apply_charter(s: Series, sha: str) -> bool:
                 or bool(git(lab, "log", "-1", "--format=%H", "-F", f"--grep={mark}", s.branch, "--").stdout.strip()))
 
     if done():
-        ensure_branch(s)
+        ensure_branch(s, carry=False)
         return False
     if git(lab, "status", "--porcelain", "--untracked-files=no").stdout.strip():
         raise Refused(f"lab repo {lab} has uncommitted changes, so the approved charter was not brought in; commit them and retry")
-    ensure_branch(s)
+    ensure_branch(s, carry=False)
     theirs, ours = tree(sha), tree("HEAD")
     if not theirs:
         raise Refused(f"approved commit {sha[:12]} has no files under {rel}/")
@@ -328,7 +366,14 @@ class Driver:
 
     # -- config ----------------------------------------------------------------------------
     def goals(self) -> dict:
-        return yaml.safe_load(self.s.goals_file.read_text())
+        f = self.s.goals_file
+        g = yaml.safe_load(f.read_text() if f.exists() else self.s.goals_on_branch() or "") or {}
+        for key, default in GOAL_DEFAULTS.items():
+            if isinstance(default, dict):
+                g[key] = {**default, **(g.get(key) or {})}
+            elif g.get(key) is None:
+                g[key] = default
+        return g
 
     # -- Claude calls and usage --------------------------------------------------------------
     def claude(self, st: dict, prompt: str, model: str, label: str) -> str:
@@ -662,6 +707,7 @@ def run_series(s: Series) -> dict:
     """Start or resume the series; blocks until it halts. Returns the halted record."""
     s.require_charter()
     ensure_branch(s)
+    s.require_charter()  # the branch just checked out must hold it
     lock = acquire_lock(s)
     try:
         s.pause.unlink(missing_ok=True)
