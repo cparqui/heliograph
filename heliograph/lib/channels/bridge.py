@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from campaign import guide, store as cstore
+from campaign import config as cconfig
 from . import describe, view
 from .base import Action, Channel, Reply, clip
 
@@ -537,7 +538,8 @@ class Bridge:
 
     def _menu(self, t: guide.Todo, page: int = 0) -> tuple[str, list[Action]]:
         """The one /todo message: titles and a button each, PAGE per page."""
-        items = [("Needs you now", i) for i in t.needs] + [("Stopped in this campaign", i) for i in t.stopped]
+        items = [("Needs you now", i) for i in t.needs] + \
+            [("Stopped on a bug" if i.extra.get("bug") else "Stopped in this campaign", i) for i in t.stopped]
         tail = ([guide.old_line(t)] if t.old else []) + (
             [f"{t.other_gates} other open gate{'s' if t.other_gates != 1 else ''} not tied to this campaign. /gates to see them"]
             if t.other_gates else [])
@@ -548,7 +550,7 @@ class Bridge:
             if running:
                 acts = self.item_actions(guide.Item("running", running, "", []))
             head = f"Nothing needs you. {guide.doing_line(self._root(), self.br, list(self.initiatives))}"
-            return "\n\n".join([head, *tail]), acts
+            return "\n\n".join([head.strip(), *t.live, *tail]), acts
         pages = (len(items) + PAGE - 1) // PAGE
         page = max(0, min(page, pages - 1))
         lines = [f"To do: {len(items)}. Tap one to see it." + (f" Page {page + 1} of {pages}." if pages > 1 else "")]
@@ -563,7 +565,7 @@ class Bridge:
             acts.append(Action(f"t:p:{page - 1}", "‹ Previous"))
         if page < pages - 1:
             acts.append(Action(f"t:p:{page + 1}", "Next ›"))
-        return "\n".join(lines) + ("\n\n" + "\n".join(tail) if tail else ""), acts
+        return "\n\n".join(["\n".join(lines), *t.live, *(["\n".join(tail)] if tail else [])]), acts
 
     def _menu_action(self, r: Reply, what: str, arg: str) -> None:
         t = self._todo_data()
@@ -672,13 +674,25 @@ class Bridge:
                 return f"No such campaign ({only})."
             return "\n\n".join(describe.render_current(c, st, self._lookup, self.now(), self.owner) if describe.is_current(st)
                                 else describe.render_recent(c, st, self._lookup) for c, st in loaded)
+        beads = guide.Beads(self.br)
+        try:
+            actor = cconfig.load(self.meta).get("actor", "campaign")
+        except Exception:  # noqa: BLE001
+            actor = "campaign"
+
+        def now_text(c: dict, st: dict) -> str:
+            return describe.render_current(c, guide.annotate(c, st, beads, actor), self._lookup, self.now(), self.owner,
+                                           alive=guide.runner_alive(st))
+
+        extra = [f"Also running: {line}" for line in guide.outside_runs(root, beads, list(self.initiatives))]
         cur = [(c, st) for c, st in loaded if describe.is_current(st)]
         if cur:
-            return "\n\n".join(describe.render_current(c, st, self._lookup, self.now(), self.owner) for c, st in cur)
+            out = []
+            for c, st in cur:
+                out.append(now_text(c, st) + ("" if guide.runner_alive(st) else "\nThe campaign is not running."))
+            return "\n\n".join(out + extra)
         last = sorted(loaded, key=lambda cs: cs[0].get("created") or cs[0].get("id", ""))[-3:][::-1]
-        if not last:
-            return "No campaign running."
-        return "No campaign running.\n\n" + "\n\n".join(describe.render_recent(c, st, self._lookup) for c, st in last)
+        return "\n\n".join(["No campaign running.", *extra, *(describe.render_recent(c, st, self._lookup) for c, st in last)])
 
     def _pause(self, cid: str) -> str:
         if not cid or not ID_RE.match(cid):

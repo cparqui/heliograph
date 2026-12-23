@@ -118,6 +118,8 @@ def _blocked_until(item: dict, beads_lookup: Lookup | None) -> str:
 
 def describe_words(item: dict, beads_lookup: Lookup | None = None, kids: list[dict] | None = None) -> str:
     """What the item is doing now, in words. `kids`: its child epics (see `_kids`), for an umbrella node."""
+    if item.get("words"):                # set from live state (queued, running since, interrupted)
+        return item["words"]
     status = item.get("status") or "pending"
     kind = item.get("kind")
     stage = item.get("stage") or split_id(str(item.get("id", "")))[1]
@@ -320,11 +322,21 @@ def _counts(views: list[dict], beads_lookup: Lookup | None = None) -> tuple[int,
 
 
 def _epic_words(vs: list[dict], views: list[dict] | None = None, beads_lookup: Lookup | None = None) -> str | None:
+    """`_stage_words`, plus since when the running step has been going (set from live state)."""
+    words = _stage_words(vs, views, beads_lookup)
+    since = next((v["since"] for v in vs if v.get("since")), None)
+    return f"{words} since {since}" if words and since else words
+
+
+def _stage_words(vs: list[dict], views: list[dict] | None = None, beads_lookup: Lookup | None = None) -> str | None:
     """The furthest stage the epic has reached, in words; None when nothing has started (it is waiting)."""
     st, n, g, main = _parts(vs)
     bad = next((v for v in vs if _status(v) in ("parked", "failed")), None)
     if bad:
         return describe_words(bad, None)
+    live = next((v["words"] for v in vs if v.get("words")), None)
+    if live:
+        return live
     mk = (main or {}).get("kind")
     kids = _kids(main, views, beads_lookup) if main and _status(main) == "done" else None
     if kids and any(k["state"] != "done" for k in kids):
@@ -391,15 +403,18 @@ def human_asks(st: dict, beads_lookup: Lookup | None = None, owner: str | None =
     return n
 
 
-def render_current(camp: dict, st: dict, beads_lookup: Lookup | None, now: float, owner: str | None = None) -> str:
+def render_current(camp: dict, st: dict, beads_lookup: Lookup | None, now: float, owner: str | None = None,
+                   alive: bool = True) -> str:
     views = _views(camp, st)
     done, stopped, total = _counts(views, beads_lookup)
     asks = human_asks(st, beads_lookup, owner, camp)
     stopped -= sum(any(is_question(v) for v in vs) for vs in _epics(views))      # a question is an ask, not a stop
     state = {"running": "running", "waiting": "running", "paused": "paused", "halted": "waiting for you"}[st["status"]]
+    if not alive:
+        state = "not running"
     t0 = parse_iso(st.get("started"))
     head = f"{campaign_name(camp, st, beads_lookup)}: {state}"
-    if t0 and st["status"] in ("running", "waiting"):
+    if t0 and alive and st["status"] in ("running", "waiting"):
         head += f" {fmt_duration(now - t0)}"
     head += f", {done} of {total} done"
     if stopped:

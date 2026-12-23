@@ -5,6 +5,7 @@ they unblock. ``render`` prints them. Pure text: it never changes anything. ``gh
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import re
 import subprocess
@@ -101,6 +102,109 @@ def done_elsewhere(root: Path, epic: str, here: str) -> bool:
             if n["epic"] == epic and store.is_epic_node(n) and recs.get(store.nid(n), {}).get("status") == "done":
                 return True
     return False
+
+
+def runner_alive(st: dict) -> bool:
+    return st.get("status") in ("running", "waiting", "paused") and store.pid_alive(st.get("pid"))
+
+
+def annotate(camp: dict, st: dict, beads: "Beads", actor: str) -> dict:
+    """A copy of the state as it is NOW: a stopped item the owner already acted on reads as queued (driver rule),
+    a running item says since when, and nothing reads as running without a live runner."""
+    from .driver import owner_marker
+    if not describe.is_current(st):
+        return st
+    alive = runner_alive(st)
+    recs = st.get("items") or {}
+    views = describe._views(camp, st)
+    busy = next((v for v in views if v.get("status") == "in_progress"), None) if alive else None
+    out = dict(recs)
+    for v in views:
+        nid = store.nid(v)
+        rec = recs.get(nid) or {}
+        if rec.get("status") in store.STOPPED_ITEM:
+            act = owner_marker(beads.br, actor, v["epic"], rec)
+            if not act:
+                continue
+            what = "change" if act[0] == "changed" else act[0]
+            if not alive:
+                words = f"{what} recorded, but the campaign is not running"
+            else:
+                words = f"{what} queued" + (f", waiting for {describe.item_label(busy, beads.lookup)}" if busy else "")
+            out[nid] = {**rec, "status": "queued", "words": words}
+        elif rec.get("status") == "in_progress":
+            if alive:
+                since = describe.parse_iso(rec.get("started"))
+                out[nid] = {**rec, "since": describe.fmt_when(since) if since else ""}
+            else:
+                out[nid] = {**rec, "status": "interrupted", "words": "interrupted, not running"}
+    return {**st, "items": out}
+
+
+def _run_started(cdir: Path) -> float | None:
+    """When the latest run-epic in this directory began, from its decision log."""
+    try:
+        lines = (cdir / "decisions.jsonl").read_text().splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("kind") == "run_epic":
+            return describe.parse_iso(e.get("at"))
+    return None
+
+
+def outside_runs(root: Path, beads: "Beads", initiatives: list[str] | None = None) -> list[str]:
+    """`run-epic` runs in progress right now: their directory's lock is held."""
+    out = []
+    for cdir in sorted(Path(root).glob("epic-*")):
+        try:
+            with open(cdir / ".lock") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    continue                      # nobody holds it: finished or died
+                except OSError:
+                    since = _run_started(cdir)
+        except OSError:
+            continue
+        epic = cdir.name[len("epic-"):]
+        if not camp_in_scope({"items": [{"epic": epic}]}, beads, initiatives):
+            continue
+        name = describe.item_label({"id": epic, "epic": epic}, beads.lookup)
+        out.append(f"{name}: fix run outside the campaign" + (f" since {describe.fmt_when(since)}" if since else ""))
+    return out
+
+
+def live_lines(root: Path, br: Callable[..., Any], initiatives: list[str] | None, actor: str) -> list[str]:
+    """What is running, and what is queued behind it, from live state."""
+    beads = Beads(br)
+    running, queued, up_next = [], [], []
+    cur = [(c, s) for c, s in current_campaigns(root, br, initiatives) if s.get("status") != "draft"]
+    for camp, st in cur:
+        for v in describe._views(camp, annotate(camp, st, beads, actor)):
+            status = v.get("status") or "pending"
+            name = describe.item_label(v, beads.lookup)
+            if status == "queued":
+                queued.append(f"- {name}: {v['words']}")
+            elif status == "in_progress" and "since" in v:
+                since = f" since {v['since']}" if v["since"] else ""
+                running.append(f"- {name}: {describe.describe_words(v, beads.lookup)}{since}")
+            elif status in ("pending", "retry_wait") and not describe._is_gate(v) and runner_alive(st):
+                up_next.append(name)
+    running += [f"- {line}" for line in outside_runs(root, beads, initiatives)]
+    out = []
+    if not any(runner_alive(s) for _, s in cur):
+        out.append("The campaign is not running.")
+    if running:
+        out.append("Running now\n" + "\n".join(running))
+    if up_next:
+        queued.append(f"- Then: {', '.join(dict.fromkeys(up_next))}")
+    if queued:
+        out.append("Queued\n" + "\n".join(queued))
+    return out
 
 
 def question_of(rec: dict) -> str | None:
@@ -369,6 +473,11 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
     with `initiatives` other projects' campaigns and gates are left out."""
     gh = gh or default_gh
     beads = Beads(br)
+    from . import config
+    try:
+        actor = config.load(meta).get("actor", "campaign")
+    except Exception:  # noqa: BLE001
+        actor = "campaign"
     items: list[Item] = []
     gate_pr: dict[str, str] = {}
     gate_camp: dict[str, str] = {}               # gate -> current campaign that owns it
@@ -383,6 +492,7 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
             continue
         current = is_current_state(st)
         if current:
+            st = annotate(camp, st, beads, actor)
             cur_epics[cid] = {n["epic"] for n in camp["items"]}
         for it in camp["items"]:
             rec = st["items"].get(store.nid(it), {})
@@ -395,6 +505,10 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
                     if current:
                         gate_camp[a[5:]] = cid
                         gate_epic[a[5:]] = it["epic"]
+            if rec.get("status") == "queued":
+                label = describe.item_label({**it, **rec}, beads.lookup)
+                items.append(Item("parked", store.nid(it), f"{label}: {rec['words']}", ["Nothing needed."],
+                                  extra={"campaign": cid, "current": True, "queued": True, "label": label}))
             if rec.get("status") in ("parked", "failed"):      # a usage pause resumes by itself: not stopped
                 epic = it["epic"]
                 if beads.closed(epic) or done_elsewhere(root, epic, cid) \
@@ -407,12 +521,15 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
                 asked = rec.get("kind") == "question"
                 if asked:
                     q = q or str(rec.get("reason") or rec.get("summary") or "").strip() or "The agent asked a question (no text recorded)."
-                why = "waiting for your answer" if asked else \
+                bug = rec.get("kind") == "crash"
+                if bug:
+                    meaning = "a bug in the campaign code; retrying will not help until it is fixed"
+                why = "waiting for your answer" if asked else meaning if bug else \
                     describe.short_reason(rec.get("reason") or rec.get("summary")) or meaning
                 items.append(Item("parked", store.nid(it), f"{label}: {why}",
                                   ([f"The agent asks:\n{q}"] if asked else
-                                   [f"Why: {_clip(rec.get('reason') or rec.get('summary') or '', 200)}"]) + steps,
-                                  extra={"campaign": cid, "retryable": retry, "epic": epic, "current": current, "status": rec["status"],
+                                   [f"Why: {meaning if bug else _clip(rec.get('reason') or rec.get('summary') or '', 200)}"]) + steps,
+                                  extra={"campaign": cid, "retryable": retry, "epic": epic, "current": current, "status": rec["status"], "bug": bug,
                                          "reason_line": why, "question": q if asked else None, "label": label, "meaning": meaning,
                                          "task": task, "pkind": rec.get("kind") or "other", "pstatus": rec["status"]}))
         for e in st.get("awaited") or []:   # gates a waiting / halted campaign is held up by, with what each unblocks
@@ -497,6 +614,7 @@ class Todo:
     old: list[Item]              # section 3: parked or failed in earlier campaigns (counted, listed by /parked)
     other_gates: int = 0         # open owner gates not tied to the current campaign (see /gates)
     has_current: bool = False
+    live: list[str] = field(default_factory=list)   # running / queued / not running, as blocks of text
 
 
 def current_campaigns(root: Path, br: Callable[..., Any], initiatives: list[str] | None = None) -> list[tuple[dict, dict]]:
@@ -519,6 +637,7 @@ def current_campaigns(root: Path, br: Callable[..., Any], initiatives: list[str]
 def sections(items: list[Item], has_current: bool) -> Todo:
     """Split `collect` output: campaign-first. Without a current campaign every in-scope gate is shown."""
     needs, other = [], 0
+    items = [i for i in items if not i.extra.get("queued")]     # already acted on: listed under Queued
     for i in items:
         if i.kind in ("draft", "control"):
             needs.append(i)
@@ -530,6 +649,7 @@ def sections(items: list[Item], has_current: bool) -> Todo:
     asked = [i for i in items if i.kind == "parked" and i.extra.get("current") and i.extra.get("question")]
     needs += asked                       # a question is the owner's to answer, not a stopped item
     stopped = [i for i in items if i.kind == "parked" and i.extra.get("current") and not i.extra.get("question")]
+    stopped.sort(key=lambda i: bool(i.extra.get("bug")))
     old = [i for i in items if i.kind == "parked" and not i.extra.get("current")]
     return Todo(needs, stopped, old, other, has_current)
 
@@ -537,7 +657,14 @@ def sections(items: list[Item], has_current: bool) -> Todo:
 def build_todo(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, owner: str, initiatives: list[str] | None = None,
                retry_parked: bool = False, gate_ok: Callable[[dict], bool] | None = None) -> Todo:
     items = collect(root, meta, br, gh, owner, None, retry_parked, False, gate_ok, initiatives)
-    return sections(items, bool(current_campaigns(root, br, initiatives)))
+    from . import config
+    try:
+        actor = config.load(meta).get("actor", "campaign")
+    except Exception:  # noqa: BLE001
+        actor = "campaign"
+    t = sections(items, bool(current_campaigns(root, br, initiatives)))
+    t.live = live_lines(root, br, initiatives, actor)
+    return t
 
 
 def _plural(n: int, word: str) -> str:
@@ -582,6 +709,8 @@ def doing_line(root: Path, br: Callable[..., Any], initiatives: list[str] | None
     camp, st = cur[0]
     if st.get("status") == "draft":
         return "The campaign is a draft."
+    if not any(runner_alive(s) for _, s in cur):
+        return ""                       # live_lines says it is not running
     views = describe._views(camp, st)
     lines = []
     for vs in describe._epics(views):
@@ -607,8 +736,11 @@ def render_todo(t: Todo, nothing: str = "Nothing needs you.") -> str:
         out.append("Needs you now\n\n" + "\n\n".join(render_item(it, n) for n, it in enumerate(t.needs, 1)))
     else:
         out.append(nothing)
-    if t.stopped:
-        out.append("Stopped in this campaign\n\n" + "\n\n".join(render_item(it, n) for n, it in enumerate(t.stopped, 1)))
+    for head, group in (("Stopped in this campaign", [i for i in t.stopped if not i.extra.get("bug")]),
+                        ("Stopped on a bug", [i for i in t.stopped if i.extra.get("bug")])):
+        if group:
+            out.append(f"{head}\n\n" + "\n\n".join(render_item(it, n) for n, it in enumerate(group, 1)))
+    out += t.live
     if t.old:
         out.append(old_line(t, "`campaign parked`"))
     if t.other_gates:
