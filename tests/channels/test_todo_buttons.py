@@ -39,6 +39,16 @@ def msgs(out):
     return [json.loads(l) for l in out.read_text().splitlines()]
 
 
+def open_all(b, out):
+    """/todo, then tap every item: leaves only the item messages in `out`."""
+    b.todo()
+    menu = msgs(out)[-1]
+    out.write_text("")
+    for a in menu["actions"]:
+        if a["id"].startswith("t:i:"):
+            b.handle(Reply("action", a["id"], "42", menu["ref"]))
+
+
 def press(b, out, idx, label, ref=None):
     m = msgs(out)[idx]
     a = next(a for a in m["actions"] if a["label"] == label)
@@ -107,7 +117,7 @@ def test_draft_approve_then_start(tmp_path):
     b, ch, out, runs, launched = setup(tmp_path)
     b.br.issues.clear()
     mk(tmp_path)
-    b.todo()
+    open_all(b, out)
     assert [a["label"] for a in msgs(out)[0]["actions"]] == ["Approve campaign"]
     cdir = tmp_path / "campaigns" / "c-1"
 
@@ -120,7 +130,7 @@ def test_draft_approve_then_start(tmp_path):
     press(b, out, 0, "Approve campaign")
     assert runs == [["campaign", "approve", "c-1", "--by", "tai"]]
     edit = msgs(out)[-1]
-    assert edit["edit_of"] == "f1" and "Next: start it" in edit["text"] and [a["label"] for a in edit["actions"]] == ["Start campaign"]
+    assert edit["edit_of"] == msgs(out)[0]["ref"] and "Next: start it" in edit["text"] and [a["label"] for a in edit["actions"]] == ["Start campaign"]
     b.handle(Reply("action", edit["actions"][0]["id"], "42", "f1"))
     assert launched == ["c-1"]
     after = msgs(out)[-1]
@@ -163,7 +173,8 @@ def test_telegram_url_button_and_edit_and_allowlist(tmp_path):
 def test_todo_command_and_foreign_ids_rejected(tmp_path):
     b, ch, out, runs, _ = setup(tmp_path)
     b.handle(Reply("text", "/todo", "42"))
-    assert "Merge it yourself" in msgs(out)[0]["text"]
+    b.handle(Reply("action", msgs(out)[0]["actions"][0]["id"], "42", "f1"))
+    assert "Merge it yourself" in msgs(out)[1]["text"]
     b.handle(Reply("action", "g:../x:A:12345678", "42", "f1"))
     assert runs == []
 
@@ -176,16 +187,16 @@ def stopped(b, tmp_path, kind, arts=()):
     st = store.load_state(cdir)
     st["halted"] = {"reason": "awaiting human"}      # #19: a campaign with stopped items waits for the owner, so it is current
     store.save_state(cdir, st)
-    b.todo()
+    open_all(b, tmp_path / "out.jsonl")
 
 
 def test_stopped_item_has_retry_and_drop_that_comment_on_the_epic(tmp_path):
     b, ch, out, runs, _ = setup(tmp_path)
     stopped(b, tmp_path, "transient")
-    assert [a["label"] for a in msgs(out)[1]["actions"]] == ["Retry", "Drop"]
-    press(b, out, 1, "Retry")
+    assert [a["label"] for a in msgs(out)[0]["actions"]] == ["Retry", "Drop"]
+    press(b, out, 0, "Retry")
     assert b.br.issues["e1"]["comments"] == ["retry"] and "retry recorded" in msgs(out)[-1]["text"]
-    press(b, out, 1, "Drop")
+    press(b, out, 0, "Drop")
     assert b.br.issues["e1"]["comments"] == ["retry", "drop"]
 
 
@@ -204,7 +215,7 @@ def test_answer_flow_posts_comment_and_redispatches_with_revise(tmp_path):
 def test_no_answer_button_for_other_kinds(tmp_path):
     b, ch, out, *_ = setup(tmp_path)
     stopped(b, tmp_path, "other", ["task:e1.1"])
-    assert "Answer" not in [a["label"] for a in msgs(out)[1]["actions"]]
+    assert "Answer" not in [a["label"] for a in msgs(out)[0]["actions"]]
 
 
 def set_question(b, tmp_path, text):
@@ -219,9 +230,9 @@ def test_question_is_needs_you_in_full_with_no_contradictory_headline(tmp_path):
     stopped(b, tmp_path, "question", ["task:e1.1"])
     set_question(b, tmp_path, "QUESTION (blocking): pick one\n1. DB? default: postgres\n2. Cache? default: none")
     out.write_text("")
-    b.todo()
+    open_all(b, out)
     ms = msgs(out)
-    assert ms[0]["text"].startswith("Needs you now\n\n1. ") and "waiting for your answer" in ms[0]["text"]
+    assert ms[0]["text"].startswith("1. ") and "waiting for your answer" in ms[0]["text"]
     assert ms[0]["text"].endswith("pick one\n1. DB? default: postgres\n2. Cache? default: none")
     assert "QUESTION" not in ms[0]["text"] and "…" not in ms[0]["text"]
     assert not any("Nothing needs you" in m["text"] for m in ms)
@@ -236,7 +247,7 @@ def test_long_question_splits_on_lines_without_losing_text_buttons_on_last(tmp_p
     assert len(q) > 5000
     set_question(b, tmp_path, "QUESTION: " + q)
     out.write_text("")
-    b.todo()
+    open_all(b, out)
     ms = [m for m in msgs(out) if "actions" in m or m.get("text")]
     qs = [m for m in ms if "option" in m["text"]]
     assert len(qs) >= 2 and all(len(m["text"]) <= 4096 for m in qs)
