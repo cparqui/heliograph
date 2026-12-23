@@ -414,3 +414,42 @@ def test_series_calls_are_leased_from_the_shared_ledger(lab, tools, monkeypatch,
     assert L["leases"] == {}
     assert [s[2] for s in L["spend"]] == ["s1/plan", "s1/implement"]
     assert L["reading"]["five_hour"] == 0.1
+
+
+def test_goals_without_optional_keys_runs(lab, tools, monkeypatch):
+    sd = lab / "workflows" / "experiment" / "series" / "s1"
+    (sd / "goals.yaml").write_text("goal: bare\nthresholds:\n  precision: {min: 0.5}\n"
+                                   f"scorer:\n  tune_cmd: 'python3 {tools['tune']} {{round_dir}}'\n")
+    subprocess.run(["git", "commit", "-qam", "bare goals"], cwd=lab, check=True)
+    subprocess.run(["git", "checkout", "-q", "-b", "work"], cwd=lab, check=True)
+    subprocess.run(["git", "branch", "-qf", "main", "work"], cwd=lab, check=True)
+    monkeypatch.setenv("FAKE_PRECISION", "0.9")
+    s = xd.Series(lab, "s1")
+    assert xd.run_series(s)["reason"] == "reached max_rounds (10)"   # no holdout_cmd: never SUCCESS
+    xd.Driver(s, out=lambda *a, **k: None).status()
+
+
+@pytest.mark.parametrize("committed_on", ["main", "work"])
+def test_second_series_does_not_stack_on_the_first(lab, committed_on):
+    def g(*a):
+        return subprocess.run(["git", *a], cwd=lab, check=True, capture_output=True, text=True).stdout
+
+    g("checkout", "-q", "-b", "work")
+    s2 = lab / "workflows" / "experiment" / "series" / "s2"
+    s2.mkdir(parents=True)
+    (s2 / "goals.yaml").write_text("goal: two\n")
+    g("add", "-A")
+    g("commit", "-qm", "s2 goals")
+    if committed_on == "main":
+        g("branch", "-qf", "main", "work")
+    xd.ensure_branch(xd.Series(lab, "s1"))
+    (lab / "first.txt").write_text("x\n")
+    g("add", "first.txt")
+    g("commit", "-qm", "first series result")
+    if committed_on == "work":
+        g("checkout", "-q", "work")   # s2 is only there; main does not have it
+    second = xd.Series(lab, "s2")
+    xd.ensure_branch(second)
+    assert "first series result" not in g("log", "--format=%s")
+    assert second.goals_file.exists()
+    assert xd.Series(lab, "s1").goals_on_branch() is not None
