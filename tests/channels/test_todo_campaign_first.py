@@ -2,6 +2,7 @@
 epics (one running, two stopped), a plan gate waiting on the owner, and old campaigns full of parked items whose epics
 are long closed. Stale items must never show; the sections come in a fixed order."""
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -33,7 +34,8 @@ def node(i, kind, stage=None, epic=None, **kw):
 def save(root, cid, status, items, recs, **st):
     cdir = root / cid
     store.save_campaign(cdir, {"id": cid, "created": iso(T0), "initiative": INI, "items": items})
-    store.save_state(cdir, {"status": status, "items": recs, "started": iso(T0), **st})
+    store.save_state(cdir, {"status": status, "items": recs, "started": iso(T0),
+                            "pid": os.getpid() if status in ("running", "waiting") else None, **st})
 
 
 def world(tmp_path):
