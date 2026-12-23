@@ -9,6 +9,8 @@ goal: >
 tuning_model: FROM-SOURCE        # the driver sets --model from this
 also_evaluate: []                # report-only extra models; each multiplies round time
 eval_timeout_s: 1800
+# preflight: "python3 -c 'import yaml'"   # optional cheap shell check of run_cmd's needs (imports, server support);
+#                                         # run from the lab root at series start, 120s limit
 
 # --- Stopping: success --------------------------------------------------------------
 # SUCCESS only when EVERY metric meets its threshold on tune and then once on the held-out split.
