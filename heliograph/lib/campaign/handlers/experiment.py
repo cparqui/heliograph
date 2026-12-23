@@ -72,6 +72,8 @@ RESEARCHER_LABEL = "role:researcher"
 
 
 def charter_needed(series: "xd.Series") -> bool:
+    if not series.goals_file.exists() and series.goals_on_branch() is not None:
+        return False   # another series' branch is checked out; this one has its charter on its own
     return not series.goals_file.exists() or not series.protected_hashes()
 
 
@@ -280,6 +282,11 @@ def run(epic_id: str, ctx: Ctx) -> Result:
 
     if not lab.is_dir():
         return parked(f"lab root not found: {lab}")
+    if not ctx.dry_run and not series.goals_file.exists() and series.goals_on_branch() is not None:
+        try:
+            xd.ensure_branch(series)
+        except xd.Refused as e:
+            return parked(str(e))
     # the stage needs br (gates, researcher task); without br (no injected br, no .beads) fall back to the file check
     has_br = ctx.br is not None or (Path(ctx.meta_repo) / ".beads").is_dir()
     charter = _Charter(epic_id, ctx, series) if has_br else None
@@ -294,7 +301,7 @@ def run(epic_id: str, ctx: Ctx) -> Result:
                     log("charter_applied", commit=sha[:12], branch=series.branch)
         except xd.Refused as e:
             return parked(str(e))
-    if not series.goals_file.exists():
+    if not series.goals_file.exists() and not (ctx.dry_run and series.goals_on_branch() is not None):
         return parked(f"missing charter: {series.goals_file} (series needs a goals.yaml)")
 
     # 1. a series that already finished is not restarted
