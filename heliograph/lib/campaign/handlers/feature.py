@@ -1,0 +1,132 @@
+"""`feature` handler (designs/qa-loop/qa-loop.md). So far the charter step only.
+
+The researcher task of the epic drafts features/<epic-id>/charter.yaml and protected/ in the meta repo. The handler
+validates them, files `gate:charter` with their hashes and parks (retry) until it is closed. `approved:` records the
+hashes in features/<epic-id>/state.json and creates branch feature/<epic-id> from main in each repo;
+`revise: <text>` re-dispatches the researcher once. A later change to any hashed file parks the epic.
+"""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+LIB = Path(__file__).resolve().parents[2]  # heliograph/lib, the dir holding the `sandbox` package
+if str(LIB) not in sys.path:  # pragma: no cover - import convenience
+    sys.path.insert(0, str(LIB))
+
+from .. import charter as fc  # noqa: E402
+from ..types import Ctx, Result  # noqa: E402
+from .build import _Build, _Exit, _one  # noqa: E402
+from .experiment import CHARTER_GATE, _Charter  # noqa: E402
+
+_HASHES = re.compile(r"^Charter hashes: (\{.*\})$", re.M)
+
+
+class _Feature(_Charter):
+    """Reuses the experiment charter stage's gate / revise flow; the files live in the meta repo, not a lab."""
+
+    def __init__(self, epic_id: str, ctx: Ctx):
+        _Build.__init__(self, epic_id, ctx)
+        self.awaiting_ok = False  # the driver would not re-run a `done` epic when its gate closes: park instead
+        self.approved_gate = None
+        self.dir = Path(ctx.meta_repo) / "features" / epic_id
+
+    def subject(self) -> str:
+        return f"feature {self.epic_id}"
+
+    def charter_ready(self) -> bool:
+        return False  # the gate is mandatory, even for a hand-written charter
+
+    def revision_sent(self, t: dict, g: dict) -> bool:
+        # e.g. resumed after a timeout, or after the revised draft failed validation and was fixed
+        return any(f"gate {g['id']} closed:" in (c.get("text") or "") for c in self.comments(t))
+
+    def file_gate(self) -> dict:
+        try:
+            doc = fc.validate(self.dir, self.ctx.meta_repo)
+            hashes = fc.hashes(self.dir, self.ctx.meta_repo)
+        except fc.CharterError as e:
+            raise self.park(f"invalid charter for {self.epic_id}: {e}", kind="review") from e
+        slug = next((l.split(":", 1)[1] for l in self.epic.get("labels") or [] if l.startswith("initiative:")), "unknown")
+        cases = "\n".join(f"- {c['id']}: {c['behaviour']}" for c in doc["acceptance"])
+        repos = ", ".join(f"{n} ({s['sandbox']})" for n, s in doc["repos"].items())
+        desc = (f"## What's being approved\n\nFeature charter in features/{self.epic_id}/ "
+                f"(charter.yaml and protected/), and the sandbox config on main of each repo.\n\n"
+                f"Goal: {doc['goal'].strip()}\n\nRepos (sandbox profile): {repos}\nStop: {doc['stop']}\n"
+                f"Acceptance:\n{cases}\n\nCharter hashes: {json.dumps(hashes, sort_keys=True)}\n\n"
+                f"## How to respond\n\nClose this task with --reason \"approved: ...\" to start building, "
+                f"or \"revise: <what to change>\" for one revision.")
+        args = ["create", f"Gate: charter — {self.epic_id}", "--type", "gate", "--priority", "1",
+                "--assignee", self.cfg["gate_assignee"], "--labels", f"{CHARTER_GATE},initiative:{slug}",
+                "--parent", self.epic_id, "--description", desc]
+        if self.pm:
+            args += ["--actor", self.pm]
+        g = _one(self.br(*args))
+        self.log("gate_filed", gate=g.get("id"), kind="charter")
+        return g
+
+    def check_hashes(self) -> dict:
+        """The approved charter, unchanged since the gate was filed; parks otherwise."""
+        m = _HASHES.search(_one(self.br("show", self.approved_gate)).get("description") or "")
+        if not m:
+            raise self.park(f"{self.approved_gate} records no charter hashes (not filed by the handler): "
+                            f"remove its {CHARTER_GATE} label and resume")
+        approved = json.loads(m.group(1))
+        try:
+            now = fc.hashes(self.dir, self.ctx.meta_repo)
+        except fc.CharterError as e:
+            raise self.park(f"charter changed since {self.approved_gate} was approved: {e}") from e
+        changed = sorted(k for k in approved.keys() | now.keys() if approved.get(k) != now.get(k))
+        if changed:
+            raise self.park(f"charter changed since {self.approved_gate} was approved: {', '.join(changed)}. "
+                            f"Restore it, or remove that gate's {CHARTER_GATE} label and resume to approve again")
+        return approved
+
+    def record(self, approved: dict) -> None:
+        path = self.dir / "state.json"
+        try:
+            state = json.loads(path.read_text()) if path.exists() else {}
+        except ValueError as e:
+            raise self.park(f"unreadable {path}: {e}") from e
+        state["charter"] = {"gate": self.approved_gate, "hashes": approved}
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+        tmp.replace(path)
+
+    def create_branches(self) -> list[str]:
+        """feature/<epic-id> from main in each repo; an existing branch is left where it is."""
+        name, made = f"feature/{self.epic_id}", []
+        for repo in fc.validate(self.dir, self.ctx.meta_repo)["repos"]:
+            git = ["git", "-C", str(Path(self.ctx.meta_repo) / repo)]
+            if subprocess.run([*git, "rev-parse", "--verify", "--quiet", f"refs/heads/{name}"],
+                              capture_output=True).returncode != 0:
+                p = subprocess.run([*git, "branch", "--no-track", name, "refs/heads/main"],
+                                   capture_output=True, text=True)
+                if p.returncode != 0:
+                    raise self.park(f"could not create {name} in {repo}: {p.stderr.strip()}")
+            made.append(f"branch:{repo}:{name}")
+        return made
+
+    def run(self) -> Result:
+        res = self.execute()
+        if res is not None:
+            return res
+        try:
+            approved = self.check_hashes()
+            if self.ctx.dry_run:
+                return Result("done", f"dry run: charter of {self.epic_id} is approved and unchanged")
+            self.record(approved)
+            self.artifacts = self.create_branches()
+            # build -> integrate -> QA rounds go here; until then the epic must not count as done
+            raise self.park("charter approved; feature build rounds are not implemented yet")
+        except _Exit as e:
+            return e.result
+        except fc.CharterError as e:
+            return self.park(f"invalid charter for {self.epic_id}: {e}", kind="review").result
+
+
+def run(epic_id: str, ctx: Ctx) -> Result:
+    return _Feature(epic_id, ctx).run()

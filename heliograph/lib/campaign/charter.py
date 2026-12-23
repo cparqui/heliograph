@@ -1,0 +1,118 @@
+"""Feature charter (features/<id>/charter.yaml + protected/): validation and the hashes gate:charter approves."""
+from __future__ import annotations
+
+import hashlib
+import re
+import subprocess
+from pathlib import Path, PurePosixPath
+
+import yaml
+
+from sandbox import config as sandbox_config
+
+REQUIRED = {"goal", "repos", "acceptance", "stop"}
+KEYS = REQUIRED | {"metrics", "off_limits", "decisions", "explore", "usage"}
+_REPO = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+
+
+class CharterError(ValueError):
+    pass
+
+
+def _need(ok: object, why: str) -> None:
+    if not ok:
+        raise CharterError(why)
+
+
+def _count(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+
+def _files(feature: Path) -> list[Path]:
+    """charter.yaml and every file under protected/. Symlinks are refused: their hash would not pin the content."""
+    charter, protected = feature / "charter.yaml", feature / "protected"
+    found = sorted(protected.rglob("*"))
+    for p in (feature.parent, feature, charter, protected, *found):
+        _need(not p.is_symlink(), f"symlink not allowed in a charter: {p}")
+    _need(charter.is_file(), f"missing {charter}")
+    files = [p for p in found if p.is_file()]
+    _need(files, f"no files under {protected}")
+    return [charter, *files]
+
+
+def _sandbox_text(repo: Path) -> str:
+    p = subprocess.run(["git", "-C", str(repo), "show",
+                        f"{sandbox_config.DEFAULT_REF}:{sandbox_config.CONFIG_PATH}"], capture_output=True, text=True)
+    _need(p.returncode == 0, f"cannot read {sandbox_config.CONFIG_PATH} on main of {repo}: {p.stderr.strip()}")
+    return p.stdout
+
+
+def _read(feature: Path) -> dict:
+    try:
+        doc = yaml.safe_load((feature / "charter.yaml").read_text())
+    except (yaml.YAMLError, UnicodeDecodeError) as e:
+        raise CharterError(f"charter.yaml is not valid YAML: {e}") from e
+    _need(isinstance(doc, dict), "charter.yaml must be a mapping")
+    return doc
+
+
+def _repos(doc: dict, meta: Path) -> dict[str, str]:
+    repos = doc.get("repos")
+    _need(isinstance(repos, dict) and repos, "repos must be a non-empty mapping")
+    for name, spec in repos.items():
+        _need(isinstance(name, str) and _REPO.match(name), f"repos: bad repo name {name!r}")
+        _need((meta / name / ".git").exists(), f"repos: {meta / name} is not a git repo")
+        _need(isinstance(spec, dict) and set(spec) == {"sandbox"} and isinstance(spec["sandbox"], str),
+              f"repos.{name} must be {{sandbox: <profile>}}")
+    return {name: spec["sandbox"] for name, spec in repos.items()}
+
+
+def validate(feature: Path, meta: Path) -> dict:
+    """The parsed charter, or CharterError saying what is wrong."""
+    _files(feature)
+    doc = _read(feature)
+    _need(not set(doc) - KEYS, f"unknown keys {sorted(map(str, set(doc) - KEYS))}")
+    _need(not REQUIRED - set(doc), f"missing keys {sorted(REQUIRED - set(doc))}")
+    _need(isinstance(doc["goal"], str) and doc["goal"].strip(), "goal must be text")
+    for name, profile in _repos(doc, meta).items():
+        try:
+            sandbox_config.parse(_sandbox_text(meta / name), profile)
+        except sandbox_config.ConfigError as e:
+            raise CharterError(f"repos.{name}: {e}") from e
+
+    cases = doc["acceptance"]
+    _need(isinstance(cases, list) and cases, "acceptance must be a non-empty list")
+    seen: set[str] = set()
+    for c in cases:
+        _need(isinstance(c, dict) and set(c) == {"id", "behaviour", "check"}
+              and all(isinstance(v, str) and v.strip() for v in c.values()),
+              f"acceptance entries need text id, behaviour and check: {c!r}")
+        _need(c["id"] not in seen, f"acceptance id {c['id']} is repeated")
+        seen.add(c["id"])
+        p = PurePosixPath(c["check"])
+        _need(p.parts[:1] == ("protected",) and ".." not in p.parts and (feature / p).is_file(),
+              f"acceptance {c['id']}: check must be a file under protected/, got {c['check']!r}")
+
+    stop = doc["stop"]
+    keys = {"max_rounds", "plateau_rounds", "quiet_rounds"}
+    _need(isinstance(stop, dict) and set(stop) == keys and all(map(_count, stop.values())),
+          f"stop must set {sorted(keys)} to positive integers")
+    explore = doc.get("explore", {})
+    _need(isinstance(explore, dict) and set(explore) <= {"max_probes", "patience"} and all(map(_count, explore.values())),
+          "explore takes max_probes and patience, positive integers")
+    for key in ("metrics", "off_limits", "decisions"):
+        _need(isinstance(doc.get(key, []), list), f"{key} must be a list")
+    for m in doc.get("metrics", []):
+        _need(isinstance(m, dict) and {"name", "by", "values"} <= set(m) <= {"name", "by", "values", "max"}
+              and isinstance(m["name"], str) and isinstance(m["by"], list) and isinstance(m["values"], list)
+              and isinstance(m.get("max", {}), dict), f"metrics entries need name, by, values (and max): {m!r}")
+    _need(isinstance(doc.get("usage", {}), dict), "usage must be a mapping")
+    return doc
+
+
+def hashes(feature: Path, meta: Path) -> dict[str, str]:
+    """sha256 of charter.yaml, each protected/ file and each repo's sandbox config on main."""
+    out = {p.relative_to(feature).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in _files(feature)}
+    for name in _repos(_read(feature), meta):
+        out[f"sandbox:{name}"] = hashlib.sha256(_sandbox_text(meta / name).encode()).hexdigest()
+    return out

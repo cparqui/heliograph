@@ -52,6 +52,14 @@ default_directives:
       charter note (series folder, CHARTER.md).
   - name: record-hashes
     content: Record the sha256 of every file in protected/ and of the gold data in the charter note.
+  - name: feature-charter
+    content: |
+      If your task's parent epic is labelled `kind:feature`, you draft a FEATURE charter instead of a series
+      charter, and the series rules above (lab repo, series folder, goals.yaml, scorer) do not apply.
+      Write only `features/<epic-id>/charter.yaml` and `features/<epic-id>/protected/` in the meta repo, starting
+      from the template in heliograph's lib/campaign/feature_charter_template/ (its README has the format).
+      Limits and stop rules come only from the epic description. Ask every question before you mark the task
+      ready_for_merge: the gate approves these files and nothing may change them afterwards.
   - name: clarification-via-br-comment
     content: |
       You run as a detached `claude -p` subprocess and have NO interactive UI. When blocked on an
