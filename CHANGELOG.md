@@ -24,6 +24,9 @@ still moving).
   reset. Workers report their cost (`run_worker.sh`, `<log>.result.json`), which calibrates $ per window.
   While the owner is active (busy flag, a local interactive Claude session, or usage rising with no run live)
   the ceiling drops 20 points and grants shrink. `python3 -m usage status | busy 2h | idle`.
+- sandbox: new `lib/sandbox` with profiles from `.heliograph/sandbox.yaml` on `main`, a Docker `container` backend
+  reached over SSH, and `python3 -m sandbox up|down`. Per-host network lists are refused and disk limits are not
+  enforced on all storage drivers (see its README). No `vm` backend yet.
 - channels: `/status` counts only human waits and describes umbrella nodes as waiting for their child epics; `/todo` is
   campaign-first (Needs you now / Stopped in this campaign / one line on earlier ones) with Retry, Drop and Answer
   buttons; resolved items (epic closed, finished in another campaign, dropped) are never listed; new `/parked`.

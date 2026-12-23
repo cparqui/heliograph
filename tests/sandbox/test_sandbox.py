@@ -1,0 +1,218 @@
+"""Sandbox config and lifecycle, with a fake docker/ssh runner."""
+import signal
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from sandbox import ConfigError, ContainerBackend, Sandbox, SandboxError, down, load_profile, parse, up
+from sandbox.__main__ import main
+
+CONFIG = """
+default: unit
+profiles:
+  unit:
+    image: python:3.12
+    limits: {cpus: 2, memory: 1G, minutes: 5}
+    env: {A: "1"}
+    env_files: [.env.sandbox]
+    build: [make, build]
+    up: [make, up]
+    ready: [make, ready]
+    seed: [make, seed]
+    test: [make, test]
+    down: [make, down]
+  net:
+    extends: unit
+    network: {allow: ["*"]}
+    limits: {disk: 5G}
+    env: {B: "2"}
+  stack:
+    extends: unit
+    backend: vm
+"""
+
+
+def git(repo, *args):
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True,
+                   capture_output=True)
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    monkeypatch.setenv("HELIOGRAPH_SANDBOX_DIR", str(tmp_path / "state"))
+    r = tmp_path / "repo"
+    (r / ".heliograph").mkdir(parents=True)
+    (r / ".heliograph" / "sandbox.yaml").write_text(CONFIG)
+    git(r, "init", "-b", "main")
+    git(r, "add", ".")
+    git(r, "commit", "-m", "init")
+    (r / ".env.sandbox").write_text("TOKEN=test\n")
+    return r
+
+
+class Fake:
+    """Records every command. `fail` maps a substring of the command to (stderr, times)."""
+
+    def __init__(self):
+        self.calls, self.fail, self.raise_on = [], {}, {}
+
+    def __call__(self, argv, input=None, timeout=None):
+        line = " ".join(argv)
+        self.calls.append(line)
+        if argv[0] == "ssh-keygen":
+            Path(argv[-1]).write_text("key")
+            Path(argv[-1] + ".pub").write_text("pub")
+        for needle, exc in list(self.raise_on.items()):
+            if needle in line:
+                del self.raise_on[needle]
+                exc() if callable(exc) and not isinstance(exc, type) else None
+                raise exc
+        for needle, (err, times) in self.fail.items():
+            if needle in line and times:
+                self.fail[needle] = (err, times - 1)
+                return subprocess.CompletedProcess(argv, 1, "", err)
+        out = "PATH=/usr/bin\0HOME=/root\0" if line.endswith("env -0") else ""
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    def having(self, text):
+        return [c for c in self.calls if text in c]
+
+
+@pytest.fixture
+def fake():
+    return Fake()
+
+
+def test_extends_and_default(repo):
+    p = load_profile(repo)
+    assert (p.name, p.allow, p.limits["cpus"]) == ("unit", (), 2)
+    n = load_profile(repo, "net")
+    assert n.limits == {"cpus": 2, "memory": "1G", "disk": "5G", "minutes": 5}
+    assert n.env == {"A": "1", "B": "2"} and n.commands == p.commands
+
+
+def test_config_comes_from_main_not_the_working_tree(repo):
+    cfg = repo / ".heliograph" / "sandbox.yaml"
+    cfg.write_text(CONFIG.replace("cpus: 2", "cpus: 64"))
+    assert load_profile(repo).limits["cpus"] == 2
+    git(repo, "checkout", "-b", "feature")
+    git(repo, "commit", "-am", "loosen")
+    git(repo, "tag", "main")
+    assert load_profile(repo).limits["cpus"] == 2
+
+
+@pytest.mark.parametrize("old,new", [
+    ("default: unit", "default: unit\nextra: 1"),
+    ("    image: python:3.12", "    image: python:3.12\n    privileged: true"),
+    ("cpus: 2", "gpus: 2"),
+    ("memory: 1G", "memory: lots"),
+    ("minutes: 5", "minutes: 0"),
+    ("[.env.sandbox]", "[../secrets]"),
+    ("[make, build]", "make build"),
+    ("default: unit", "default: nope"),
+    ("  unit:\n", "  unit:\n    extends: net\n"),
+    ('network: {allow: ["*"]}', "network: {mode: host}"),
+    ("python:3.12", '"x\\nRUN y"'),
+])
+def test_bad_config_is_rejected(old, new):
+    with pytest.raises(ConfigError):
+        parse(CONFIG.replace(old, new, 1))
+
+
+def sandbox(repo, fake, **kw):
+    return Sandbox(repo, backend=ContainerBackend(fake), name="t1", **kw)
+
+
+def test_lifecycle_and_container_options(repo, fake):
+    with sandbox(repo, fake) as sb:
+        sb.deploy()
+        assert sb.test().returncode == 0
+        key = Path(sb.instance.state_dir) / "key"
+        assert f"-i {key}" in fake.having("ssh -F")[0]
+    run = fake.having("docker run")[0]
+    for part in ("--network none", "--cpus 2", "--memory 1G", "--memory-swap 1G",
+                 f"src={repo / '.env.sandbox'},dst=/sandbox/env/.env.sandbox,readonly", "dst=/results"):
+        assert part in run
+    assert run.count("--mount") == 2 and "docker.sock" not in run and "--privileged" not in run
+    order = [c.rsplit(" make ", 1)[1] for c in fake.calls if " make " in c]
+    assert order == ["build", "up", "ready", "seed", "test", "down"]
+    assert "docker rm -f" in fake.calls[-1] and not Path(sb.instance.state_dir).exists()
+
+
+def test_network_allowed_and_disk_unsupported(repo, fake):
+    fake.fail["--storage-opt"] = ("--storage-opt is supported only for ...", 1)
+    with sandbox(repo, fake, profile="net") as sb:
+        assert sb.instance.unenforced == ["disk"]
+    assert all("--network bridge" in c for c in fake.having("docker run"))
+
+
+def test_host_allow_list_fails_closed(repo, fake):
+    git(repo, "checkout", "-q", "main")
+    (repo / ".heliograph" / "sandbox.yaml").write_text(CONFIG.replace('["*"]', '["pypi.org"]'))
+    git(repo, "commit", "-am", "hosts")
+    with pytest.raises(ConfigError):
+        sandbox(repo, fake, profile="net").__enter__()
+    assert not fake.having("docker run")
+
+
+def test_env_file_symlink_outside_repo_is_refused(repo, fake):
+    (repo / ".env.sandbox").unlink()
+    (repo / ".env.sandbox").symlink_to("/etc/hostname")
+    with pytest.raises(SandboxError):
+        sandbox(repo, fake).__enter__()
+    assert not fake.having("docker run")
+
+
+def test_vm_backend_not_implemented(repo):
+    with pytest.raises(ConfigError):
+        Sandbox(repo, profile="stack")
+
+
+@pytest.mark.parametrize("needle", ["docker run", "tar -x", "make build"])
+def test_teardown_on_failure(repo, fake, needle):
+    fake.fail[needle] = ("boom", 99)
+    with pytest.raises(SandboxError):
+        with sandbox(repo, fake) as sb:
+            sb.deploy()
+    assert fake.having("docker rm -f")
+    assert not (Path(repo).parent / "state" / "instances" / "t1").exists()
+
+
+@pytest.mark.parametrize("needle", ["docker build", "make build"])
+def test_teardown_on_interrupt(repo, fake, needle):
+    fake.fail["image inspect"] = ("missing", 1)
+    before = signal.getsignal(signal.SIGTERM)
+    fake.raise_on[needle] = lambda: signal.raise_signal(signal.SIGTERM)
+    with pytest.raises(KeyboardInterrupt):
+        with sandbox(repo, fake) as sb:
+            sb.deploy()
+    assert fake.having("docker rm -f")
+    assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_ready_retries(repo, fake, monkeypatch):
+    monkeypatch.setattr("sandbox.lifecycle.READY_INTERVAL_S", 0)
+    fake.fail["make ready"] = ("not yet", 2)
+    with sandbox(repo, fake) as sb:
+        sb.ready()
+    assert len(fake.having("make ready")) == 3
+
+
+def test_up_stays_until_down_and_name_is_not_reused(repo, fake):
+    sb = up(repo, backend=ContainerBackend(fake), name="t1")
+    assert not fake.having("docker rm")
+    assert fake.having("docker run")[0].endswith(str(2**31 - 1))
+    with pytest.raises(SandboxError, match="already exists"):
+        sandbox(repo, fake).__enter__()
+    assert not fake.having("docker rm")
+    assert down("t1", ContainerBackend(fake))
+    assert fake.having("make down") and fake.having("docker rm -f")
+    assert not down("t1", ContainerBackend(fake))
+    assert Path(sb.instance.results_dir).is_dir()
+
+
+def test_cli_errors(repo, capsys):
+    assert main(["down", "nothing"]) == 1
+    assert main(["up", "--repo", str(repo), "--profile", "nope"]) == 1
+    assert "unknown profile" in capsys.readouterr().err
