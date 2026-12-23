@@ -7,6 +7,9 @@ still moving).
 
 ## [Unreleased]
 
+- channels: `/status` and `/todo` read live state. A stopped item with an unprocessed retry/drop/answer shows as queued with no
+  Retry button; they say what is running (and since when), what is queued, what is stopped on a bug, when no campaign runner
+  is alive, and any `run-epic` run in progress.
 - experiment: keys omitted from a series' `goals.yaml` (such as `usage`) now get defaults (`thresholds` is still required), and new
   `exp/<series>` branches start from the lab's default branch instead of whatever is checked out.
 - campaign: `kind:feature` epics are pulled and routed to a new handler. So far it covers the charter step: the

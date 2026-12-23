@@ -121,6 +121,58 @@ def make_gate(cdir: Path, cfg: dict, probe: Callable[[], dict] | None, now: Call
     return (lambda: gate.wait_for_room(control)), (lambda label: gate.acquire(label, control=control))
 
 
+def epic_sig(br: Callable[..., Any], epic: str) -> str:
+    """Fingerprint of what the owner can change by hand: assignee + labels of the epic and its tasks."""
+    try:
+        full = _one(br("show", epic))
+        parts: list[Any] = [full.get("assignee"), sorted(full.get("labels") or [])]
+        for d in full.get("dependents") or []:
+            if d.get("dependency_type") == "parent-child":
+                t = _one(br("show", d["id"]))
+                parts.append([d["id"], t.get("assignee"), sorted(t.get("labels") or [])])
+        return hashlib.sha1(json.dumps(parts, default=str).encode()).hexdigest()[:12]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def task_of(rec: dict) -> str | None:
+    return next((a[5:] for a in rec.get("artifacts") or [] if a.startswith("task:")), None)
+
+
+def owner_marker(br: Callable[..., Any], actor: str, epic: str, rec: dict) -> tuple[str, str] | None:
+    """What the owner did to a stopped item since its `seen` baseline and the runner has not processed yet:
+    drop | retry | answer | changed. None without a baseline. The driver and the owner's lists share this rule."""
+    seen = rec.get("seen")
+    if seen is None:
+        return None
+
+    def word(text: str) -> str:
+        w = (text or "").strip().lower().split(None, 1)
+        return w[0].rstrip(":.!,") if w else ""
+
+    def fresh(issue: str, skip: int) -> list[str]:
+        try:
+            cs = _one(br("show", issue)).get("comments") or []
+        except Exception:  # noqa: BLE001
+            return []
+        return [(c.get("text") or "") for c in cs[skip:] if isinstance(c, dict)
+                and (c.get("author") or "") != actor and not (c.get("text") or "").startswith("campaign ")]
+
+    new = fresh(epic, int(seen.get("epic", 0)))
+    if any(word(t) == "drop" for t in new):
+        return "drop", "owner asked to drop it"
+    if any(word(t) == "retry" for t in new):
+        return "retry", "retry marker on the epic"
+    t = task_of(rec)
+    if rec.get("kind") == "question" and t:
+        ans = fresh(t, int(seen.get("task", 0)))
+        if ans:
+            return "answer", ans[-1][:200]
+    if seen.get("sig") and epic_sig(br, epic) != seen["sig"]:
+        return "changed", "epic or task assignee/labels changed"
+    return None
+
+
 def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                  registry: dict[str, Callable], now: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] | None = None, dry_run: bool = False,
@@ -193,60 +245,20 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
             except Exception:  # noqa: BLE001
                 return 0
 
-        def epic_sig(epic: str) -> str:
-            """Fingerprint of what the owner can change by hand: assignee + labels of the epic and its tasks."""
-            try:
-                full = _one(br("show", epic))
-                parts: list[Any] = [full.get("assignee"), sorted(full.get("labels") or [])]
-                for d in full.get("dependents") or []:
-                    if d.get("dependency_type") == "parent-child":
-                        t = _one(br("show", d["id"]))
-                        parts.append([d["id"], t.get("assignee"), sorted(t.get("labels") or [])])
-                return hashlib.sha1(json.dumps(parts, default=str).encode()).hexdigest()[:12]
-            except Exception:  # noqa: BLE001
-                return ""
-
-        def task_of(rec: dict) -> str | None:
-            return next((a[5:] for a in rec.get("artifacts") or [] if a.startswith("task:")), None)
-
         def baseline(n: dict, rec: dict) -> dict:
             """What the owner has not yet acted on: comment counts and a fingerprint, taken once the item stopped."""
             t = task_of(rec)
-            return {"epic": n_comments(n["epic"]), "task": n_comments(t) if t else 0, "sig": epic_sig(n["epic"])}
-
-        def word(text: str) -> str:
-            w = (text or "").strip().lower().split(None, 1)
-            return w[0].rstrip(":.!,") if w else ""
+            return {"epic": n_comments(n["epic"]), "task": n_comments(t) if t else 0, "sig": epic_sig(br, n["epic"])}
 
         def owner_action(n: dict, rec: dict) -> tuple[str, str] | None:
             """(what, detail) when the owner acted on a stopped item: resolved | drop | retry | answer | changed."""
             if epic_closed(n["epic"]):
                 return "resolved", f"epic {n['epic']} closed"
-            seen = rec.get("seen")
-            if seen is None:                  # a stop recorded before this existed: start watching from now
+            if rec.get("seen") is None:       # a stop recorded before this existed: start watching from now
                 rec["seen"] = baseline(n, rec)
                 put(store.nid(n), rec)
                 return None
-            def fresh(issue: str, skip: int) -> list[str]:
-                try:
-                    cs = _one(br("show", issue)).get("comments") or []
-                except Exception:  # noqa: BLE001
-                    return []
-                return [(c.get("text") or "") for c in cs[skip:] if isinstance(c, dict)
-                        and (c.get("author") or "") != actor and not (c.get("text") or "").startswith("campaign ")]
-            new = fresh(n["epic"], int(seen.get("epic", 0)))
-            if any(word(t) == "drop" for t in new):
-                return "drop", "owner asked to drop it"
-            if any(word(t) == "retry" for t in new):
-                return "retry", "retry marker on the epic"
-            t = task_of(rec)
-            if rec.get("kind") == "question" and t:
-                ans = fresh(t, int(seen.get("task", 0)))
-                if ans:
-                    return "answer", ans[-1][:200]
-            if seen.get("sig") and epic_sig(n["epic"]) != seen["sig"]:
-                return "changed", "epic or task assignee/labels changed"
-            return None
+            return owner_marker(br, actor, n["epic"], rec)
 
         def poll_stopped() -> bool:
             """Re-read stopped items: resume (or resolve / drop) the ones the owner acted on. True if any changed."""

@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -36,7 +37,8 @@ def node(i, kind, stage=None, epic=None, **kw):
 def mk(root, cid, status, items, recs, started=T0, **st):
     cdir = root / cid
     store.save_campaign(cdir, {"id": cid, "created": iso(T0), "items": items})
-    store.save_state(cdir, {"status": status, "items": recs, "started": iso(started), **st})
+    store.save_state(cdir, {"status": status, "items": recs, "started": iso(started),
+                            "pid": os.getpid() if status in ("running", "waiting") else None, **st})
     return cdir
 
 
