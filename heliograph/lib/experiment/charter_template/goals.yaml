@@ -13,7 +13,7 @@ eval_timeout_s: 1800
 # --- Stopping: success --------------------------------------------------------------
 # SUCCESS only when EVERY metric meets its threshold on tune and then once on the held-out split.
 thresholds:                      # FROM-SOURCE: one entry per metric the scorer writes to metrics.json
-  precision: {min: 0.0}
+  precision: {min: 0.0}          # {min: x}, {max: x} (lower is better) or {min: x, max: y}; no other keys
 holdout_margin: 0.0
 
 # --- Stopping: give up --------------------------------------------------------------

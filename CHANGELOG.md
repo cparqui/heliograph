@@ -7,6 +7,8 @@ still moving).
 
 ## [Unreleased]
 
+- experiment: thresholds accept `max` as well as `min` (or both). A bad threshold spec is now refused when the series
+  starts, instead of failing after the round's run.
 - channels: `/status` and `/todo` read live state. A stopped item with an unprocessed retry/drop/answer shows as queued with no
   Retry button; they say what is running (and since when), what is queued, what is stopped on a bug, when no campaign runner
   is alive, and any `run-epic` run in progress.
