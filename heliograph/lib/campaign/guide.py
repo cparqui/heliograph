@@ -313,12 +313,36 @@ def camp_sig(cdir: Path, verb: str = "") -> str:
     return f"{st['status']}|{ctl}|{store.is_approved(store.load_campaign(cdir))}"
 
 
-def park_sig(root: Path, epic: str) -> str | None:
-    """Signature of the epic's stopped record (any of its nodes), so a button goes stale once it moved on."""
-    for cid in store.list_ids(root):
-        rec = store.load_state(Path(root) / cid)["items"].get(epic)
-        if rec and rec.get("status") in ("parked", "failed", "paused"):
-            return f"{rec['status']}|{rec.get('reason')}|{rec.get('kind')}|{rec.get('resumes', 0)}"
+def _age(cid: str) -> list:
+    """Sort key: c-20261220-10 is newer than c-20261220-3."""
+    return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", cid)]
+
+
+def resolve_ref(root: Path, ref: str) -> tuple[str, dict] | None:
+    """(campaign, record) that `ref` means now: the newest running/waiting/paused campaign holding it, else the newest
+    campaign with a record of it. Older campaigns' leftovers never win. The record is {} if not started there yet."""
+    newest = None
+    for cid in sorted(store.list_ids(root), key=_age, reverse=True):
+        cdir = Path(root) / cid
+        try:
+            st = store.load_state(cdir)
+            rec = st["items"].get(ref)
+            if st.get("status") in ("running", "waiting", "paused"):
+                if rec is not None or any(store.nid(i) == ref for i in store.load_campaign(cdir)["items"]):
+                    return cid, rec or {}
+        except Exception:  # noqa: BLE001 - one unreadable campaign must not hide the others
+            continue
+        if rec is not None and newest is None:
+            newest = cid, rec
+    return newest
+
+
+def park_sig(root: Path, ref: str) -> str | None:
+    """Signature of the ref's stopped record, so a button goes stale once it moved on."""
+    found = resolve_ref(root, ref)
+    rec = found[1] if found else {}
+    if rec.get("status") in ("parked", "failed", "paused"):
+        return f"{rec['status']}|{rec.get('reason')}|{rec.get('kind')}|{rec.get('resumes', 0)}"
     return None
 
 
@@ -373,7 +397,8 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
                         gate_epic[a[5:]] = it["epic"]
             if rec.get("status") in ("parked", "failed"):      # a usage pause resumes by itself: not stopped
                 epic = it["epic"]
-                if beads.closed(epic) or done_elsewhere(root, epic, cid):
+                if beads.closed(epic) or done_elsewhere(root, epic, cid) \
+                        or (resolve_ref(root, store.nid(it)) or (cid,))[0] != cid:
                     continue                      # resolved: closed or finished in another campaign
                 meaning, steps, retry = park_fix(rec.get("reason"), epic, owner, retry_parked, rec.get("kind"))
                 q = question_of(rec)
