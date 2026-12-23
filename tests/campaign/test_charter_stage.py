@@ -255,6 +255,46 @@ def test_checked_out_charter_branch_is_not_moved(tmp_path):
     assert _git(lab, "rev-parse", "charter/s1") == old
 
 
+def test_charter_only_on_its_branch_reaches_the_series_and_a_parked_item_retries(tmp_path, monkeypatch):
+    w, series = setup(tmp_path)
+    lab = series.lab_root
+    g_ = lambda *a: subprocess.run(["git", "-C", str(lab), *a], capture_output=True, text=True, check=True).stdout.strip()  # noqa: E731
+    g_("config", "user.email", "t@example.com")
+    g_("config", "user.name", "t")
+    g_("commit", "-q", "--allow-empty", "-m", "init")
+    g_("checkout", "-q", "-b", "agent-rae/task-E1.1")
+    write_charter(series)
+    g_("add", "-A")
+    g_("commit", "-qm", "charter")
+    sha = g_("rev-parse", "HEAD")
+    g_("checkout", "-q", "-b", "exp/s1", "HEAD~1")
+    assert not series.goals_file.exists()
+    w.plans["E1.1"] = [World.ready()]
+    run(w, lab)
+    (g,) = gates(w)
+    assert f"Charter commit: {sha}" in g["description"]
+    g.update(status="closed", close_reason="approved: ok")
+    seen = []
+    monkeypatch.setattr(h, "_launch", lambda s, c, p: (seen.append(s.goals_file.read_text()), (1, "boom"))[1])
+    assert run(w, lab).reason == "boom" and seen == ["goal: x\n"]
+    assert run(w, lab).reason == "boom" and len(g_("log", "--format=%H", "exp/s1").split()) == 2   # brought over once
+
+
+def test_gate_filed_without_a_commit_refuses_a_branch_changed_after_approval(tmp_path):
+    w, series = setup(tmp_path)
+    lab = series.lab_root
+    g_ = lambda *a: subprocess.run(["git", "-C", str(lab), *a], capture_output=True, text=True, check=True)  # noqa: E731
+    g_("config", "user.email", "t@example.com")
+    g_("config", "user.name", "t")
+    g_("commit", "-q", "--allow-empty", "-m", "init")
+    g_("branch", "charter/s1")
+    w.plans["E1.1"] = [World.ready()]
+    run(w, lab)
+    (g,) = gates(w)
+    g.update(status="closed", close_reason="approved: ok", closed_at="2001-01-01T00:00:00.123456789Z",
+             description="filed before commits were recorded")
+    r = run(w, lab)
+    assert r.status == "parked" and "changed after" in r.reason
 def _blocked_and_answered(tmp_path):
     w, series = setup(tmp_path)
     w.issues["E1.1"]["status"] = "blocked"

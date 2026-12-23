@@ -15,6 +15,7 @@ class Action:
     id: str       # opaque callback payload (<= 64 bytes for Telegram); empty for URL buttons
     label: str
     url: str | None = None   # URL button: opens a link, sends nothing back
+    wide: bool = False       # long label: give the button its own row
 
 
 @dataclass

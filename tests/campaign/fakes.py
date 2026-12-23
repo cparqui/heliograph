@@ -109,6 +109,7 @@ class World:
             self.add(gid, opt.get("--type", "task"), assignee=opt.get("--assignee"),
                      parent=opt.get("--parent"), labels=opt.get("--labels", "").split(","))
             self.issues[gid]["title"] = a[1]
+            self.issues[gid]["description"] = opt.get("--description", "")
             return [self.view(gid)]
         if cmd == "update":
             check_flags("update", args, UPDATE_FLAGS)
