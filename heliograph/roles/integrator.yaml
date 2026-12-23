@@ -59,6 +59,8 @@ default_directives:
       then close the br task.
   - name: pr-ownership
     content: |
+      Unless the dispatch envelope says `MODE: feature` (then merge into its
+      BASE_BRANCH as told there: no PR, no gate), do the following.
       Opening the epic → main PR is your responsibility when all task children are
       merged and the epic's acceptance criteria are met. PR body links the
       initiative's exec summary + TDD + the build epic's br ID. Then file

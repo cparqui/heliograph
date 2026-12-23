@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from ..epic import branching
 from ..types import Ctx, Result
 from usage import UsageHalt, UsageInterrupted
 
@@ -538,7 +539,39 @@ class _Build:
                 return g
         return None
 
+    def branching(self) -> tuple[str | None, bool]:
+        try:
+            return branching(self.epic.get("description"))
+        except ValueError as exc:
+            raise self.park(f"invalid campaign block on {self.epic_id}: {exc}")
+
+    def unmerged_repos(self, base: str) -> list[str]:
+        """Repos of this epic where `epic/<id>` is not verifiably contained in `base`."""
+        meta = Path(self.ctx.meta_repo)
+        bad = []
+        for slug in sorted({_label(t, "repo") or _label(self.epic, "repo") or "" for t in self.engineer_tasks()}):
+            repo = meta / slug if slug and (meta / slug / ".git").exists() else meta
+            p = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor",
+                                f"refs/heads/epic/{self.epic_id}", f"refs/heads/{base}"], capture_output=True)
+            if p.returncode != 0:
+                bad.append(slug or meta.name)
+        return bad
+
+    def finish_feature(self, base: str) -> Result:
+        """Feature mode: the round ends at the merge into the feature branch; no PR, no gate."""
+        branch = f"epic/{self.epic_id}"
+        bad = self.unmerged_repos(base)
+        if bad:
+            raise self.park(f"integrator finished but {branch} is not merged into {base} in: {', '.join(bad)}",
+                            artifacts=[f"branch:{branch}"], kind="review")
+        self.log("feature_merged", base=base)
+        return Result("done", f"build epic {self.epic_id}: {branch} merged into {base}", None,
+                      [f"branch:{branch}", f"base:{base}"], self.cost())
+
     def finish(self) -> Result:
+        base, feature = self.branching()
+        if feature:
+            return self.finish_feature(base)
         pr = self.find_pr()
         gate = self.find_gate()
         branch = f"epic/{self.epic_id}"
@@ -582,6 +615,7 @@ class _Build:
         self.load()
         if self.epic.get("status") == "closed":
             raise _Exit(Result("done", f"epic {self.epic_id} already closed", None, [], self.cost()))
+        self.branching()      # a bad base/mode setting parks before anything is dispatched
         eng, integ = self.engineer_tasks(), self.integrator_tasks()
         if not eng:      # an umbrella epic: no engineer task of its own, only child epics (see handlers/plan.py)
             from . import plan as plan_stage

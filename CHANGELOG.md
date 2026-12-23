@@ -7,6 +7,9 @@ still moving).
 
 ## [Unreleased]
 
+- campaign/dispatch: an epic's `campaign` block can name a `base:` branch its epic branch is cut from (default main),
+  and `mode: feature`: the integrator merges into that branch with no PR and no gate, and the build handler counts the
+  epic done once the merge is verified.
 - channels: `/todo` now sends one message with a titled button per item (paged, 8 per page); the full item and its
   actions are sent only when tapped.
 - channels: fixed answers and Retry/Drop being dropped when an older campaign held the same ref (the current campaign,
