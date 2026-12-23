@@ -14,7 +14,7 @@ DEFAULTS: dict[str, Any] = {
     # Epics carrying one of these labels are never pulled. needs:plan / needs:charter are NOT here: such epics are
     # pulled with plan / charter stage nodes in front of them (see USAGE.md, "Campaign subgraph").
     "exclude_labels": ["hold"],
-    "kinds": ["build", "experiment", "design"],  # epic kinds with a handler; any other kind: label is excluded
+    "kinds": ["build", "experiment", "design", "feature"],  # epic kinds with a handler; any other kind: label is excluded
     "stage_work": {"plan": 1.0, "charter": 1.0, "gate": 0.0},
     "satisfied_by_done_kinds": ["experiment"],   # kinds whose handler's `done` satisfies dependents (others need the epic closed)
     # An experiment epic's charter stage comes `after` its open blockers of these kinds (the build it measures);

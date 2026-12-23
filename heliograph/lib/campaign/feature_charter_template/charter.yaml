@@ -1,0 +1,19 @@
+goal: >
+  What the feature is and what it must do, in the owner's terms.
+repos:                     # directory names under the meta repo; sandbox = a profile in that repo's sandbox.yaml
+  service-a: {sandbox: default}
+acceptance:                # each must pass; some may live only in protected/
+  - id: A1
+    behaviour: Uploading a CSV produces one record per row.
+    check: protected/cases/a1.sh
+metrics: []                # - {name: import_seconds, by: [rows], values: [10, 1000], max: {"1000": 60}}
+off_limits: []             # paths, APIs, behaviours that must not change
+decisions: []              # choices already made, so agents do not ask again
+stop:
+  max_rounds: 6
+  plateau_rounds: 2        # rounds without fewer open serious findings
+  quiet_rounds: 1          # exploration rounds with no new serious finding
+explore:
+  max_probes: 40           # per round
+  patience: 15             # end exploration after this many probes in a row with nothing new
+usage: {}                  # same keys as experiment goals.yaml
