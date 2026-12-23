@@ -119,7 +119,7 @@ A campaign is a subgraph of nodes, listed topologically in `campaign.yaml`; each
 
 | node | id | kind |
 |---|---|---|
-| epic | the epic id | its `kind:` label (build / experiment / design) |
+| epic | the epic id | its `kind:` label (build / experiment / design / feature) |
 | stage | `<epic>#plan`, `<epic>#charter` | `plan`, `charter` (epics labelled `needs:plan` / `needs:charter`) |
 | gate | `<epic>#plan-gate`, `<epic>#charter-gate`, or an open gate task's own id | `gate` |
 
@@ -176,6 +176,11 @@ children close, and the driver then closes the umbrella epic itself.
 **What is waiting on me.** `campaign show <id>`, `campaign todo` and the digest list every awaited gate with the
 exact action (`br close <gate> --reason "approved: ..."`, a `revise:` comment, or "merge the PR, then close the
 gate") and the nodes it unblocks.
+
+**Feature epics** (`kind:feature`, `designs/qa-loop/qa-loop.md`). Only the charter step exists. The epic's
+`role:researcher` task drafts `features/<epic>/` (see `feature_charter_template/README.md`); the handler validates it,
+files `gate:charter` and pauses the item. Resume the campaign after closing the gate. After `approved:` it creates
+`feature/<epic>` in each repo and parks, since rounds are not implemented. A change to any approved file parks it.
 
 ## Keeping project repos current (`gitsync`)
 

@@ -182,13 +182,24 @@ class _Charter(_Build):
                                  "file the charter for approval again")
         return sha
 
+    def subject(self) -> str:
+        return f"series {self.series.name}"
+
+    def charter_ready(self) -> bool:
+        """With no gate at all: may a charter that is already there be used as is?"""
+        return not charter_needed(self.series)
+
+    def revision_sent(self, t: dict, g: dict) -> bool:
+        """True if `g`'s revision was already dispatched and should be picked up rather than counted again."""
+        return False
+
     def draft(self, action: str | None) -> _Exit:
         t = self.researcher_task()
         if t is None:
             raise self.park(f"no {RESEARCHER_LABEL} task under {self.epic_id}: file one to draft the charter")
         if self.ctx.dry_run:
             raise _Exit(Result("done", f"dry run: would dispatch {t['id']} ({action or 'start'}) to draft the charter "
-                               f"of series {self.series.name}, then file {CHARTER_GATE}", None, [], self.cost()))
+                               f"of {self.subject()}, then file {CHARTER_GATE}", None, [], self.cost()))
         if action == "revise" and t["status"] in ("ready_for_merge", "closed"):
             self.br("update", t["id"], "--status", "in_progress", *(["--actor", self.pm] if self.pm else []), json=False)
             t = self.reload_task(t["id"])
@@ -219,6 +230,8 @@ class _Charter(_Build):
                     return None
                 if why.lower().startswith("revise"):
                     t = self.researcher_task()
+                    if t is not None and self.revision_sent(t, g):
+                        return self.draft(None).result
                     if t is None or self.revise_count(t) >= 1:
                         raise self.park(f"charter revision limit reached after {g['id']}: {why[:200]}")
                     self.br("comments", "add", t["id"], "--actor", self.pm or "campaign", "--message",
@@ -226,7 +239,7 @@ class _Charter(_Build):
                     self.log("charter_revise", gate=g["id"], text=why[:200])
                     return self.draft("revise").result
                 raise self.park(f"{CHARTER_GATE} {g['id']} closed without approved:/revise: ({why[:100] or 'no reason'})")
-            if not charter_needed(self.series):
+            if self.charter_ready():
                 return None
             return self.draft(None).result
         except _Exit as e:
