@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -94,6 +95,32 @@ def halt_kind(reason: str | None) -> str:
 
 
 TERMINAL_KINDS = {"success", "plateau", "max_rounds"}
+
+
+# --- Thresholds -----------------------------------------------------------------------------
+
+
+def _number(v: object) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def check_thresholds(thresholds: object) -> None:
+    """Refused unless `thresholds` is {metric: {min: x, max: y}} with at least one bound per metric."""
+    if not isinstance(thresholds, dict) or not thresholds:
+        raise Refused("goals.yaml needs `thresholds`: at least one `metric: {min: x}` or `metric: {max: x}`")
+    for name, spec in thresholds.items():
+        if not (isinstance(spec, dict) and spec and set(spec) <= {"min", "max"}
+                and all(_number(v) for v in spec.values()) and spec.get("min", -math.inf) <= spec.get("max", math.inf)):
+            raise Refused(f"goals.yaml threshold {name!r} is {spec!r}: use min and/or max with numbers (min <= max)")
+
+
+def threshold_gap(name: str, spec: dict, metrics: dict, margin: float = 0.0) -> float:
+    """How far a metric is outside its bounds, each widened by `margin`; 0 if inside."""
+    # A missing metric counts as 0 against a min. Against a max, 0 would pass, so it is an error.
+    v = metrics.get(name, None if "max" in spec else 0.0)
+    if not _number(v):
+        raise RuntimeError(f"scorer gave no finite number for threshold metric {name!r}: {v!r}")
+    return max(0.0, spec.get("min", -math.inf) - margin - v, v - spec.get("max", math.inf) - margin)
 
 
 # --- Lab / series layout --------------------------------------------------------------------
@@ -375,6 +402,13 @@ class Driver:
                 g[key] = default
         return g
 
+    def check_goals(self) -> None:
+        try:
+            g = self.goals()
+        except (yaml.YAMLError, AttributeError, TypeError, ValueError) as exc:
+            raise Refused(f"cannot read goals.yaml: {str(exc)[:200]}") from exc
+        check_thresholds(g.get("thresholds"))
+
     # -- Claude calls and usage --------------------------------------------------------------
     def claude(self, st: dict, prompt: str, model: str, label: str) -> str:
         g = self.goals()
@@ -565,7 +599,7 @@ class Driver:
                     raise RuntimeError(f"{name} failed; see {rd / (name + '.log')}")
         metrics = json.loads((rd / "metrics.json").read_text())
         self.evaluate_other_models(g, spec["run_cmd"], rd, timeout, g["scorer"]["tune_cmd"], "metrics_by_model.json")
-        short = sum(max(0.0, t["min"] - metrics.get(k, 0.0)) for k, t in g["thresholds"].items())
+        short = sum(threshold_gap(k, t, metrics) for k, t in g["thresholds"].items())
         st["shortfalls"].append(round(short, 4))
         if short == 0:
             hold = g["scorer"]["holdout_cmd"]
@@ -576,7 +610,7 @@ class Driver:
                 hm = json.loads((rd / "metrics_holdout.json").read_text())
                 self.evaluate_other_models(g, spec["run_cmd"], rd, timeout, hold, "metrics_holdout_by_model.json")
                 margin = g.get("holdout_margin", 0.0)
-                missed = {k: hm.get(k, 0.0) for k, t in g["thresholds"].items() if hm.get(k, 0.0) < t["min"] - margin}
+                missed = {k: hm.get(k, 0.0) for k, t in g["thresholds"].items() if threshold_gap(k, t, hm, margin) > 0}
                 if not missed:
                     self.s.save_state(st)
                     raise Halt("SUCCESS: all thresholds met on the tuning split and the held-out split "
@@ -590,6 +624,7 @@ class Driver:
 
     def run_loop(self) -> dict:
         """Run until a halt; returns the `halted` record ({"reason", "at"}). Raises Refused if it will not start."""
+        self.check_goals()  # before any state change, usage probe or Claude call
         st = self.s.load_state()
         st["halted"] = None
         saved = {k: v for k, v in st["protected"].items() if "__pycache__" not in k}  # older state files hashed .pyc
@@ -599,6 +634,7 @@ class Driver:
         self.s.save_state(st)  # so `status` stops showing the previous halt as soon as we are running again
         try:
             while True:
+                self.check_goals()  # goals.yaml is re-read every step, so an edit can break it mid-run
                 self.check_budget(st)
                 self.out(f"[{now()}] round {st['round']} step {st['step']}", flush=True)
                 entry = {"at": now(), "round": st["round"], "step": st["step"]}

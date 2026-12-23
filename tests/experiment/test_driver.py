@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 from experiment import driver as xd
 
@@ -453,3 +454,52 @@ def test_second_series_does_not_stack_on_the_first(lab, committed_on):
     assert "first series result" not in g("log", "--format=%s")
     assert second.goals_file.exists()
     assert xd.Series(lab, "s1").goals_on_branch() is not None
+
+
+def _set_thresholds(lab, spec, margin=0.0):
+    f = lab / "workflows" / "experiment" / "series" / "s1" / "goals.yaml"
+    g = yaml.safe_load(f.read_text())
+    g.update(thresholds=spec, holdout_margin=margin, max_rounds=1)
+    f.write_text(yaml.safe_dump(g))
+    subprocess.run(["git", "commit", "-qam", "thresholds"], cwd=lab, check=True)
+    subprocess.run(["git", "checkout", "-q", "-b", "work"], cwd=lab, check=True)
+
+
+@pytest.mark.parametrize("spec,tune,hold,margin,shortfall,kind", [
+    ({"max": 0.5}, 0.75, 0.0, 0.0, 0.25, "max_rounds"),
+    ({"max": 0.5}, 0.5, 0.5, 0.0, 0.0, "success"),
+    ({"max": 0.5}, 0.25, 0.625, 0.25, 0.0, "success"),
+    ({"max": 0.5}, 0.25, 0.875, 0.25, 0.0, "max_rounds"),
+    ({"min": 0.5}, 0.25, 0.9, 0.0, 0.25, "max_rounds"),
+    ({"min": 0.5}, 0.75, 0.375, 0.25, 0.0, "success"),
+    ({"min": 0.5}, 0.75, 0.125, 0.25, 0.0, "max_rounds"),
+    ({"min": 0.25, "max": 0.5}, 0.125, 0.3, 0.0, 0.125, "max_rounds"),
+    ({"min": 0.25, "max": 0.5}, 0.75, 0.3, 0.0, 0.25, "max_rounds"),
+    ({"min": 0.25, "max": 0.5}, 0.375, 0.375, 0.0, 0.0, "success"),
+    ({"min": 0.25, "max": 0.5}, 0.375, 0.75, 0.0, 0.0, "max_rounds"),
+])
+def test_min_max_thresholds(lab, monkeypatch, spec, tune, hold, margin, shortfall, kind):
+    _set_thresholds(lab, {"precision": spec}, margin)
+    monkeypatch.setenv("FAKE_PRECISION", str(tune))
+    monkeypatch.setenv("FAKE_HOLD", str(hold))
+    s = xd.Series(lab, "s1")
+    assert xd.halt_kind(xd.run_series(s)["reason"]) == kind
+    assert s.load_state()["shortfalls"] == [shortfall]
+
+
+@pytest.mark.parametrize("thresholds", [
+    None, {}, [], {"precision": None}, {"precision": {}}, {"precision": 0.5}, {"precision": {"mx": 0.5}},
+    {"precision": {"min": 0.1, "target": 1}}, {"precision": {"max": "low"}}, {"precision": {"max": None}},
+    {"precision": {"max": float("nan")}}, {"precision": {"min": 1, "max": 0}},
+])
+def test_bad_threshold_spec_is_refused_before_anything_runs(lab, thresholds):
+    _set_thresholds(lab, thresholds)
+    s = xd.Series(lab, "s1")
+    with pytest.raises(xd.Refused, match="threshold"):
+        xd.run_series(s)
+    assert not s.state.exists() and not (s.dir / "rounds").exists()
+
+
+def test_max_metric_missing_from_scorer_is_not_a_pass():
+    with pytest.raises(RuntimeError, match="bias"):
+        xd.threshold_gap("bias", {"max": 0.01}, {})

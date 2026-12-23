@@ -37,6 +37,13 @@ driver holds `driver.pid`. Refusals exit with code 2 (`refused: ...` on stderr).
 ```
 Generic prompts (`plan.md`, `implement.md`) live in `lib/experiment/prompts/`.
 
+## Thresholds
+
+Each metric takes `{min: x}`, `{max: x}` or both; bounds are inclusive. Shortfall is the total distance outside the
+bounds. `holdout_margin` widens each bound on the held-out split. A missing or empty `thresholds`, an empty spec,
+another key, a non-number or `min > max` is refused before anything runs. A scorer that writes no number for a metric
+with a `max` fails the step (for `min` only, a missing metric counts as 0).
+
 ## Halts
 
 `SUCCESS` (tune thresholds met, then the held-out check once), `plateau`, `max_rounds`, consecutive step failures,
