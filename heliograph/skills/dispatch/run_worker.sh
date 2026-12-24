@@ -16,8 +16,43 @@ reap=()
 [ -n "${HELIOGRAPH_REAP:-}" ] && reap=(python3 "$(dirname "$0")/../../lib/proc.py")
 unset HELIOGRAPH_REAP
 
-${reap[@]+"${reap[@]}"} claude -p "$@" --output-format json >"$result.part" 2>"$errf"
-rc=$?
+# Running out of budget never fails a worker: wait, then resume its session. After 3 max-budget stops
+# spend nothing more until the owner deletes the .waiting file. (The campaign build handler sets
+# HELIOGRAPH_BUDGET_WAIT=0 and does this itself.)
+mark="${result%.json}.waiting"
+stops=0 spent=0 sid=""
+while :; do
+  if [ -z "$sid" ]; then
+    ${reap[@]+"${reap[@]}"} claude -p "$@" --output-format json >"$result.part" 2>"$errf"
+  else
+    echo "You ran out of budget. Continue the task; do not redo finished work." |
+      ${reap[@]+"${reap[@]}"} claude -p "$@" --resume "$sid" --output-format json >"$result.part" 2>"$errf"
+  fi
+  rc=$?
+  [ "${HELIOGRAPH_BUDGET_WAIT:-1}" = 0 ] && break
+  why=$(jq -r 'select(.is_error) | "\(.subtype) \(.result)"' "$result.part" 2>/dev/null)
+  grep -qiE 'error_max_budget_usd|usage limit|hit your limit|rate limit' <<<"$why" || break
+  sid=$(jq -r '.session_id // empty' "$result.part")
+  [ -n "$sid" ] || break  # nothing to resume
+  spent=$(jq -r --argjson s "$spent" '$s + (.total_cost_usd // 0)' "$result.part")
+  grep -q error_max_budget_usd <<<"$why" && stops=$((stops + 1))
+  if [ "$stops" -ge 3 ]; then
+    msg="OWNER ACTION: worker ran out of budget $stops times; waiting until $mark is deleted"
+    echo "$msg" >"$mark"
+    [ -n "${HELIOGRAPH_TASK_ID:-}" ] && br comments add "$HELIOGRAPH_TASK_ID" --actor dispatch --message "$msg" >/dev/null 2>&1
+    while [ -e "$mark" ]; do sleep "${HELIOGRAPH_BUDGET_POLL_S:-30}"; done
+    stops=0
+  else
+    wait_s=${HELIOGRAPH_BUDGET_WAIT_S:-1800}
+    echo "waiting for budget until $(date -d "+$wait_s seconds" '+%F %T')" >"$mark"
+    sleep "$wait_s"
+    rm -f "$mark"
+  fi
+done
+if [ "$spent" != 0 ]; then  # the ledger reads total_cost_usd: include the stopped attempts
+  jq -c --argjson s "$spent" '.total_cost_usd = $s + (.total_cost_usd // 0)' "$result.part" >"$result.sum" &&
+    mv -f "$result.sum" "$result.part"
+fi
 mv -f "$result.part" "$result"
 
 cost=$(jq -r '.total_cost_usd // "?"' "$result" 2>/dev/null || echo "?")

@@ -447,13 +447,22 @@ class Driver:
         # every call but the usage probe is granted its budget by the shared ledger first (see USAGE.md)
         floor, stops = step_floor_usd(st["calls"], label, model), 0
         while True:
+            self.hold_if_overspending(st, label)
             lease = None if label == "probe" else self.lease(st, label, floor)
             try:
-                return self._granted(st, lease, g, prompt, model, label)
+                text = self._granted(st, lease, g, prompt, model, label)
+                st.get("budget_stops", {}).pop(label, None)
+                return text
             except BudgetStop as exc:
                 if label == "probe":
                     raise
                 stops += 1
+                guard_usd = self.goals()["usage"]["call_guard_usd"]
+                # "full cap": the guard, or a grant that could not grow past the one that just ran out
+                if "error_max_budget_usd" in str(exc) and (lease.usd >= guard_usd or lease.usd < floor):
+                    rec = st.setdefault("budget_stops", {}).setdefault(label, {"n": 0})
+                    rec.update(n=rec["n"] + 1, guard=guard_usd)
+                    self.s.save_state(st)
                 floor = max(floor, lease.usd * 1.5)  # that grant was too small
                 end = self.clock() + min(300 * stops, 3600)
                 self.out(f"{exc}; waiting for budget until {time.strftime('%F %T', time.localtime(end))}", flush=True)
@@ -463,6 +472,21 @@ class Driver:
                 if stops == 1:
                     prompt = ("A previous attempt at this step ran out of budget. Check for output it already "
                               "wrote and finish it; do not redo finished work.\n\n" + prompt)
+
+    def hold_if_overspending(self, st: dict, label: str) -> None:
+        """After 3 budget stops at the full cap, spend no more: wait until the owner raises call_guard_usd."""
+        rec = st.get("budget_stops", {}).get(label)
+        if not rec or rec["n"] < 3 or self.goals()["usage"]["call_guard_usd"] > rec["guard"]:
+            return
+        st["waiting"] = (f"OWNER ACTION: step {label} stopped on budget {rec['n']} times at the full cap; waiting "
+                         f"until usage.call_guard_usd in goals.yaml is raised above {rec['guard']:g}")
+        self.s.save_state(st)
+        self.out(st["waiting"], flush=True)
+        while self.goals()["usage"]["call_guard_usd"] <= rec["guard"]:
+            self.check_pause_or_stop(st)
+            self.sleep(30)
+        st.pop("waiting")
+        st["budget_stops"].pop(label)
 
     def _granted(self, st: dict, lease, g: dict, prompt: str, model: str, label: str) -> str:
         usd = lease.usd if lease else g["usage"]["call_guard_usd"]
@@ -769,10 +793,17 @@ class Driver:
         except Refused:
             self.s.save_state(st)
             raise
+        finally:  # leave no uncommitted files behind: they block the next series' branch switch
+            try:
+                self.commit("save work on exit")
+            except Refused:
+                pass  # not on the series branch: never commit elsewhere
 
     # -- status ----------------------------------------------------------------------------------
     def status(self, verbose: bool = False) -> None:
         st = self.s.load_state()
+        if st.get("waiting"):
+            self.out(st["waiting"])
         u = st["usage"]
         steps, calls = st.get("steps", []), [c for c in st["calls"] if c["step"] != "probe"]
         self.out(f"round {st['round']}, next step: {st['step']}, failures: {st['failures']}")

@@ -6,9 +6,9 @@ gate. See BUILD_HANDLER.md next to this file.
 """
 from __future__ import annotations
 
+import json
 import json as _json
 import os
-import json
 import re
 import subprocess
 import time
@@ -84,6 +84,7 @@ def default_dispatch(ctx: Ctx, pm: str | None) -> Callable[..., dict]:
         cmd.append(task_id)
         p = subprocess.run(cmd, cwd=ctx.meta_repo, capture_output=True, text=True,
                            env={**os.environ, "HELIOGRAPH_META_REPO": str(ctx.meta_repo),
+                                "HELIOGRAPH_BUDGET_WAIT": "0",  # this handler does the waiting itself
                                 **({"HELIOGRAPH_WORKER_BUDGET_USD": f"{guard:g}"}
                                    if (guard := ctx.worker_usd if ctx.worker_usd is not None
                                        else (ctx.budget or {}).get("call_guard_usd")) is not None else {})})
@@ -418,6 +419,28 @@ class _Build:
         why = f"{res.get('subtype')} {res.get('result')}".lower()
         return bool(res.get("is_error")) and any(w in why for w in BUDGET_WORDS)
 
+    def hold_if_overspending(self, tid: str) -> None:
+        """After 3 max-budget stops, spend no more: wait until the owner deletes the .waiting file."""
+        path = self.result_path(tid, None)
+        if json.loads(path.read_text()).get("subtype") != "error_max_budget_usd":
+            return
+        stops = self.__dict__.setdefault("budget_stops", {})
+        stops[tid] = stops.get(tid, 0) + 1
+        if stops[tid] < 3:
+            return
+        mark = path.with_suffix(".waiting")
+        mark.write_text(f"{tid}: {stops[tid]} budget stops. Delete this file to retry.\n")
+        why = f"OWNER ACTION: {tid} ran out of budget {stops[tid]} times; waiting until {mark} is deleted"
+        self.log("budget_held", task=tid, why=why)
+        try:
+            self.br("comments", "add", tid, "--actor", "campaign", "--message", why, json=False)
+        except Exception as exc:  # noqa: BLE001 - the log line above still surfaces it
+            self.log("comment_failed", task=tid, error=str(exc))
+        while mark.exists():
+            self.check_control()
+            self.sleep(30)
+        stops[tid] = 0
+
     def do_dispatch(self, t: dict, action: str | None) -> None:
         tid = t["id"]
         if action == "revise" and self.revise_count(t) >= self.cfg["max_revisions"]:
@@ -504,6 +527,7 @@ class _Build:
                 dead_polls += 1
                 if dead_polls >= self.cfg["exit_grace_polls"] and self.budget_stopped(tid):
                     until = self.now() + 1800
+                    self.hold_if_overspending(tid)
                     self.log("usage_wait", task=tid, why="worker ran out of budget", until=until)
                     while self.now() < until:
                         self.check_control()

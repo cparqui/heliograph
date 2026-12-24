@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 import json
 import subprocess
 import sys
@@ -503,3 +504,43 @@ def test_bad_threshold_spec_is_refused_before_anything_runs(lab, thresholds):
 def test_max_metric_missing_from_scorer_is_not_a_pass():
     with pytest.raises(RuntimeError, match="bias"):
         xd.threshold_gap("bias", {"max": 0.01}, {})
+
+
+def test_budget_stops_wait_retry_and_hold_without_failing(lab, monkeypatch):
+    s = series(lab)
+    clk, lines, prompts = Clock(1_000_000.0), [], []
+    goals_text = s.goals_file.read_text()
+
+    def sleep(sec):
+        clk.sleep(sec)
+        if "waiting" in st:  # the owner raises the cap
+            s.goals_file.write_text(goals_text + "\nusage: {call_guard_usd: 50}\n")
+
+    d = xd.Driver(s, sleep=sleep, clock=clk, out=lambda m, **k: lines.append(m))
+    st = s.load_state()
+    guard = d.goals()["usage"]["call_guard_usd"]
+    monkeypatch.setattr(d, "lease", lambda *a: SimpleNamespace(usd=guard))
+
+    def granted(st_, lease, g, prompt, model, label):
+        prompts.append(prompt)
+        if len(prompts) <= 3:
+            raise xd.BudgetStop("plan: error_max_budget_usd after $1.00")
+        assert g and d.goals()["usage"]["call_guard_usd"] == 50  # 4th call only once the cap was raised
+        return "ok"
+
+    monkeypatch.setattr(d, "_granted", granted)
+    assert d.claude(st, "go", "opus", "plan") == "ok"
+    assert len(prompts) == 4 and "do not redo" in prompts[1]
+    assert any("OWNER ACTION" in line for line in lines)
+    assert not st["failures"] and not st["budget_stops"] and "waiting" not in st
+
+
+def test_failed_series_leaves_no_uncommitted_logbook(lab, tools, monkeypatch):
+    s = series(lab)
+    monkeypatch.setenv("FAKE_CLAUDE_FAIL", "1")
+    git(lab, "checkout", "-q", "-B", "work")
+    s.logbook.parent.mkdir(parents=True, exist_ok=True)
+    s.logbook.write_text("half an entry\n")
+    halted = xd.run_series(s)
+    assert "failures in a row" in halted["reason"]
+    assert not git(lab, "status", "--porcelain", "--", "docs")

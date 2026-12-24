@@ -230,3 +230,12 @@ A Claude call or dispatched build worker that stops on a budget or usage limit i
 - Build workers: the campaign waits 30 minutes, then dispatches with `resume`.
 - Other errors report the result subtype and cost, and still count toward `max_consecutive_failures`.
 - Ablation charges measured run time. A rules-only variant whose `run_cmd` rejects `--reuse` runs in full.
+
+**Spending limit on budget stops.** After 3 budget stops at the full cap nothing more is spent; the item keeps
+waiting (never fails) until the owner acts:
+
+- series step: raise `usage.call_guard_usd` in goals.yaml (`status` shows the wait);
+- build-handler or manually dispatched worker: delete the `.waiting` file next to its result (a task comment names it).
+
+Manual workers wait 30 minutes after a budget stop and resume their session (`run_worker.sh`). The series driver
+commits its own files on every exit.
