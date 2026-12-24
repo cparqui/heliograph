@@ -21,6 +21,11 @@
 
 set -euo pipefail
 
+# Any command that fails without being handled says so before the script dies (set -e alone is silent).
+# Failures inside subshells are reported once, by the parent.
+set -E
+trap 'rc=$?; [[ $BASH_SUBSHELL -gt 0 ]] || echo "dispatch.sh: ERROR: unexpected failure (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
+
 # ---------------------------------------------------------------------------
 # Shared project-addressing helpers (project_slug / project_root /
 # hindsight_api_url). The plugin ships them at the plugin-root lib/; a
@@ -486,8 +491,9 @@ TASK_BRANCH="agent-$WORKER/task-$TASK_ID"
 # a different branch), error out.
 # ---------------------------------------------------------------------------
 if [[ -e "$WORKTREE" ]]; then
+  # Under pipefail a reader must consume all of its input: exiting early kills the writer with SIGPIPE.
   EXISTING_BRANCH=$(git -C "$INNER_REPO_PATH" worktree list --porcelain 2>/dev/null \
-    | awk -v p="$WORKTREE" 'BEGIN{f=0} /^worktree / { f=($0 == "worktree " p) } /^branch / && f { sub(/^branch /,""); sub(/^refs\/heads\//,""); print; exit }')
+    | awk -v p="$WORKTREE" 'BEGIN{f=0} /^worktree / { f=($0 == "worktree " p) } /^branch / && f { sub(/^branch /,""); sub(/^refs\/heads\//,""); print }')
   if [[ -z "$EXISTING_BRANCH" ]]; then
     die "worktree path $WORKTREE exists but is not a registered git worktree (clean up first)"
   elif [[ "$EXISTING_BRANCH" != "$TASK_BRANCH" ]]; then
@@ -509,7 +515,7 @@ fi
 # reuse.)
 # ---------------------------------------------------------------------------
 if [[ "$WORKTREE_EXISTS" == 1 && -d "$WORKTREE/.venv" ]]; then
-  STALE_TMP=$(find "$WORKTREE/.venv" -maxdepth 2 -name '.tmp*' 2>/dev/null | head -5)
+  STALE_TMP=$(find "$WORKTREE/.venv" -maxdepth 2 -name '.tmp*' 2>/dev/null | sed -n '1,5p' || true)
   if [[ -n "$STALE_TMP" ]]; then
     warn "stale .venv/.tmp* dirs in $WORKTREE/.venv (signature of an interrupted uv link):"
     printf '%s\n' "$STALE_TMP" | sed 's/^/dispatch.sh:   /' >&2
