@@ -27,6 +27,9 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from .. import outcome
+from ..epic import parse_block
+from ..outcome import unmet_inputs
 from ..types import Ctx, Result
 from .build import _Build, _Exit, _issues, _one
 
@@ -103,7 +106,10 @@ class _Charter(_Build):
 
     def charter_gates(self) -> list[dict]:
         return [t for t in self.tasks.values() if t.get("issue_type") == "gate"
-                and CHARTER_GATE in (t.get("labels") or [])]
+                and CHARTER_GATE in (t.get("labels") or [])
+                # a reopened epic has a new series: the old series' approval does not carry over
+                and (not (series := getattr(self, "series", None)) or "charter — " not in (t.get("title") or "")
+                     or t["title"].endswith(f"charter — {series.name}"))]
 
     def task_branch(self) -> str | None:
         t = self.researcher_task()
@@ -148,7 +154,8 @@ class _Charter(_Build):
         sha = _git(self.series.lab_root, "rev-parse", "--verify", "--quiet", f"refs/heads/charter/{self.series.name}^{{commit}}")
         desc = (f"## What's being approved\n\nCharter of series {self.series.name} for {self.epic_id}: "
                 f"goals.yaml, protected/ scorer and tests, baseline numbers (CHARTER.md).\n\n"
-                f"{summary}\n" + (f"Charter commit: {sha}\n" if sha else "") + f"\n## How to respond\n\nClose this task with --reason "
+                f"{summary}\n" + (f"{note}\n" if (note := unmet_inputs(self.br, self.epic_id)) else "")
+                + (f"Charter commit: {sha}\n" if sha else "") + f"\n## How to respond\n\nClose this task with --reason "
                 f"\"approved: ...\" to let the series run, or \"revise: <what to change>\" for one revision.")
         args = ["create", f"Gate: charter — {self.series.name}", "--type", "gate", "--priority", "1",
                 "--assignee", self.cfg["gate_assignee"], "--labels", f"{CHARTER_GATE},initiative:{slug}",
@@ -265,6 +272,45 @@ def run_charter(epic_id: str, ctx: Ctx) -> Result:
     return Result("done", f"charter of series {name} is in place", None, [f"lab-branch:{series.branch}"])
 
 
+def backfill(br, meta_repo, cfg: dict, epic_ids: list[str] | None = None, lab_root: str | None = None,
+             actor: str | None = None, dry_run: bool = False) -> list[str]:
+    """Apply the outcome to experiments that finished before outcomes were recorded, from their series state.
+    Series that crashed, halted for another reason or never ran are left open."""
+    ids = list(epic_ids or [])
+    if not ids:
+        # every initiative: the experiments need not belong to the one being pulled now
+        ids = [i["id"] for i in _issues(br("list", "--type", "epic", "--status", "open", "--limit", "0", "--label",
+                                           "kind:experiment"))]
+    out = []
+    given = lab_root or (cfg.get("budget") or {}).get("lab_root")
+    for eid in ids:
+        epic = _one(br("show", eid))
+        name = parse_block(epic.get("description")).get("series")
+        if not name:
+            out.append(f"{eid}: left open (no series named on the epic)")
+            continue
+        repo = next((lb[5:] for lb in epic.get("labels") or [] if lb.startswith("repo:")), None)
+        own = Path(meta_repo) / repo if repo else None      # else the epic's own repo, else the usual default
+        lab = xd.resolve_lab_root(given or (own if own and own.is_dir() else None), meta_repo)
+        series = xd.Series(lab, name, (cfg.get("budget") or {}).get("branch"))
+        halted = series.load_state().get("halted") or {}
+        kind = xd.halt_kind(halted.get("reason"))
+        if epic.get("status") == "closed" or kind not in xd.TERMINAL_KINDS:
+            out.append(f"{eid}: skipped ({'already closed' if epic.get('status') == 'closed' else 'series has not finished'})")
+            continue
+        label = outcome.MET if kind == "success" else outcome.NOT_MET
+        reason = f"{halted.get('reason')}; final metrics {_metrics_line(series)}; lab-branch:{series.branch}"
+        if dry_run:
+            out.append(f"{eid}: would close as {label} ({reason})")
+            continue
+        try:
+            outcome.record(br, eid, kind == "success", reason, actor)
+            out.append(f"{eid}: closed as {label}")
+        except outcome.Refused as e:
+            out.append(f"{eid}: not closed, {e}")
+    return out
+
+
 def run(epic_id: str, ctx: Ctx) -> Result:
     cfg = ctx.budget or {}
     name = cfg.get("series")
@@ -313,7 +359,8 @@ def run(epic_id: str, ctx: Ctx) -> Result:
         summary = f"series already complete: {halted.get('reason')}, final metrics {_metrics_line(series)}"
         if kind != "success":
             summary += " (success criterion not met)"
-        return Result("done", summary, None, artifacts, {"rounds": st.get("round")})
+        return Result("done", summary, None, artifacts, {"rounds": st.get("round")},
+                      outcome="met" if kind == "success" else "not-met")
 
     # 2. campaign controls
     for ctl in ("STOP", "PAUSE"):
@@ -338,8 +385,9 @@ def run(epic_id: str, ctx: Ctx) -> Result:
     metrics = _metrics_line(series)
     log("series_halt", kind=kind, reason=reason, metrics=metrics)
     if kind == "success":
-        return Result("done", f"series {name} succeeded: {reason}; final metrics {metrics}", None, artifacts, cost)
+        return Result("done", f"series {name} succeeded: {reason}; final metrics {metrics}", None, artifacts, cost,
+                      outcome="met")
     if kind in ("plateau", "max_rounds"):
         return Result("done", f"series {name} ended without meeting the success criterion: {reason}; "
-                      f"final metrics {metrics}", None, artifacts, cost)
+                      f"final metrics {metrics}", None, artifacts, cost, outcome="not-met")
     return Result("parked", f"series {name} halted: {reason}; metrics {metrics}", reason, artifacts, cost)

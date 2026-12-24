@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from campaign import outcome
 from campaign import guide, store as cstore
 from campaign import config as cconfig
 from . import describe, view
@@ -186,7 +187,7 @@ class Bridge:
         return resolve_lab_root(None, self.meta)
 
     def _gate_item(self, g: dict) -> guide.Item:
-        it = guide.gate_item(g, self.meta, self.owner, self.gh)
+        it = guide.gate_notes(guide.gate_item(g, self.meta, self.owner, self.gh), g, self.br)
         it.title = guide.gate_title(g, guide._epic_of(g), guide.Beads(self.br))
         return it
 
@@ -199,7 +200,11 @@ class Bridge:
             text += "\n\nTap View to read it before you approve."
         acts: list[Action] = []
         approve = Action(self._cb(gid, "a", h), "Approve")
-        if ex.get("pr"):
+        if ex.get("blocked"):
+            text += "\n\n" + outcome.blocked_words(ex["blocked"])
+            if ex.get("pr"):
+                acts.append(Action("", f"Open PR #{ex['pr']}", url=ex["pr_url"]))
+        elif ex.get("pr"):
             acts.append(Action("", f"Open PR #{ex['pr']}", url=ex["pr_url"]))
             if ex.get("pr_state") is None:
                 text += "\n\nWarning: could not check the PR state (gh unavailable); Approve is allowed, make sure it is merged."
@@ -230,13 +235,17 @@ class Bridge:
         else:
             ref = self.ch.send(text, acts)
         self.state["gates"][g["id"]] = h
+        blocked = set(self.state.get("blocked", [])) - {g["id"]}
+        self.state["blocked"] = sorted(blocked | ({g["id"]} if it.extra.get("blocked") else set()))
         self.state["refs"][ref] = g["id"]
 
     def push_gates(self, force: bool = False) -> int:
         gates = self.open_gates()
         sent = 0
         for g in gates:
-            if force or self.state["gates"].get(g["id"]) != gate_hash(g):
+            freed = (g["id"] in self.state.get("blocked", [])      # its Approve button was withheld: send again once possible
+                     and not outcome.open_blockers(self.br, self._get(g["id"], scoped=False) or g))
+            if force or freed or self.state["gates"].get(g["id"]) != gate_hash(g):
                 self._send_gate(g)
                 sent += 1
         live = {g["id"] for g in gates}
@@ -336,6 +345,8 @@ class Bridge:
             ref = self.ch.send(f"Revise {gid}: reply to this message with what should change.", ref=r.ref, force_reply=True)
             self.state["prompts"][ref] = {"gate": gid, "hash": h}
             return
+        if ex.get("blocked"):
+            return self._refused(r, g, it, h)
         warn = ""
         if ex.get("pr"):
             state, mergeable = ex.get("pr_state"), ex.get("pr_mergeable")
@@ -356,11 +367,21 @@ class Bridge:
             text, acts = self._gate_ui(g, it, h, merged_now=True)
             self.ch.edit(r.ref, text + f"\n\nPR #{ex['pr']} is merged. Next: git -C {ex['local_repo']} pull --ff-only, then press Approve.", acts)
             return
-        self.br("close", gid, "--reason", "approved: via telegram", json=False)
+        try:
+            self.br("close", gid, "--reason", "approved: via telegram", json=False)
+        except Exception:  # noqa: BLE001
+            if not outcome.open_blockers(self.br, g):
+                raise          # not a refusal we can explain: reported as any br failure
+            return self._refused(r, g, it, h)
         self.state["gates"].pop(gid, None)
         self.ch.ack(r, "approved")
         nxt = f" Next: git -C {ex['local_repo']} pull --ff-only" if ex.get("pr") else ""
         self.ch.edit(r.ref, f"Approved: {it.title}.{nxt}{warn}")
+
+    def _refused(self, r: Reply, g: dict, it: guide.Item, h: str) -> None:
+        blockers = outcome.open_blockers(self.br, g)
+        self.ch.ack(r, "not approved")
+        self.ch.send("Not approved. " + outcome.blocked_words(blockers), ref=r.ref)
 
     # -- campaign / parked-epic buttons -------------------------------------
     def _root(self) -> Path:
@@ -608,7 +629,10 @@ class Bridge:
                 del self.state["prompts"][r.ref]
                 self.ch.send("This gate changed, see the new message. Nothing was recorded.", ref=r.ref)
                 return
-            self.br("close", p["gate"], "--reason", f"revise: {t}", json=False)
+            try:
+                self.br("close", p["gate"], "--reason", f"revise: {t}", json=False)
+            except Exception:  # noqa: BLE001 - blocked gates cannot be closed: a revise: comment is read too
+                self.br("comments", "add", p["gate"], "--actor", self.owner, "--message", f"revise: {t}", json=False)
             del self.state["prompts"][r.ref]
             self.state["gates"].pop(p["gate"], None)
             self.ch.send(f"Sent back for revision: {guide.gate_title(g, guide._epic_of(g), guide.Beads(self.br))}.", ref=r.ref)

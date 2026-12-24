@@ -8,7 +8,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable
 
-from . import report, reposync, store
+from . import outcome, report, reposync, store
 from .decisions import DecisionLog, iso
 from .types import Ctx, Result
 from ledger import default_ledger
@@ -58,6 +58,19 @@ def gate_label(br: Callable[..., Any], gid: str | None) -> str:
     except Exception:  # noqa: BLE001
         return ""
     return next((lb.split(":", 1)[1] for lb in labels if lb.startswith("gate:")), "")
+
+
+def record_outcome(br: Callable[..., Any], epic: str, res: Result, actor: str, log: DecisionLog) -> None:
+    """Keep the tracker in step with an experiment that ran to the end: close it with its outcome."""
+    if res.status != "done" or not res.outcome:
+        return
+    branch = [a for a in res.artifacts if a.startswith("lab-branch:")]
+    try:
+        if outcome.record(br, epic, res.outcome == "met", "; ".join([res.summary, *branch]), actor):
+            log.decision("outcome", f"{epic}: closed as outcome:{res.outcome}", res.summary)
+    except Exception as exc:  # noqa: BLE001 - reported, never takes the campaign down
+        log.decision("outcome_failed", f"{epic}: {exc}", "apply it later with `campaign outcome`")
+        _comment(br, epic, actor, f"campaign: could not record outcome:{res.outcome}. {exc}")
 
 
 def build_ctx(meta_repo: Path, campaign_id: str, cdir: Path, cfg: dict, br: Callable[..., Any],
@@ -483,6 +496,7 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                     _comment(br, item["epic"], actor, f"campaign {camp['id']}: {res.status}"
                              + (f" ({nid})" if nid != item["epic"] else "") + f". {res.summary}"
                              + (f" Reason: {res.reason}" if res.reason else ""))
+                    record_outcome(br, item["epic"], res, actor, log)
                 if status in store.STOPPED_ITEM:
                     st["items"][nid].update(seen=baseline(item, st["items"][nid]))   # after our own comment above
                     store.save_state(cdir, st)
@@ -623,4 +637,5 @@ def run_epic(epic_id: str, cdir_root: Path, meta_repo: Path, cfg: dict, br: Call
         if not dry_run:
             _comment(br, epic_id, actor, f"run-epic: {res.status}. {res.summary}"
                      + (f" Reason: {res.reason}" if res.reason else ""))
+            record_outcome(br, epic_id, res, actor, log)
     return EXIT[res.status], res
