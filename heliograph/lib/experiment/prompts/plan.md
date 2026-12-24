@@ -33,4 +33,5 @@ goal and the success thresholds; do not edit it) and the whole logbook `{logbook
 
 Rules: never edit `{goals}` or anything under `protected/` in this series; the scorer and gold data
 belong to the owner. Never open files with `holdout` in their name or any gold data outside `protected/` summaries: held-out results are for the stopping check only. Do not run the experiment; the driver does. Stay under the usage
-guard: read only what you need.
+guard: read only what you need. Stop any server or background process you start before you finish;
+never stop one you did not start.

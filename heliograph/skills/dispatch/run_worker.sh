@@ -16,7 +16,7 @@ reap=()
 [ -n "${HELIOGRAPH_REAP:-}" ] && reap=(python3 "$(dirname "$0")/../../lib/proc.py")
 unset HELIOGRAPH_REAP
 
-"${reap[@]}" claude -p "$@" --output-format json >"$result.part" 2>"$errf"
+${reap[@]+"${reap[@]}"} claude -p "$@" --output-format json >"$result.part" 2>"$errf"
 rc=$?
 mv -f "$result.part" "$result"
 
