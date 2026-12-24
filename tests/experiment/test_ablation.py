@@ -1,3 +1,5 @@
+import itertools
+from types import SimpleNamespace
 import json
 import sys
 from pathlib import Path
@@ -270,7 +272,9 @@ def test_no_holdout_flag(tmp_path):
     assert json.loads((sd / "ablation/ablation.json").read_text())["holdout_used"] is False
 
 
-def test_max_model_hours_cutoff(tmp_path):
+def test_max_model_hours_cutoff(tmp_path, monkeypatch):
+    clock = itertools.count(0, 3600)  # every model run measures one hour
+    monkeypatch.setattr(ab, "time", SimpleNamespace(time=lambda: next(clock)))
     # two model-calling deltas, timeout 1h/run, seeds 2 -> 2h per variant; cap 3h: second variant cut after 1 run? no: skip
     rounds = [
         ({"parent": None, "delta": {}, "run_cmd": cmd(a=0, b=0)}, {"precision": .5, "recall": .6}),
@@ -319,3 +323,23 @@ def test_dry_run_writes_nothing(tmp_path, capsys):
     assert "skipped round 0: no delta" in out
     # rules-only variants listed before model-calling ones
     assert out.index("revert-r02") < out.index("revert-r01")
+
+
+def test_reuse_rejected_falls_back_to_full_runs(tmp_path, monkeypatch):
+    cmds = []
+
+    def run_one(ctx, cmd, d):
+        cmds.append(cmd)
+        d.mkdir(parents=True, exist_ok=True)
+        if "--reuse" in cmd:
+            (d / "run.log").write_text("error: unrecognized arguments: --reuse x\n")
+            return {"error": "exit 2"}
+        return {"metrics": {"precision": 0.5}}
+
+    monkeypatch.setattr(ab, "run_one", run_one)
+    monkeypatch.setattr(ab, "estimate_run_hours", lambda *a: 0.1)
+    ctx = SimpleNamespace(cfg={**ab.DEFAULTS, "seeds": [0, 1]}, out=tmp_path, say=lambda m: None,
+                          final=SimpleNamespace(dir=tmp_path / "final"), series_dir=tmp_path)
+    res = ab.run_recipe(ctx, "v", ["run.py"], True, {"model_hours": 0.0})
+    assert res["status"] == "ok" and res["runs"] == 2 and not res["rules_only"]
+    assert len(cmds) == 3 and not any("--reuse" in c for c in cmds[1:])

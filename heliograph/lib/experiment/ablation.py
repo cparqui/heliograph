@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import time
 import re
 import shlex
 import subprocess
@@ -223,7 +224,7 @@ def aggregate(runs: list) -> dict:
     return out
 
 
-def estimate_run_hours(final: Round) -> float:
+def estimate_run_hours(final: Round, series_dir: Path | None = None) -> float:
     for k in TIME_KEYS:
         v = final.metrics.get(k)
         if isinstance(v, (int, float)) and v > 0:
@@ -232,6 +233,12 @@ def estimate_run_hours(final: Round) -> float:
         v = final.spec.get(k)
         if isinstance(v, (int, float)) and v > 0:
             return v / 3600
+    state = series_dir / "state.json" if series_dir else None
+    if state and state.exists():
+        secs = sorted(e["seconds"] for e in json.loads(state.read_text()).get("steps", [])
+                      if e.get("step") == "run" and e.get("outcome") == "ok" and e.get("seconds"))
+        if secs:
+            return secs[len(secs) // 2] / 3600
     return float(final.spec.get("timeout_s", 3600)) / 3600
 
 
@@ -292,12 +299,20 @@ def run_recipe(ctx: Ctx, name: str, cmd: list, rules_only: bool, state: dict) ->
     if rules_only:
         cmd = set_flag(cmd, reuse_flag, str(final.dir))
         r = run_one(ctx, cmd, d)
-        if "error" in r:
-            return {**res, "status": "failed", "error": r["error"]}
-        return {**res, "status": "ok", "runs": 1, "metrics": r["metrics"]}
+        log = d / "run.log"
+        rejected = "error" in r and log.exists() and re.search(
+            rf"(unrecognized arguments|no such option|unknown option).*{re.escape(reuse_flag)}",
+            log.read_text(errors="replace"), re.I)
+        if not rejected:
+            if "error" in r:
+                return {**res, "status": "failed", "error": r["error"]}
+            return {**res, "status": "ok", "runs": 1, "metrics": r["metrics"]}
+        ctx.say(f"[ablate] {name}: run_cmd rejects {reuse_flag}; running in full")
+        res["rules_only"] = False
     if get_flag(cmd, reuse_flag) is not None:
         cmd = set_flag(cmd, reuse_flag, None)  # model-calling variants must re-ask the model
-    est = estimate_run_hours(final)
+    est = estimate_run_hours(final, ctx.series_dir)
+    est = state.get("run_hours", est)  # measured in this ablation
     runs = []
     for seed in cfg["seeds"]:
         sd = d / f"seed-{seed}"
@@ -308,8 +323,11 @@ def run_recipe(ctx: Ctx, name: str, cmd: list, rules_only: bool, state: dict) ->
                 return {**res, "status": "skipped",
                         "reason": f"max_model_hours {cfg['max_model_hours']} would be exceeded "
                                   f"(used {state['model_hours']:.2f}h, run ~{est:.2f}h)"}
-            state["model_hours"] += est
+        t0 = time.time()
         r = run_one(ctx, set_flag(cmd, seed_flag, seed), sd)
+        if not r.get("cached"):
+            state["run_hours"] = est = (time.time() - t0) / 3600
+            state["model_hours"] += est
         if "error" in r:
             return {**res, "status": "failed", "error": r["error"], "seed": seed}
         runs.append(r["metrics"])
