@@ -200,7 +200,7 @@ worker = '$1'
 for c in d.get('comments', []) or []:
     t = (c.get('text') or '').strip()
     a = (c.get('author') or '').strip()
-    if a and a != worker and not t.startswith('dispatch '):
+    if a and a != worker and not t.startswith(('dispatch ', 'OWNER ACTION')):
         sys.exit(0)
 sys.exit(1)
 "
@@ -712,7 +712,7 @@ latest = None
 for c in d.get('comments', []) or []:
     a = (c.get('author') or '').strip()
     t = (c.get('text') or '').strip()
-    if a and a != worker and not t.startswith('dispatch '):
+    if a and a != worker and not t.startswith(('dispatch ', 'OWNER ACTION')):
         latest = c
 if latest:
     print(latest.get('text', '').strip())
@@ -896,6 +896,10 @@ fi
 mkdir -p "$LOG_DIR"
 
 AUDIT_MSG="dispatch $ACTION → ${WORKER}:${ROLE}. dispatch_id=$DISPATCH_ID."
+if [[ -n "${HELIOGRAPH_BUDGET_RESUME:-}" ]]; then
+  AUDIT_MSG+=" (budget resume)"  # the campaign does not count these against its dispatch limits
+fi
+unset HELIOGRAPH_BUDGET_RESUME
 if [[ -n "$PM_IDENTITY" ]]; then
   br comments add "$TASK_ID" --actor "$PM_IDENTITY" --message "$AUDIT_MSG" >/dev/null \
     || warn "failed to post PM audit comment (continuing)"

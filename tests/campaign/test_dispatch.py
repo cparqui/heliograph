@@ -47,3 +47,18 @@ def test_dispatch_expected_error_is_reported_once(tmp_path):
     p = rerun(tmp_path, meta, "--action", "nonsense")
     assert p.returncode == 1
     assert "invalid --action" in p.stderr and "unexpected failure" not in p.stderr
+
+
+def test_budget_resume_is_marked_in_the_audit_comment(tmp_path, monkeypatch):
+    p, meta = dispatch(tmp_path, "plain")
+    assert p.returncode == 0, p.stderr
+    git(meta, "branch", "epic/E1")
+    git(meta, "worktree", "add", "-q", "-b", "agent-ann/task-E1.1", str(meta / ".worktrees/meta/E1.1"), "epic/E1")
+    br, said = tmp_path / "bin" / "br", tmp_path / "said"
+    br.rename(tmp_path / "bin" / "br.real")
+    br.write_text(f'#!/bin/sh\n[ "$1 $2" = "comments add" ] && echo "$@" >> {said}\nexec {br}.real "$@"\n')
+    br.chmod(0o755)
+    monkeypatch.setenv("HELIOGRAPH_BUDGET_RESUME", "1")
+    p = rerun(tmp_path, meta, "--action", "resume", "--pm", "pm")
+    assert p.returncode == 0, p.stderr
+    assert "(budget resume)" in said.read_text()

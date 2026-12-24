@@ -18,6 +18,7 @@ class Ctx:
     usage_gate: Callable[[], None] | None = None  # blocks until usage has room; raises UsageHalt / UsageInterrupted
     usage_lease: Callable[[str], Any] | None = None  # usage_lease(label) -> usage.Lease: blocks, then grants one run its budget
     worker_usd: float | None = None      # --max-budget-usd for the next dispatch (set from its lease)
+    budget_resume: bool = False          # the next dispatch resumes a budget-stopped worker
     awaiting_ok: bool = False            # run by the campaign driver: a handler may return Result(awaiting=<gate>) instead of parking
 
 @dataclass

@@ -30,6 +30,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -465,10 +466,12 @@ class Driver:
                     self.s.save_state(st)
                 floor = max(floor, lease.usd * 1.5)  # that grant was too small
                 end = self.clock() + min(300 * stops, 3600)
-                self.out(f"{exc}; waiting for budget until {time.strftime('%F %T', time.localtime(end))}", flush=True)
-                while self.clock() < end:
-                    self.check_pause_or_stop(st)
-                    self.sleep(30)
+                self.out(f"{exc}; waiting for budget until {fmt_when(end)}", flush=True)
+                with self.clears_waiting(st):
+                    self.set_waiting(st, f"step {label} waiting for budget until {fmt_when(end)}")
+                    while self.clock() < end:
+                        self.check_pause_or_stop(st)
+                        self.sleep(30)
                 if stops == 1:
                     prompt = ("A previous attempt at this step ran out of budget. Check for output it already "
                               "wrote and finish it; do not redo finished work.\n\n" + prompt)
@@ -478,31 +481,39 @@ class Driver:
         rec = st.get("budget_stops", {}).get(label)
         if not rec or rec["n"] < 3 or self.goals()["usage"]["call_guard_usd"] > rec["guard"]:
             return
-        st["waiting"] = (f"OWNER ACTION: step {label} stopped on budget {rec['n']} times at the full cap; waiting "
-                         f"until usage.call_guard_usd in goals.yaml is raised above {rec['guard']:g}")
-        self.s.save_state(st)
-        self.out(st["waiting"], flush=True)
-        while self.goals()["usage"]["call_guard_usd"] <= rec["guard"]:
-            self.check_pause_or_stop(st)
-            self.sleep(30)
-        st.pop("waiting")
+        with self.clears_waiting(st):
+            self.set_waiting(st, f"OWNER ACTION: step {label} stopped on budget {rec['n']} times at the full cap; "
+                                 f"waiting until usage.call_guard_usd in goals.yaml is raised above {rec['guard']:g}")
+            self.out(st["waiting"], flush=True)
+            while self.goals()["usage"]["call_guard_usd"] <= rec["guard"]:
+                self.check_pause_or_stop(st)
+                self.sleep(30)
         st["budget_stops"].pop(label)
+
+    def set_waiting(self, st: dict, why: str) -> None:
+        st["waiting"] = why
+        self.s.save_state(st)
+
+    @contextmanager
+    def clears_waiting(self, st: dict):
+        """Drop the `waiting` status when the wait ends, however it ends (room, pause, stop)."""
+        try:
+            yield
+        finally:
+            if st.pop("waiting", None):
+                self.s.save_state(st)
 
     def _granted(self, st: dict, lease, g: dict, prompt: str, model: str, label: str) -> str:
         usd = lease.usd if lease else g["usage"]["call_guard_usd"]
         cmd = ["claude", "-p", prompt, "--model", model, "--output-format", "stream-json", "--verbose",
                "--max-budget-usd", f"{usd:g}", "--permission-mode", "acceptEdits",
                "--allowedTools", TOOLS, "--add-dir", str(self.s.runs)]
-        t0 = time.time()
+        t0, n = time.time(), len(st["calls"])
         try:
-            text = self._call(st, cmd, model, label, t0)
-        except BaseException as exc:
-            if lease:
-                lease.release(st["calls"][-1]["usd_est"] if st["calls"] and st["calls"][-1].get("budget_stop") else None)
-            raise
-        if lease:
-            lease.release(st["calls"][-1]["usd_est"])
-        return text
+            return self._call(st, cmd, model, label, t0)
+        finally:
+            if lease:  # the cost of this call only, and only if it got as far as a result
+                lease.release(st["calls"][-1]["usd_est"] if len(st["calls"]) > n else None)
 
     def _call(self, st: dict, cmd: list[str], model: str, label: str, t0: float) -> str:
         p = proc.run(cmd, label, capture=True, cwd=self.s.lab_root)
@@ -546,7 +557,7 @@ class Driver:
         """The shared usage gate, working directly on this run's state dict (state.json `usage` etc.),
         on the machine-wide ledger so campaigns and other series see this series' usage and leases."""
         return UsageGate(None, lambda: self.goals()["usage"], probe=lambda: self.probe_windows(st),
-                         now=self.clock, sleep=self.sleep, log=self._gate_log, state=st,
+                         now=self.clock, sleep=self.sleep, log=lambda event, d: self._gate_log(event, d, st), state=st,
                          persist=lambda: self.s.save_state(st), ledger=default_ledger())
 
     def lease(self, st: dict, label: str, min_usd: float = 0.0):
@@ -554,8 +565,9 @@ class Driver:
         def control() -> None:
             self.check_pause_or_stop(st)  # raises Halt
         try:
-            return self.gate(st).acquire(f"{self.s.name}/{label}", kind="experiment", control=control,
-                                         pid=os.getpid(), min_usd=min_usd)
+            with self.clears_waiting(st):
+                return self.gate(st).acquire(f"{self.s.name}/{label}", kind="experiment", control=control,
+                                             pid=os.getpid(), min_usd=min_usd)
         except UsageHalt as exc:
             raise Halt(str(exc)) from exc
 
@@ -567,7 +579,11 @@ class Driver:
         self.claude(st, "Reply OK", "haiku", "probe")
         return self._last_win or {}
 
-    def _gate_log(self, event: str, d: dict) -> None:
+    def _gate_log(self, event: str, d: dict, st: dict | None = None) -> None:
+        if st is not None and "until" in d:  # every usage wait event carries its end time
+            what = {"usage_wait_weekly": "the weekly reset", "usage_wait_5h": "5-hour usage to drop",
+                    "usage_wait_grant": "a budget grant"}.get(event, "a usage probe")
+            self.set_waiting(st, f"waiting for {what} until {fmt_when(d['until'])}")
         if event == "usage_probe_failed":
             self.out(f"usage probe failed, retrying in 10 min: {d['error']}", flush=True)
         elif event == "usage_wait_weekly":
@@ -591,7 +607,8 @@ class Driver:
         def control() -> None:
             self.check_pause_or_stop(st)  # raises Halt
         try:
-            self.gate(st).wait_for_room(control, claude_step=st["step"] in CLAUDE_STEPS)
+            with self.clears_waiting(st):
+                self.gate(st).wait_for_room(control, claude_step=st["step"] in CLAUDE_STEPS)
         except UsageHalt as exc:
             raise Halt(str(exc)) from exc
 
@@ -756,6 +773,7 @@ class Driver:
         self.preflight()
         st = self.s.load_state()
         st["halted"] = None
+        st.pop("waiting", None)  # left over if the last run was killed mid-wait
         saved = {k: v for k, v in st["protected"].items() if "__pycache__" not in k}  # older state files hashed .pyc
         if saved and saved != self.s.protected_hashes():
             raise Refused("protected/ changed since the workflow started; refusing to continue")

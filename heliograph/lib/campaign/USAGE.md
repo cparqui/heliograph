@@ -227,7 +227,9 @@ A Claude call or dispatched build worker that stops on a budget or usage limit i
 - Series and review calls: the wait is 5 minutes per consecutive stop (up to 1 hour) and the output shows the
   time it ends. The retry is told to finish any output already written. The stopped call is recorded in spend.
 - Grants are not launched below the step's median recorded spend (opus at least $1.50, sonnet $0.75).
-- Build workers: the campaign waits 30 minutes, then dispatches with `resume`.
+- Build workers: the campaign waits 30 minutes, then dispatches with `resume`. These resumes are marked
+  `(budget resume)` and do not count against `max_integrator_dispatches`.
+- While a series waits for budget or usage, `status` shows what it waits for and until when.
 - Other errors report the result subtype and cost, and still count toward `max_consecutive_failures`.
 - Ablation charges measured run time. A rules-only variant whose `run_cmd` rejects `--reuse` runs in full.
 

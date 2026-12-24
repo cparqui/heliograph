@@ -7,7 +7,6 @@ gate. See BUILD_HANDLER.md next to this file.
 from __future__ import annotations
 
 import json
-import json as _json
 import os
 import re
 import subprocess
@@ -19,6 +18,8 @@ from typing import Any, Callable
 from ..epic import branching
 from ..types import Ctx, Result
 from usage import BUDGET_WORDS, UsageHalt, UsageInterrupted
+
+BUDGET_RESUME = "(budget resume)"       # in a dispatch audit comment: not counted against dispatch limits
 
 DEFAULTS: dict[str, Any] = {
     "task_timeout_s": 7200,          # per-task wait for ready_for_merge/blocked
@@ -66,7 +67,7 @@ def default_br(meta_repo: Path) -> Callable[..., Any]:
             raise BrError(f"{' '.join(cmd)} failed ({p.returncode}): {p.stderr.strip()[:500]}")
         if not json:
             return p.stdout
-        return _json.loads(p.stdout) if p.stdout.strip() else None
+        return json.loads(p.stdout) if p.stdout.strip() else None
     return br
 
 
@@ -85,6 +86,7 @@ def default_dispatch(ctx: Ctx, pm: str | None) -> Callable[..., dict]:
         p = subprocess.run(cmd, cwd=ctx.meta_repo, capture_output=True, text=True,
                            env={**os.environ, "HELIOGRAPH_META_REPO": str(ctx.meta_repo),
                                 "HELIOGRAPH_BUDGET_WAIT": "0",  # this handler does the waiting itself
+                                "HELIOGRAPH_BUDGET_RESUME": "1" if ctx.budget_resume else "",
                                 **({"HELIOGRAPH_WORKER_BUDGET_USD": f"{guard:g}"}
                                    if (guard := ctx.worker_usd if ctx.worker_usd is not None
                                        else (ctx.budget or {}).get("call_guard_usd")) is not None else {})})
@@ -291,7 +293,7 @@ class _Build:
         out = []
         for p in sorted(d.glob("*.meta.json")) if d.is_dir() else []:
             try:
-                m = _json.loads(p.read_text())
+                m = json.loads(p.read_text())
             except (OSError, ValueError):
                 continue
             if task_id and m.get("task_id") != task_id:
@@ -334,7 +336,8 @@ class _Build:
         return sum(1 for c in self.comments(t) if (c.get("text") or "").startswith("dispatch revise"))
 
     def dispatch_count(self, t: dict) -> int:
-        return sum(1 for c in self.comments(t) if (c.get("text") or "").startswith("dispatch "))
+        return sum(1 for c in self.comments(t) if (c.get("text") or "").startswith("dispatch ")
+                   and BUDGET_RESUME not in c["text"])
 
     def review_pending(self, t: dict) -> bool:
         """True if a non-dispatch comment by someone other than the worker follows the last dispatch audit."""
@@ -344,7 +347,7 @@ class _Build:
             if (c.get("text") or "").startswith("dispatch "):
                 last = i
         return any((c.get("author") or "") != t.get("assignee")
-                   and not (c.get("text") or "").startswith("dispatch ")
+                   and not (c.get("text") or "").startswith(("dispatch ", "OWNER ACTION"))
                    for c in cs[last + 1:])
 
     # -- blocked -----------------------------------------------------------
@@ -362,7 +365,7 @@ class _Build:
         if gate:
             return self.park(f"task {t['id']} blocked on gate {gate}", artifacts=[f"gate:{gate}"])
         owner = self.cfg["gate_assignee"]        # the owner's answer is never the reason for the block
-        real = [c for c in cs if not (c.get("text") or "").startswith(("dispatch ", "OWNER ANSWER"))
+        real = [c for c in cs if not (c.get("text") or "").startswith(("dispatch ", "OWNER ANSWER", "OWNER ACTION"))
                 and c.get("author") != owner]
         text = (real[-1].get("text") if real else "") or "(no comment)"
         asked = "question" in text.lower()
@@ -461,10 +464,11 @@ class _Build:
             else:
                 lease = self.usage_lease(f"{self.epic_id}/{tid} {action or 'start'}")
                 self.ctx.worker_usd = lease.usd if lease else None
+                self.ctx.budget_resume = action == "resume" and self.budget_stopped(tid)
                 try:
                     res = self.dispatch_fn(tid, action=action, dry_run=False)
                 finally:
-                    self.ctx.worker_usd = None
+                    self.ctx.worker_usd, self.ctx.budget_resume = None, False
                 self.dispatches += 1 if res.get("ok") else 0
             if res.get("ok"):
                 if lease:

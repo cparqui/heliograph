@@ -101,3 +101,38 @@ echo '{"is_error":false,"result":"done","total_cost_usd":1}'
         p.kill()
     assert "--resume s" in (tmp_path / "args").read_text()
     assert json.loads((tmp_path / "r.result.json").read_text())["total_cost_usd"] == 4
+
+
+def test_budget_resumes_do_not_count_against_dispatch_limits(tmp_path, monkeypatch):
+    w = World(tmp_path)
+    w.task("E1.1")
+    w.plans["E1.1"] = [(20, lambda world, tid: None)] * 3
+    _result(tmp_path, monkeypatch, subtype="usage limit")
+    ctx = w.ctx()
+    real = ctx.dispatch
+
+    def dispatch(tid, action=None, dry_run=False):
+        res = real(tid, action=action, dry_run=dry_run)
+        if ctx.budget_resume:  # what dispatch.sh does with HELIOGRAPH_BUDGET_RESUME
+            w.issues[tid]["comments"][-1]["text"] += " " + build.BUDGET_RESUME
+        return res
+
+    ctx.dispatch = dispatch
+    counts = []
+
+    class Stop(Exception):
+        pass
+
+    def hold(self, tid):
+        t = self.reload_task(tid)
+        self.br("comments", "add", tid, "--actor", "campaign", "--message", "OWNER ACTION: x", json=False)
+        counts.append((self.dispatch_count(t), self.review_pending(self.reload_task(tid))))
+        if len(counts) == 3:
+            raise Stop
+
+    monkeypatch.setattr(build._Build, "hold_if_overspending", hold)
+    try:
+        build.run("E1", ctx)
+    except Stop:
+        pass
+    assert counts == [(1, False)] * 3  # only the first dispatch counts; our own notes are not a review
