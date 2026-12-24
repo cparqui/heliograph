@@ -232,7 +232,7 @@ class Series:
         """(round, metrics) of the newest round that has a metrics.json."""
         rounds = self.dir / "rounds"
         if not rounds.is_dir():
-            return None
+            return self._branch_metrics()
         for d in sorted((p for p in rounds.iterdir() if p.is_dir() and p.name.isdigit()),
                         key=lambda p: int(p.name), reverse=True):
             m = d / "metrics.json"
@@ -241,6 +241,19 @@ class Series:
                     return int(d.name), json.loads(m.read_text())
                 except ValueError:
                     continue
+        return self._branch_metrics()
+
+    def _branch_metrics(self) -> tuple[int, dict] | None:
+        """The same, as committed on the series branch, for when another branch is checked out."""
+        rel = (self.dir / "rounds").relative_to(self.lab_root).as_posix()
+        p = git(self.lab_root, "ls-tree", "-r", "--name-only", f"refs/heads/{self.branch}", "--", rel)
+        found = re.findall(rf"^{re.escape(rel)}/(\d+)/metrics\.json$", p.stdout if p.returncode == 0 else "", re.M)
+        for num in sorted(found, key=int, reverse=True):
+            q = git(self.lab_root, "show", f"refs/heads/{self.branch}:{rel}/{num}/metrics.json")
+            try:
+                return int(num), json.loads(q.stdout)
+            except ValueError:
+                continue
         return None
 
 

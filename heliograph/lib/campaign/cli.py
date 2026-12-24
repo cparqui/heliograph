@@ -16,6 +16,8 @@ from .handlers.build import default_br
 from .pull import pull
 from .tick import tick
 
+from . import outcome
+from .handlers.experiment import backfill
 
 def meta_repo_path() -> Path:
     if os.environ.get("HELIOGRAPH_META_REPO"):
@@ -48,6 +50,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--campaign")
     p.add_argument("--json", action="store_true")
     sub.add_parser("parked", help="stopped epics of earlier campaigns that are still open, grouped by reason")
+    p = sub.add_parser("outcome", help="close finished experiments as outcome:met / outcome:not-met (no ids: all open ones)")
+    p.add_argument("epics", nargs="*")
+    p.add_argument("--lab-root")
+    p.add_argument("--dry-run", action="store_true")
+    sub.add_parser("not-met", help="list experiments that ran but did not meet their goal")
+    p = sub.add_parser("reopen", help="reopen a not-met experiment with a new idea, for the next pull")
+    p.add_argument("epic")
+    p.add_argument("--series", required=True, help="name of the new series")
+    p.add_argument("--idea", required=True)
     sub.add_parser("tick", help="one idempotent step for cron: start, continue, draft, report")
     sub.add_parser("report", help="write the digest now")
     p = sub.add_parser("status")
@@ -99,6 +110,18 @@ def main(argv: list[str] | None = None) -> int:
         code, res = run_epic(a.epic, root, meta, cfg, br, REGISTRY, dry_run=a.dry_run)
         print(f"{a.epic}: {res.status}. {res.summary}" + (f" ({res.reason})" if res.reason else ""))
         return code
+    elif a.cmd == "outcome":
+        for line in backfill(br, meta, cfg, a.epics, a.lab_root, cfg.get("actor", "campaign"), a.dry_run):
+            print(line)
+    elif a.cmd == "not-met":
+        for e in outcome.listing(br):
+            print(f"{e['id']}  {e.get('title', '')}\n    {e.get('close_reason') or ''}")
+    elif a.cmd == "reopen":
+        try:
+            outcome.reopen(br, root, a.epic, a.idea, a.series, cfg.get("actor", "campaign"))
+        except outcome.Refused as exc:
+            raise SystemExit(f"campaign reopen: {exc}")
+        print(f"reopened {a.epic} with series {a.series}; the next `campaign pull` can take it")
     elif a.cmd == "tick":
         try:
             for n in tick(meta, cfg, br, now):
