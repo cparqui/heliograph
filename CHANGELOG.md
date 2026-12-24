@@ -7,6 +7,8 @@ still moving).
 
 ## [Unreleased]
 
+- dispatch: revise and resume no longer exit silently (SIGPIPE, status 141) in a repo with many worktrees. An
+  unexpected failure now reports its exit status, line and command.
 - experiment: an experiment now runs several series (default and minimum 2, at most 5) with ablation and a researcher
   review between them; further series only while they improve significantly. `campaign reopen --resume` continues a
   finished single series. A change to scorer, criteria or data needs a gate.
