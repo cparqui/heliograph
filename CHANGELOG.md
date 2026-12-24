@@ -7,6 +7,11 @@ still moving).
 
 ## [Unreleased]
 
+- experiment: an experiment now runs several series (default and minimum 2, at most 5) with ablation and a researcher
+  review between them; further series only while they improve significantly. `campaign reopen --resume` continues a
+  finished single series. A change to scorer, criteria or data needs a gate.
+- experiment: ablation verdicts were inverted for `max` thresholds; plateau no longer fires while the primary metric
+  is still improving.
 - experiment: thresholds accept `max` as well as `min` (or both). A bad threshold spec is now refused when the series
   starts, instead of failing after the round's run.
 - channels: `/status` and `/todo` read live state. A stopped item with an unprocessed retry/drop/answer shows as queued with no

@@ -50,6 +50,10 @@ if m and "planner" in prompt:
     with open(os.path.join(m.group(1), "spec.json"), "w") as f:
         json.dump({"name": "t", "hypothesis": "h", "run_cmd": ["python3", os.environ["FAKE_RUN"], m.group(1)],
                    "timeout_s": 60, "parent": None, "delta": {}, "rules_only": False}, f)
+g = re.search(r"([^\\s`(]+)/goals\\.yaml", prompt)
+if g and "review.json" in prompt:
+    with open(os.path.join(g.group(1), "review.json"), "w") as f:
+        json.dump({"picks": [], "ideas": "idea-from-review", "change_request": None}, f)
 print(json.dumps({"type": "result", "result": "ok", "total_cost_usd": 0.01, "num_turns": 1,
                   "usage": {"input_tokens": 1, "output_tokens": 1}}))
 '''

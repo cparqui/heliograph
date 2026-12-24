@@ -188,11 +188,22 @@ def threshold_metrics(goals: dict, *dicts) -> list:
     return [m for m in (goals.get("thresholds") or {}) if all(isinstance(d.get(m), (int, float)) for d in dicts)]
 
 
-def verdict(final: dict, variant: dict, metrics: list, noise: float) -> str:
-    """keep: reverting drops a threshold metric > noise. harmful: reverting improves all > noise. else drop."""
+def gain(metric: str, before: float, after: float, thresholds: dict | None) -> float:
+    """How much better `after` is than `before`, given the metric's bounds (higher is better without any)."""
+    spec = (thresholds or {}).get(metric) or {}
+    if "max" not in spec:
+        return after - before
+    if "min" not in spec:
+        return before - after
+    mid = (spec["min"] + spec["max"]) / 2
+    return abs(before - mid) - abs(after - mid)
+
+
+def verdict(final: dict, variant: dict, metrics: list, noise: float, thresholds: dict | None = None) -> str:
+    """keep: reverting worsens a threshold metric > noise. harmful: reverting improves all > noise. else drop."""
     if not metrics:
         return "drop"
-    diffs = [variant[m] - final[m] for m in metrics]
+    diffs = [gain(m, final[m], variant[m], thresholds) for m in metrics]
     if any(d < -noise for d in diffs):
         return "keep"
     if all(d > noise for d in diffs):
@@ -401,7 +412,7 @@ def run_ablation(lab_root: Path, series: str, do_holdout: bool = True, only: lis
         rec.update({"round": v["round"], "label": v["label"], "delta": v["delta"]})
         if rec["status"] == "ok":
             rec["diff"] = {m: rec["metrics"][m] - final.metrics[m] for m in tmetrics if m in rec["metrics"]}
-            rec["verdict"] = verdict(final.metrics, rec["metrics"], tmetrics, noise)
+            rec["verdict"] = verdict(final.metrics, rec["metrics"], tmetrics, noise, goals.get("thresholds"))
         else:
             rec["verdict"] = "unknown"
         rows[v["name"]] = rec
@@ -427,7 +438,8 @@ def run_ablation(lab_root: Path, series: str, do_holdout: bool = True, only: lis
         rec.update({"reverts_rounds": [v["round"] for v in drops], "delta": delta})
         if rec["status"] == "ok":
             rec["diff"] = {m: rec["metrics"][m] - final.metrics[m] for m in tmetrics if m in rec["metrics"]}
-            rec["within_noise"] = all(d >= -noise for d in rec["diff"].values())
+            rec["within_noise"] = all(gain(m, final.metrics[m], rec["metrics"][m], goals.get("thresholds")) >= -noise
+                                      for m in rec["diff"])
             pruned_dir = ctx.out / "pruned" / ("" if ro else f"seed-{cfg['seeds'][0]}")
         results["pruned"] = rec
         results["estimated_model_hours"] = state["model_hours"]
@@ -489,7 +501,7 @@ def write_reports(ctx: Ctx, results: dict):
     ns = results.get("non_separable") or []
     body = [f"## Ablation of {ctx.series} final recipe (round {results['final_round']})", "",
             f"Noise {results['noise']}; seeds {results['config']['seeds']} for model-calling variants "
-            f"(rules-only run once). Verdict `keep` = reverting drops a threshold metric by more than noise; "
+            f"(rules-only run once). Verdict `keep` = reverting worsens a threshold metric by more than noise (lower is better for a max); "
             f"`harmful` = reverting improves all of them by more than noise; else `drop` (simplification candidate).", "",
             table, ""]
     if ns:
