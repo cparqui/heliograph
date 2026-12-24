@@ -60,14 +60,15 @@ def _launch(series: "xd.Series", ctx: Ctx, poll: float) -> tuple[int, str]:
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(LIB), os.environ.get("PYTHONPATH", "")]).rstrip(os.pathsep)}
     sleep = ctx.sleep or time.sleep
     with log_path.open("a") as log:
-        proc = subprocess.Popen(cmd, cwd=series.lab_root, stdout=log, stderr=subprocess.STDOUT, env=env)
         signalled = False
-        while proc.poll() is None:
-            if not signalled and any((Path(ctx.campaign_dir) / n).exists() for n in ("PAUSE", "STOP")):
-                series.pause.touch()  # the driver finishes the current step, then halts "paused"
-                signalled = True
-                ctx.log("experiment_pause", {"series": series.name})
-            sleep(poll)
+        with xd.proc.step(cmd, f"driver {series.name}", cwd=series.lab_root, stdout=log, stderr=subprocess.STDOUT, env=env,
+                          log=lambda msg: ctx.log("experiment_cleanup", {"series": series.name, "what": msg})) as proc:
+            while proc.poll() is None:
+                if not signalled and any((Path(ctx.campaign_dir) / n).exists() for n in ("PAUSE", "STOP")):
+                    series.pause.touch()  # the driver finishes the current step, then halts "paused"
+                    signalled = True
+                    ctx.log("experiment_pause", {"series": series.name})
+                sleep(poll)
     tail = log_path.read_text()[-600:].strip()
     return proc.returncode, tail
 

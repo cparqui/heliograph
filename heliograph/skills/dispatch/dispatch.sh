@@ -924,6 +924,7 @@ info "Launching $WORKER ($ROLE) on $TASK_ID — log: $LOG_PATH"
 RESULT_PATH="${LOG_PATH%.log}.result.json"
 (
   cd "$META_REPO"
+  if [[ "$ROLE" == researcher ]]; then export HELIOGRAPH_REAP=1; else unset HELIOGRAPH_REAP; fi
   printf '%s' "$ENVELOPE" | setsid bash "$SCRIPT_DIR/run_worker.sh" "$RESULT_PATH" "$LOG_PATH" \
     --settings "$SETTINGS_JSON" \
     --allowedTools "$TOOLS_LIST" \
