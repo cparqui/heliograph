@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json as _json
 import os
+import json
 import re
 import subprocess
 import time
@@ -17,7 +18,7 @@ from typing import Any, Callable
 
 from ..epic import branching
 from ..types import Ctx, Result
-from usage import UsageHalt, UsageInterrupted
+from usage import BUDGET_WORDS, UsageHalt, UsageInterrupted
 
 DEFAULTS: dict[str, Any] = {
     "task_timeout_s": 7200,          # per-task wait for ready_for_merge/blocked
@@ -407,6 +408,16 @@ class _Build:
         log = (ms[-1].get("log") if ms else None) or ""
         return Path(log[:-4] + ".result.json") if log.endswith(".log") else None
 
+    def budget_stopped(self, tid: str) -> bool:
+        """True if the task's last worker ended because it ran out of budget or usage."""
+        path = self.result_path(tid, None)
+        try:
+            res = json.loads(path.read_text()) if path else {}
+        except (OSError, ValueError):
+            return False
+        why = f"{res.get('subtype')} {res.get('result')}".lower()
+        return bool(res.get("is_error")) and any(w in why for w in BUDGET_WORDS)
+
     def do_dispatch(self, t: dict, action: str | None) -> None:
         tid = t["id"]
         if action == "revise" and self.revise_count(t) >= self.cfg["max_revisions"]:
@@ -491,6 +502,14 @@ class _Build:
                                 f"(worker left running)", artifacts=[f"task:{tid}"])
             if st != "closed" and not self.task_live(tid):
                 dead_polls += 1
+                if dead_polls >= self.cfg["exit_grace_polls"] and self.budget_stopped(tid):
+                    until = self.now() + 1800
+                    self.log("usage_wait", task=tid, why="worker ran out of budget", until=until)
+                    while self.now() < until:
+                        self.check_control()
+                        self.sleep(30)
+                    self.do_dispatch(t, "resume")
+                    deadline, dead_polls = self.now() + self.cfg["task_timeout_s"], 0
                 if dead_polls >= self.cfg["exit_grace_polls"]:
                     raise self.park(f"worker for {tid} exited but task is still {st}",
                                     artifacts=[f"task:{tid}"])

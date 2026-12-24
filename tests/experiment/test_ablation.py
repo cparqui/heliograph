@@ -1,3 +1,5 @@
+import itertools
+from types import SimpleNamespace
 import json
 import sys
 from pathlib import Path
@@ -270,7 +272,9 @@ def test_no_holdout_flag(tmp_path):
     assert json.loads((sd / "ablation/ablation.json").read_text())["holdout_used"] is False
 
 
-def test_max_model_hours_cutoff(tmp_path):
+def test_max_model_hours_cutoff(tmp_path, monkeypatch):
+    clock = itertools.count(0, 3600)  # every model run measures one hour
+    monkeypatch.setattr(ab, "time", SimpleNamespace(time=lambda: next(clock)))
     # two model-calling deltas, timeout 1h/run, seeds 2 -> 2h per variant; cap 3h: second variant cut after 1 run? no: skip
     rounds = [
         ({"parent": None, "delta": {}, "run_cmd": cmd(a=0, b=0)}, {"precision": .5, "recall": .6}),

@@ -43,7 +43,7 @@ import proc  # noqa: E402
 from gitsync import default_branch  # noqa: E402
 from ledger import default_ledger  # noqa: E402
 from usage import DEFAULTS as USAGE_DEFAULTS  # noqa: E402
-from usage import (WINDOW_S, UsageGate, UsageHalt, UsageInterrupted,  # noqa: E402,F401
+from usage import (WINDOW_S, BUDGET_WORDS, BudgetStop, step_floor_usd, UsageGate, UsageHalt, UsageInterrupted,  # noqa: E402,F401
                    five_hour_ceiling, resume_at)
 
 HERE = Path(__file__).resolve().parent
@@ -445,7 +445,26 @@ class Driver:
     def claude(self, st: dict, prompt: str, model: str, label: str) -> str:
         g = self.goals()
         # every call but the usage probe is granted its budget by the shared ledger first (see USAGE.md)
-        lease = None if label == "probe" else self.lease(st, label)
+        floor, stops = step_floor_usd(st["calls"], label, model), 0
+        while True:
+            lease = None if label == "probe" else self.lease(st, label, floor)
+            try:
+                return self._granted(st, lease, g, prompt, model, label)
+            except BudgetStop as exc:
+                if label == "probe":
+                    raise
+                stops += 1
+                floor = max(floor, lease.usd * 1.5)  # that grant was too small
+                end = self.clock() + min(300 * stops, 3600)
+                self.out(f"{exc}; waiting for budget until {time.strftime('%F %T', time.localtime(end))}", flush=True)
+                while self.clock() < end:
+                    self.check_pause_or_stop(st)
+                    self.sleep(30)
+                if stops == 1:
+                    prompt = ("A previous attempt at this step ran out of budget. Check for output it already "
+                              "wrote and finish it; do not redo finished work.\n\n" + prompt)
+
+    def _granted(self, st: dict, lease, g: dict, prompt: str, model: str, label: str) -> str:
         usd = lease.usd if lease else g["usage"]["call_guard_usd"]
         cmd = ["claude", "-p", prompt, "--model", model, "--output-format", "stream-json", "--verbose",
                "--max-budget-usd", f"{usd:g}", "--permission-mode", "acceptEdits",
@@ -453,9 +472,9 @@ class Driver:
         t0 = time.time()
         try:
             text = self._call(st, cmd, model, label, t0)
-        except BaseException:
+        except BaseException as exc:
             if lease:
-                lease.release()
+                lease.release(st["calls"][-1]["usd_est"] if st["calls"] and st["calls"][-1].get("budget_stop") else None)
             raise
         if lease:
             lease.release(st["calls"][-1]["usd_est"])
@@ -464,6 +483,7 @@ class Driver:
     def _call(self, st: dict, cmd: list[str], model: str, label: str, t0: float) -> str:
         p = proc.run(cmd, label, capture=True, cwd=self.s.lab_root)
         text, cost, win, usage, turns, failed = "", None, None, {}, None, False
+        subtype = None
         for line in p.stdout.splitlines():
             try:
                 ev = json.loads(line)
@@ -477,19 +497,25 @@ class Driver:
                 text, cost = ev.get("result") or "", ev.get("total_cost_usd")
                 usage, turns = ev.get("usage") or {}, ev.get("num_turns")
                 failed = bool(ev.get("is_error"))
+                subtype = ev.get("subtype")
         if win:
             self.gate(st).record_usage(win)
             self._last_win = win
-        if failed:
-            raise RuntimeError(f"{label}: {text[:300]}")
         if cost is None:
-            raise RuntimeError(f"{label}: no result from claude: {p.stderr[-300:]}")
+            why = f"{label}: no result from claude: {subtype} {text[:300]} {p.stderr[-300:]}"
+            raise (BudgetStop if any(w in why.lower() for w in BUDGET_WORDS) else RuntimeError)(why)
         st["calls"].append({"at": now(), "round": st["round"], "step": label, "model": model, "usd_est": cost,
                             "seconds": round(time.time() - t0, 1), "turns": turns,
                             "in_tokens": usage.get("input_tokens"), "out_tokens": usage.get("output_tokens"),
                             "cache_read": usage.get("cache_read_input_tokens"),
                             "cache_write": usage.get("cache_creation_input_tokens"),
                             "five_hour": st["usage"].get("five_hour"), "weekly": st["usage"].get("seven_day")})
+        if failed:  # recorded above: failed calls cost money too
+            why = f"{label}: {subtype or 'error'} after ${cost:.2f}: {text[:300]}"
+            if any(w in f"{subtype} {text}".lower() for w in BUDGET_WORDS):
+                st["calls"][-1]["budget_stop"] = True
+                raise BudgetStop(why)
+            raise RuntimeError(why)
         return text
 
     def gate(self, st: dict) -> UsageGate:
@@ -499,13 +525,13 @@ class Driver:
                          now=self.clock, sleep=self.sleep, log=self._gate_log, state=st,
                          persist=lambda: self.s.save_state(st), ledger=default_ledger())
 
-    def lease(self, st: dict, label: str):
+    def lease(self, st: dict, label: str, min_usd: float = 0.0):
         """Wait for room, then the budget (a usage.Lease) for one Claude call; Halt if there never will be."""
         def control() -> None:
             self.check_pause_or_stop(st)  # raises Halt
         try:
             return self.gate(st).acquire(f"{self.s.name}/{label}", kind="experiment", control=control,
-                                         pid=os.getpid())
+                                         pid=os.getpid(), min_usd=min_usd)
         except UsageHalt as exc:
             raise Halt(str(exc)) from exc
 

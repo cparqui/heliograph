@@ -219,3 +219,14 @@ its last series without success, with the final metrics and series branch in the
   continues into the series loop (ablation, new baseline, next series).
 * Experiments finished before this existed (for example B0, A0.1, A0.2): run `campaign outcome --dry-run`, check the
   list, then `campaign outcome` (or name the epics; `--lab-root <path>` if the lab repo is not found).
+
+## Running out of budget
+
+A Claude call or dispatched build worker that stops on a budget or usage limit is not a failure: it waits and retries.
+
+- Series and review calls: the wait is 5 minutes per consecutive stop (up to 1 hour) and the output shows the
+  time it ends. The retry is told to finish any output already written. The stopped call is recorded in spend.
+- Grants are not launched below the step's median recorded spend (opus at least $1.50, sonnet $0.75).
+- Build workers: the campaign waits 30 minutes, then dispatches with `resume`.
+- Other errors report the result subtype and cost, and still count toward `max_consecutive_failures`.
+- Ablation charges measured run time. A rules-only variant whose `run_cmd` rejects `--reuse` runs in full.
