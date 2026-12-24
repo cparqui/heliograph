@@ -57,7 +57,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("not-met", help="list experiments that ran but did not meet their goal")
     p = sub.add_parser("reopen", help="reopen a not-met experiment with a new idea, for the next pull")
     p.add_argument("epic")
-    p.add_argument("--series", required=True, help="name of the new series")
+    p.add_argument("--series", help="name of the new series")
+    p.add_argument("--resume", action="store_true", help="keep the series: continue a finished single series into the series loop")
     p.add_argument("--idea", required=True)
     sub.add_parser("tick", help="one idempotent step for cron: start, continue, draft, report")
     sub.add_parser("report", help="write the digest now")
@@ -118,10 +119,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{e['id']}  {e.get('title', '')}\n    {e.get('close_reason') or ''}")
     elif a.cmd == "reopen":
         try:
-            outcome.reopen(br, root, a.epic, a.idea, a.series, cfg.get("actor", "campaign"))
+            outcome.reopen(br, root, a.epic, a.idea, a.series, cfg.get("actor", "campaign"), a.resume)
         except outcome.Refused as exc:
             raise SystemExit(f"campaign reopen: {exc}")
-        print(f"reopened {a.epic} with series {a.series}; the next `campaign pull` can take it")
+        print(f"reopened {a.epic} with series {a.series or 'unchanged'}; the next `campaign pull` can take it")
     elif a.cmd == "tick":
         try:
             for n in tick(meta, cfg, br, now):

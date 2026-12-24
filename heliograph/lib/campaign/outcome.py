@@ -116,16 +116,22 @@ def reopened(root: Path) -> dict[str, list[str]]:
 
 
 def reopen(br: Callable[..., Any], root: Path, epic_id: str, idea: str, series: str | None = None,
-           actor: str | None = None) -> None:
+           actor: str | None = None, resume: bool = False) -> None:
     """Reopen a not-met experiment so the next pull can take it. A new series is required: the old one has already
-    halted and would only be closed again with the same result. History (comments, old campaigns) is kept."""
+    halted and would only be closed again with the same result. History (comments, old campaigns) is kept.
+
+    `resume` keeps the series instead, to continue a finished single series into the series loop."""
     epic = _show(br, epic_id)
     if NOT_MET not in (epic.get("labels") or []):
         raise Refused(f"{epic_id} is not closed as {NOT_MET}")
     desc = epic.get("description") or ""
     block = re.search(r"```campaign\n.*?```", desc, re.S)
     old = re.search(r"\bseries:[ \t]*([\w.-]+)", block.group(0)) if block else None
-    if not series or (old and old.group(1) == series):
+    if resume:
+        if not old or (series and series != old.group(1)):
+            raise Refused("--resume continues the epic's own series: it needs one, and takes no other --series")
+        series = old.group(1)
+    elif not series or (old and old.group(1) == series):
         raise Refused("give the new idea a new series name (--series)")
     if old:
         new_block = block.group(0).replace(old.group(0), f"series: {series}")

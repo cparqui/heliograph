@@ -78,3 +78,29 @@ Specs written by older series without the new fields still run.
 ## Tests
 
 `uv run --quiet --with pytest --with pyyaml python -m pytest tests` (fake `claude` and scorer scripts; no network).
+
+## Several series (`loop.py`)
+
+An experiment is more than one series. The campaign's `experiment` handler runs:
+
+    series (up to max_rounds proposals) -> ablation -> review (picks + ideas) -> new baseline -> next series
+
+- **Count.** `series:` in goals.yaml, default and minimum 2, hard cap 5. Beyond the count another series starts only
+  while the last one improved the best `primary_metric` (default: first threshold) or the number of passing checks
+  by at least `series_min_gain` (default `plateau.min_gain`) over the one before. A gain within the ablation noise
+  is reported as possibly seed noise.
+- **Early stop** only on SUCCESS (all thresholds, confirmed on held-out). Otherwise the experiment ends as
+  "done for now, did not meet the goal" (`outcome:not-met`).
+- **Review.** `prompts/review.md` writes `<series>/review.json`: `picks`, `ideas`, `change_request`.
+- **Next series** `<first>-sN` on `exp/<first>-sN`, cut from the previous series branch (the baseline needs its code).
+  `goals.yaml`, `protected/` and `prompts/` are copied; round 00 is the new baseline (final recipe with only the
+  picked rounds' changes), run and scored by the driver; `ideas.md` is added to the plan prompt.
+- **Gate.** A change to scorer, pass criteria or data (or a `change_request`) files a `gate:charter` titled
+  `Gate: series change — ...`. Other series start without approval.
+- **Held-out.** The loop's ablations never use it. An unmet experiment scores its final recipe once, at the end.
+  (The driver still uses it to confirm a round that passes on tune.)
+- **Plateau** does not fire while the primary metric is still improving, even if the shortfall is flat.
+- **State** is in `<lab git dir>/heliograph-loops/<first>.json`; a finished experiment is not restarted.
+- **A finished single series** joins the loop: `campaign reopen <epic> --idea "..." --resume`. The lab must not be
+  on main.
+

@@ -23,6 +23,11 @@ max_rounds: 10                   # FROM-SOURCE
 plateau: {rounds: 10, min_gain: 0.0}   # FROM-SOURCE (rounds > max_rounds disables it)
 max_consecutive_failures: 2
 
+# --- Several series (ablation and a new baseline between them) ----------------------
+series: 2                        # FROM-SOURCE: default and minimum 2, at most 5
+# primary_metric: precision      # default: the first entry under thresholds
+# series_min_gain: 0.0           # improvement that earns a series beyond `series`; default plateau.min_gain
+
 usage:                           # fractions of the subscription limits; copy the lab's usual values
   five_hour_ceiling: 0.30        # shared with every campaign through the usage ledger (USAGE.md)
   five_hour_ceiling_at_reset: 1.00

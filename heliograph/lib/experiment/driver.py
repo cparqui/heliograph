@@ -134,6 +134,13 @@ def threshold_gap(name: str, spec: dict, metrics: dict, margin: float = 0.0) -> 
     return max(0.0, spec.get("min", -math.inf) - margin - v, v - spec.get("max", math.inf) - margin)
 
 
+def score(value: float, spec: dict) -> float:
+    """The metric turned so that higher is better: negated for a max, nearness to the middle for a range."""
+    if "max" not in spec:
+        return value
+    return -value if "min" not in spec else -abs(value - (spec["min"] + spec["max"]) / 2)
+
+
 # --- Lab / series layout --------------------------------------------------------------------
 
 
@@ -542,7 +549,11 @@ class Driver:
         own = self.s.dir / "prompts" / f"{name}.md"
         text = (own if own.exists() else PROMPTS / f"{name}.md").read_text()
         return text.format(round=st["round"], runs_dir=self.s.runs, round_dir=self.s.dir / "rounds" / f"{st['round']:02d}",
-                           logbook=self.s.logbook, goals=self.s.goals_file)
+                           logbook=self.s.logbook, goals=self.s.goals_file) + self.ideas(name)
+
+    def ideas(self, name: str) -> str:
+        f = self.s.dir / "ideas.md"
+        return f"\n\n{f.read_text()}" if name == "plan" and f.exists() else ""
 
     def footer(self, st: dict, label: str) -> None:
         c = st["calls"][-1]
@@ -674,8 +685,16 @@ class Driver:
                     raise Halt("SUCCESS: all thresholds met on the tuning split and the held-out split "
                                f"(held-out: {hm})")
                 st["last_holdout_miss"] = missed  # tuning passed but held-out did not: keep going, more data needed
+        name = g.get("primary_metric") or next(iter(g["thresholds"]))
+        value = metrics.get(name)
+        primary = st.setdefault("primary", [])
+        primary.append(score(value, g["thresholds"].get(name, {})) if _number(value) else None)
         p, s = g["plateau"], st["shortfalls"]
-        if len(s) > p["rounds"] and min(s[-p["rounds"]:]) > min(s[:-p["rounds"]]) - p["min_gain"]:
+        n = p["rounds"]
+        # binary checks can leave the shortfall flat while the primary metric still improves: that is no plateau
+        recent, earlier = [v for v in primary[-n:] if v is not None], [v for v in primary[:-n] if v is not None]
+        rising = len(s) > n and bool(recent and earlier) and max(recent) > max(earlier) and max(recent) >= max(earlier) + p["min_gain"]
+        if len(s) > n and not rising and min(s[-n:]) > min(s[:-n]) - p["min_gain"]:
             raise Halt(f"plateau: no gain of {p['min_gain']} over the last {p['rounds']} rounds")
         if st["round"] >= g["max_rounds"]:
             raise Halt(f"reached max_rounds ({g['max_rounds']})")
