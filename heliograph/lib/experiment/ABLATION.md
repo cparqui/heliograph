@@ -36,10 +36,11 @@ it should dispatch the `ablate` subcommand to `experiment.ablate_cli.main(argv)`
    keys `run_seconds|run_time_s|elapsed_s|duration_s|wall_s|seconds`, else spec, else `timeout_s`) are added
    to a counter; a variant that would push it over `max_model_hours` is recorded as `skipped` (and so are all later ones).
 4. **Verdict** per delta, against the final round's own metrics, over `thresholds` metrics, with `noise`:
-   `keep` if reverting drops any by more than noise; `harmful` if reverting improves every one by more than noise;
+   `keep` if reverting worsens any by more than noise
+   (lower is better for a `max` bound, nearer the middle for `min` + `max`); `harmful` if reverting improves every one by more than noise;
    otherwise `drop` (within noise, a simplification candidate). Mean and min-max range over seeds are reported.
 5. **Pruned recipe**: all `drop` deltas reverted together (rules-only only if all of them are), run, compared with
-   the final recipe. `within_noise` is true if no threshold metric falls by more than noise (interactions show here).
+   the final recipe. `within_noise` is true if no threshold metric worsens by more than noise (interactions show here).
    `harmful` deltas are reported but not reverted automatically.
 6. **Held-out**: `holdout_cmd` runs exactly once, on the pruned recipe (or the final round dir if nothing was
    dropped). `holdout_used` in `ablation.json` is set before the run and a second call is refused

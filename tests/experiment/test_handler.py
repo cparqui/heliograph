@@ -6,6 +6,7 @@ import pytest
 from campaign.handlers import experiment as h
 from campaign.types import Ctx
 from experiment import driver as xd
+from experiment import loop as xl
 
 
 def ctx_for(tmp_path, lab, **budget):
@@ -36,9 +37,21 @@ def write_state(lab, reason, rnd=3, metrics=None):
     return s
 
 
+def finished(lab, reason):
+    """A finished experiment's loop record."""
+    xl.save(lab, {"base": "s1", "approved": None, "series": [{"name": "s1", "branch": "exp/s1"}],
+                  "done": {"met": reason.startswith("SUCCESS"), "reason": reason}})
+
+
+def fake_review(series):
+    (series.dir / "review.json").write_text(json.dumps({"picks": [], "ideas": "again"}))
+
+
 def fake_launch(reason, rc=0, tail=""):
     """Replace the driver launch: the 'driver' records a halt in state.json like the real one."""
     def launch(series, ctx, poll):
+        if xd.current_branch(series.lab_root) == "main":
+            git(series.lab_root, "checkout", "-q", "-b", series.branch)
         if reason is not None:
             st = series.load_state()
             st["halted"] = {"reason": reason, "at": "now"}
@@ -63,6 +76,7 @@ def test_missing_charter_parks(tmp_path, lab):
                                     "reached max_rounds (10)"])
 def test_terminal_state_not_restarted(tmp_path, lab, monkeypatch, vote_state, reason):
     # the lab is on main: a restart would be refused, and must not be attempted anyway
+    finished(lab, reason)
     write_state(lab, reason, metrics={"precision": 0.69, "recall": 0.6857, "n_sentences": 196})
     monkeypatch.setattr(h, "_launch", lambda *a: pytest.fail("driver must not be launched"))
     r = h.run("e1", ctx_for(tmp_path, lab))
@@ -74,6 +88,7 @@ def test_terminal_state_not_restarted(tmp_path, lab, monkeypatch, vote_state, re
 def test_amoeba_vote_fixture_is_complete(tmp_path, lab, monkeypatch, vote_state):
     s = xd.Series(lab, "s1")
     s.save_state(vote_state)
+    finished(lab, "reached max_rounds (10)")
     monkeypatch.setattr(h, "_launch", lambda *a: pytest.fail("driver must not be launched"))
     c = ctx_for(tmp_path, lab)
     r = h.run("e1", c)
@@ -96,7 +111,17 @@ def test_amoeba_vote_fixture_is_complete(tmp_path, lab, monkeypatch, vote_state)
     ("STOP file present", "parked", None),
 ])
 def test_halt_mapping(tmp_path, lab, monkeypatch, reason, status, note):
-    monkeypatch.setattr(h, "_launch", fake_launch(reason))
+    launch = fake_launch(reason)
+
+    def run_and_keep(series, ctx, poll):   # every series leaves a scored round, like the real driver
+        rd = series.dir / "rounds" / "02"
+        rd.mkdir(parents=True, exist_ok=True)
+        (rd / "spec.json").write_text(json.dumps({"run_cmd": ["run"], "delta": {}}))
+        (rd / "metrics.json").write_text(json.dumps({"precision": 0.61, "recall": 0.5}))
+        return launch(series, ctx, poll)
+    monkeypatch.setattr(h, "_launch", run_and_keep)
+    monkeypatch.setattr(xl.run_experiment, "__kwdefaults__",
+                        {**xl.run_experiment.__kwdefaults__, "review": fake_review, "ablate": lambda s: None})
     s = xd.Series(lab, "s1")
     (s.dir / "rounds" / "02").mkdir(parents=True)
     (s.dir / "rounds" / "02" / "metrics.json").write_text(json.dumps({"precision": 0.61, "recall": 0.5}))

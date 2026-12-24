@@ -69,6 +69,7 @@ def test_approved_gate_proceeds_to_series_run(tmp_path, monkeypatch):
     (g,) = gates(w)
     g.update(status="closed", close_reason="approved: looks good")
     called = []
+    subprocess.run(["git", "-C", str(series.lab_root), "checkout", "-q", "-B", "work"], check=True)
     monkeypatch.setattr(h, "_launch", lambda s, c, p: (called.append(s.name), (0, ""))[1])
     monkeypatch.setattr(xd.Series, "load_state", lambda self: {"halted": {"reason": "SUCCESS: all met"}, "round": 1})
     r = run(w, series.lab_root)
@@ -101,6 +102,7 @@ def test_no_researcher_task_parks(tmp_path):
 
 def test_existing_charter_without_gate_skips_stage(tmp_path, monkeypatch):
     w, series = setup(tmp_path, charter=True)
+    subprocess.run(["git", "-C", str(series.lab_root), "checkout", "-q", "-B", "work"], check=True)
     monkeypatch.setattr(h, "_launch", lambda s, c, p: (0, ""))
     monkeypatch.setattr(xd.Series, "load_state", lambda self: {"halted": {"reason": "SUCCESS: ok"}, "round": 1})
     assert run(w, series.lab_root).status == "done" and not w.dispatched()
@@ -330,3 +332,26 @@ def test_worker_already_dispatched_by_the_owner_is_not_doubled(tmp_path):
     w.dispatch("E1.1", action="revise")        # what the bridge does when the owner answers
     r = run(w, series.lab_root)
     assert w.dispatched() == ["E1.1"] and r.reason.startswith("awaiting gate:charter")
+
+
+def test_series_change_gate_is_filed_once_and_is_not_a_charter_gate(tmp_path):
+    import pytest
+
+    from experiment import loop as xl
+
+    w, series = setup(tmp_path, charter=True)
+    ctx = w.ctx(budget={"series": "s1", "lab_root": str(series.lab_root), "gate_assignee": "tai", "pm_identity": "pm1"})
+
+    def ask():
+        charter = h._Charter("E1", ctx, series)
+        charter.load()
+        charter.approve_change(series, "abcdef0123456789", "new gold data")
+        return charter
+
+    for _ in range(2):
+        with pytest.raises(xl.Park) as e:
+            ask()
+        assert e.value.retry and len(gates(w)) == 1
+    (g,) = gates(w)
+    g.update(status="closed", close_reason="approved: fine")
+    assert ask().charter_gates() == []

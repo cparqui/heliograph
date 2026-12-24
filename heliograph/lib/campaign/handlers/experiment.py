@@ -4,11 +4,12 @@ The series driver lives in ``lib/experiment`` (``python3 -m experiment``). This 
 subprocess, mirrors the campaign's PAUSE/STOP onto the series PAUSE file, and maps the driver's halt to a Result:
 
   SUCCESS                         -> done
-  plateau / max_rounds            -> done (summary says the criterion was not met)
+  plateau / max_rounds            -> ablation, review, next series (``experiment/loop.py``); after the last
+                                     series, done (summary says the criterion was not met)
   failures, usage, PAUSE/STOP,
   protected changed, no charter   -> parked with the reason
 
-A series whose state already shows a terminal halt (success, plateau, max_rounds) is NOT restarted.
+A series whose state already shows a terminal halt is NOT restarted, and a finished experiment is not continued.
 
 A series with no goals.yaml or no protected/ files first goes through the CHARTER stage: the `role:researcher`
 task of the epic is dispatched, a `gate:charter` is filed for the human and the epic is parked (retry) with
@@ -38,6 +39,7 @@ if str(LIB) not in sys.path:  # pragma: no cover - import convenience
     sys.path.insert(0, str(LIB))
 
 from experiment import driver as xd  # noqa: E402
+from experiment import loop as xl  # noqa: E402
 
 
 def _metrics_line(series: "xd.Series") -> str:
@@ -107,6 +109,7 @@ class _Charter(_Build):
     def charter_gates(self) -> list[dict]:
         return [t for t in self.tasks.values() if t.get("issue_type") == "gate"
                 and CHARTER_GATE in (t.get("labels") or [])
+                and "series change — " not in (t.get("title") or "")
                 # a reopened epic has a new series: the old series' approval does not carry over
                 and (not (series := getattr(self, "series", None)) or "charter — " not in (t.get("title") or "")
                      or t["title"].endswith(f"charter — {series.name}"))]
@@ -169,6 +172,28 @@ class _Charter(_Build):
     def await_gate(self, task_id: str | None = None) -> _Exit:
         g = self.file_gate()
         return self.awaiting(g.get("id"))
+
+    def approve_change(self, series: "xd.Series", key: str, detail: str) -> None:
+        """Return once the owner approved this change of scorer, criteria or data; else file or await the gate."""
+        title = f"Gate: series change — {series.name} {key[:12]}"
+        self.load()
+        found = [t for t in self.tasks.values() if t.get("title") == title]
+        if not found:
+            slug = next((l.split(":", 1)[1] for l in self.epic.get("labels") or [] if l.startswith("initiative:")), "unknown")
+            args = ["create", title, "--type", "gate", "--priority", "1", "--assignee", self.cfg["gate_assignee"],
+                    "--labels", f"{CHARTER_GATE},initiative:{slug}", "--parent", self.epic_id, "--description",
+                    f"## What's being approved\n\n{detail}\n\nSeries directory: {series.dir}\nMake any edit there "
+                    "before approving.\n\n## How to respond\n\nClose with --reason \"approved: ...\" to go on."]
+            if self.pm:
+                args += ["--actor", self.pm]
+            gid = _one(self.br(*args)).get("id")
+            raise xl.Park(f"awaiting {CHARTER_GATE} {gid}", retry=True)
+        g = found[-1]
+        if g["id"] in self.gates_open:
+            raise xl.Park(f"awaiting {CHARTER_GATE} {g['id']}", retry=True)
+        why = (g.get("close_reason") or g.get("reason") or "").strip()
+        if not why.lower().startswith("approved"):
+            raise xl.Park(f"change not approved in {g['id']}: {why[:200] or 'no reason'}")
 
     def approved_commit(self) -> str | None:
         """The commit the owner approved: recorded on the gate. Gates filed before that was recorded fall back to
@@ -295,6 +320,9 @@ def backfill(br, meta_repo, cfg: dict, epic_ids: list[str] | None = None, lab_ro
         series = xd.Series(lab, name, (cfg.get("budget") or {}).get("branch"))
         halted = series.load_state().get("halted") or {}
         kind = xd.halt_kind(halted.get("reason"))
+        if loop := xl.load(lab, name):     # a series loop decides for itself when the experiment has finished
+            halted = loop.get("done") or {}
+            kind = ("success" if halted.get("met") else "max_rounds") if halted else "other"
         if epic.get("status") == "closed" or kind not in xd.TERMINAL_KINDS:
             out.append(f"{eid}: skipped ({'already closed' if epic.get('status') == 'closed' else 'series has not finished'})")
             continue
@@ -350,44 +378,61 @@ def run(epic_id: str, ctx: Ctx) -> Result:
     if not series.goals_file.exists() and not (ctx.dry_run and series.goals_on_branch() is not None):
         return parked(f"missing charter: {series.goals_file} (series needs a goals.yaml)")
 
-    # 1. a series that already finished is not restarted
-    st = series.load_state()
-    halted = st.get("halted") or {}
-    kind = xd.halt_kind(halted.get("reason"))
-    if kind in xd.TERMINAL_KINDS:
-        log("series_complete", kind=kind, reason=halted.get("reason"))
-        summary = f"series already complete: {halted.get('reason')}, final metrics {_metrics_line(series)}"
-        if kind != "success":
+    def result(rec: dict, cost: dict, again: bool = False) -> Result:
+        done, last = rec["done"], rec["series"][-1]
+        final = xd.Series(lab, last["name"], last["branch"])
+        head = ("series already complete" if again else f"experiment {name} succeeded" if done["met"]
+                else f"experiment {name} ended without meeting the success criterion")
+        summary = f"{head}: {done['reason']}, final metrics {_metrics_line(final)}"
+        if not done["met"]:
             summary += " (success criterion not met)"
-        return Result("done", summary, None, artifacts, {"rounds": st.get("round")},
-                      outcome="met" if kind == "success" else "not-met")
+        names = [f"lab-branch:{e['branch']}" for e in rec["series"][1:]]
+        return Result("done", summary, None, artifacts + names, {**cost, "series": len(rec["series"])},
+                      outcome="met" if done["met"] else "not-met")
+
+    # 1. a finished experiment is not restarted
+    rec = xl.load(lab, name)
+    if rec and rec["done"]:
+        log("series_complete", reason=rec["done"]["reason"])
+        return result(rec, {}, again=True)
 
     # 2. campaign controls
-    for ctl in ("STOP", "PAUSE"):
-        if (Path(ctx.campaign_dir) / ctl).exists():
-            return parked(f"campaign {ctl} present; series not started")
-    if ctx.dry_run:
-        return Result("done", f"dry run: would run series {name} in {lab} on {series.branch}", None, artifacts)
+    def control() -> None:
+        for ctl in ("STOP", "PAUSE"):
+            if (Path(ctx.campaign_dir) / ctl).exists():
+                raise xl.Park(f"campaign {ctl} present; experiment not continued")
 
-    # 3. run the driver
-    log("series_start", lab_root=str(lab), branch=series.branch)
-    t0 = (ctx.now or time.time)()
-    rc, tail = _launch(series, ctx, float(cfg.get("poll_interval_s", 5)))
-    cost = {"wall_s": int((ctx.now or time.time)() - t0)}
-    if rc != 0:
-        reason = tail.splitlines()[-1] if tail else f"driver exited {rc}"
-        log("series_refused", rc=rc, reason=reason)
-        return Result("parked", reason, reason, artifacts, cost)
+    def run_series(s: "xd.Series") -> None:
+        log("series_start", lab_root=str(lab), branch=s.branch, running=s.name)
+        rc, tail = _launch(s, ctx, float(cfg.get("poll_interval_s", 5)))
+        if rc != 0:
+            reason = tail.splitlines()[-1] if tail else f"driver exited {rc}"
+            log("series_refused", rc=rc, reason=reason)
+            raise xl.Park(reason)
+        halted = (s.load_state().get("halted") or {}).get("reason") or "driver exited without a halt record"
+        log("series_halt", kind=xd.halt_kind(halted), reason=halted, metrics=_metrics_line(s))
+        if xd.halt_kind(halted) not in xd.TERMINAL_KINDS:
+            raise xl.Park(halted, f"series {s.name} halted: {halted}; metrics {_metrics_line(s)}")
 
-    st = series.load_state()
-    reason = (st.get("halted") or {}).get("reason") or "driver exited without a halt record"
-    kind = xd.halt_kind(reason)
-    metrics = _metrics_line(series)
-    log("series_halt", kind=kind, reason=reason, metrics=metrics)
-    if kind == "success":
-        return Result("done", f"series {name} succeeded: {reason}; final metrics {metrics}", None, artifacts, cost,
-                      outcome="met")
-    if kind in ("plateau", "max_rounds"):
-        return Result("done", f"series {name} ended without meeting the success criterion: {reason}; "
-                      f"final metrics {metrics}", None, artifacts, cost, outcome="not-met")
-    return Result("parked", f"series {name} halted: {reason}; metrics {metrics}", reason, artifacts, cost)
+    def approve(s: "xd.Series", key: str, detail: str) -> None:
+        if charter is None:
+            raise xl.Park(f"{detail}; this needs approval and there is no br to file a gate")
+        charter.approve_change(s, key, detail)
+
+    try:
+        control()
+        if ctx.dry_run:
+            return Result("done", f"dry run: would run series {name} in {lab} on {series.branch}", None, artifacts)
+
+        # 3. run the series, ablation and review until the experiment ends
+        t0 = (ctx.now or time.time)()
+        rec = xl.run_experiment(series, run_series=run_series, approve=approve, control=control,
+                                log=lambda ev, **d: log(ev, **d))
+    except xl.Park as e:
+        log("park", reason=str(e))
+        return Result("parked", e.summary, str(e), artifacts, retry=e.retry)
+    except xd.Refused as e:
+        return parked(str(e))
+    except (RuntimeError, OSError, ValueError) as e:
+        return parked(f"experiment stopped: {str(e)[:300]}")
+    return result(rec, {"wall_s": int((ctx.now or time.time)() - t0)})
