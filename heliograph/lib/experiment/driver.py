@@ -39,6 +39,7 @@ import yaml
 LIB = Path(__file__).resolve().parents[1]
 if str(LIB) not in sys.path:  # pragma: no cover - import convenience
     sys.path.insert(0, str(LIB))
+import proc  # noqa: E402
 from gitsync import default_branch  # noqa: E402
 from ledger import default_ledger  # noqa: E402
 from usage import DEFAULTS as USAGE_DEFAULTS  # noqa: E402
@@ -461,9 +462,9 @@ class Driver:
         return text
 
     def _call(self, st: dict, cmd: list[str], model: str, label: str, t0: float) -> str:
-        proc = subprocess.run(cmd, cwd=self.s.lab_root, capture_output=True, text=True)
+        p = proc.run(cmd, label, capture=True, cwd=self.s.lab_root)
         text, cost, win, usage, turns, failed = "", None, None, {}, None, False
-        for line in proc.stdout.splitlines():
+        for line in p.stdout.splitlines():
             try:
                 ev = json.loads(line)
             except ValueError:
@@ -482,7 +483,7 @@ class Driver:
         if failed:
             raise RuntimeError(f"{label}: {text[:300]}")
         if cost is None:
-            raise RuntimeError(f"{label}: no result from claude: {proc.stderr[-300:]}")
+            raise RuntimeError(f"{label}: no result from claude: {p.stderr[-300:]}")
         st["calls"].append({"at": now(), "round": st["round"], "step": label, "model": model, "usd_est": cost,
                             "seconds": round(time.time() - t0, 1), "turns": turns,
                             "in_tokens": usage.get("input_tokens"), "out_tokens": usage.get("output_tokens"),
@@ -613,7 +614,7 @@ class Driver:
         why = None
         with log.open("w") as out:
             try:
-                rc = subprocess.run(cmd, cwd=self.s.lab_root, stdout=out, stderr=subprocess.STDOUT, timeout=timeout).returncode
+                rc = proc.run(cmd, name, cwd=self.s.lab_root, stdout=out, stderr=subprocess.STDOUT, timeout=timeout).returncode
                 why = f"exit code {rc}" if rc else None
             except (subprocess.TimeoutExpired, OSError) as exc:
                 why = str(exc)
@@ -628,7 +629,7 @@ class Driver:
         if not cmd:
             return
         try:
-            p = subprocess.run(cmd, shell=True, cwd=self.s.lab_root, capture_output=True, text=True, timeout=120)
+            p = proc.run(cmd, "preflight", capture=True, shell=True, cwd=self.s.lab_root, timeout=120)
         except subprocess.TimeoutExpired as exc:
             raise Refused("preflight failed: no answer within 120s") from exc
         if p.returncode:
@@ -652,8 +653,8 @@ class Driver:
                 for name, c in (("run", guard(set_flag(set_flag(cmd, "--model", model), "--out", str(out)), timeout)),
                                 ("score", scorer.format(round_dir=out).split())):
                     with (out / f"{name}.log").open("w") as log:
-                        if subprocess.run(c, cwd=self.s.lab_root, stdout=log, stderr=subprocess.STDOUT,
-                                          timeout=timeout + 120).returncode:
+                        if proc.run(c, f"{name} {model}", cwd=self.s.lab_root, stdout=log, stderr=subprocess.STDOUT,
+                                    timeout=timeout + 120).returncode:
                             raise RuntimeError(f"{name} failed; see {out / (name + '.log')}")
                 results[model] = json.loads((out / ("metrics_holdout.json" if "holdout" in out_name else "metrics.json")).read_text())
             except (RuntimeError, subprocess.TimeoutExpired, OSError, ValueError) as exc:

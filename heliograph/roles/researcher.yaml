@@ -37,6 +37,9 @@ default_directives:
       Commit locally on branch charter/<series> in the lab repo. Never push.
   - name: never-run-the-experiment
     content: Never run the experiment itself and never run the series driver (`python -m experiment`).
+  - name: stop-what-you-start
+    content: |
+      Stop any server or background process you start before you finish; never stop one you did not start.
   - name: holdout-discipline
     content: |
       Never open held-out data except through the scorer, once, to prove it scores. Do not read gold

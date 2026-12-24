@@ -11,7 +11,12 @@ result=$1 log=$2
 shift 2
 errf="${log%.log}.stderr"
 
-claude -p "$@" --output-format json >"$result.part" 2>"$errf"
+# a researcher is an experiment step: whatever it starts (servers included) is stopped when it exits
+reap=()
+[ -n "${HELIOGRAPH_REAP:-}" ] && reap=(python3 "$(dirname "$0")/../../lib/proc.py")
+unset HELIOGRAPH_REAP
+
+${reap[@]+"${reap[@]}"} claude -p "$@" --output-format json >"$result.part" 2>"$errf"
 rc=$?
 mv -f "$result.part" "$result"
 

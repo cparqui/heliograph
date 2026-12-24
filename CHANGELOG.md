@@ -7,6 +7,9 @@ still moving).
 
 ## [Unreleased]
 
+- experiment/campaign: every experiment step (researcher and other Claude calls, round run and scoring, preflight,
+  ablation, holdout, the series driver) and every dispatched researcher now runs in its own process group. When it
+  finishes, fails, times out or is stopped, whatever it started, including servers, is stopped and logged.
 - experiment: an experiment now runs several series (default and minimum 2, at most 5) with ablation and a researcher
   review between them; further series only while they improve significantly. `campaign reopen --resume` continues a
   finished single series. A change to scorer, criteria or data needs a gate.
