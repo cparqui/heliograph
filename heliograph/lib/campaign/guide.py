@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import store
+from . import outcome, store
 from channels import describe
 
 PR_URL_RE = re.compile(r"https?://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
@@ -368,6 +368,18 @@ def gate_item(g: dict, meta: Path, owner: str, gh: GhFn, pr_hint: str | None = N
     return it
 
 
+def gate_notes(it: Item, g: dict, br: Callable[..., Any]) -> Item:
+    """Say when the tracker would refuse the approval, and when an input did not meet its goal."""
+    blockers = outcome.open_blockers(br, g)
+    if blockers:
+        it.extra["blocked"] = blockers
+        it.steps = [outcome.blocked_words(blockers) if s.startswith("Approve:") else s for s in it.steps]
+    note = outcome.unmet_inputs(br, g.get("parent") or _epic_of(g))
+    if note:
+        it.steps.insert(min(1, len(it.steps)), note)
+    return it
+
+
 def draft_item(cid: str, camp: dict, st: dict, owner: str) -> Item:
     eps = ", ".join(store.nid(i) for i in camp["items"])
     gate = st.get("gate_id")
@@ -587,7 +599,7 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
         if initiatives and not in_scope(g, initiatives):
             continue
         epic = gate_epic.get(g["id"]) or _epic_of(g)
-        it = gate_item(g, Path(meta), owner, gh, gate_pr.get(g["id"]) or None)
+        it = gate_notes(gate_item(g, Path(meta), owner, gh, gate_pr.get(g["id"]) or None), g, br)
         it.title = gate_title(g, epic, beads)
         it.extra["current"] = g["id"] in gate_camp or bool(epic and epic in all_cur)
         it.extra["campaign"] = gate_camp.get(g["id"])

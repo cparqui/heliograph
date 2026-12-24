@@ -183,10 +183,12 @@ def excluded_epics(root: Path, retry_parked: bool = False) -> set[str]:
     """
     out = active_item_ids(root)
     skip = {"done", "dropped", "resolved"} | (set() if retry_parked else STOPPED_ITEM)
+    from .outcome import reopened
+    again = reopened(root)
     for cid in list_ids(root):
         cdir = Path(root) / cid
         for epic, rec in load_state(cdir)["items"].items():
-            if rec.get("status") in skip:
+            if rec.get("status") in skip and cid not in again.get(epic.split("#")[0], []):
                 out.add(epic)
     return out
 

@@ -205,3 +205,15 @@ Other statuses: `updated`, `current`, `no-remote`, `error`. CLI: `python3 -m git
 repos: [heliograph, mirmir]   # slug under the meta repo (or a path); default [] = just the epics' own repos
 sync: {enabled: true}         # false switches all of the above off
 ```
+
+## Experiment outcomes
+
+An experiment that runs to the end is closed in beads with its tasks: `outcome:met` on success, `outcome:not-met` on
+plateau or max rounds, with the final metrics and series branch in the close reason. Dependents proceed; their gates and
+`/todo` say an input did not meet its goal. Crashed or halted series stay open.
+
+* `campaign not-met` lists the experiments that did not meet their goal.
+* `campaign reopen <epic> --series <new-name> --idea "<what to try>"` reopens one for the next pull. A new series name
+  is required; comments and earlier campaigns are kept.
+* Experiments finished before this existed (for example B0, A0.1, A0.2): run `campaign outcome --dry-run`, check the
+  list, then `campaign outcome` (or name the epics; `--lab-root <path>` if the lab repo is not found).

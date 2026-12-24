@@ -29,4 +29,5 @@ class Result:
     cost: dict[str, Any] = field(default_factory=dict)  # e.g. {"dispatches": 3, "wall_s": 5400}
     retry: bool = False                  # parked only temporarily (paused/stopped/usage): a resumed run picks it up again
     kind: str = "other"                  # park class: transient | question | review | crash | other (drives auto-retry / resume)
+    outcome: str | None = None           # experiment that ran to the end: "met" | "not-met" (the epic is closed)
     awaiting: str | None = None          # id of the human gate the handler filed/found: the driver waits on it instead of parking
