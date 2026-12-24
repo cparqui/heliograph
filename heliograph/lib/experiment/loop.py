@@ -208,7 +208,7 @@ def final_holdout(s: xd.Series, rec: dict, goals: dict, rnd: int | None) -> None
     save(s.lab_root, rec)  # recorded before the run: a crash does not re-arm it
     if not out.exists():  # the driver may already have scored this round
         try:
-            subprocess.run(ab.score_cmd(cmd, rd), cwd=s.lab_root, capture_output=True,
+            xd.proc.run(ab.score_cmd(cmd, rd), "holdout", capture=True, cwd=s.lab_root,
                            timeout=float(goals.get("eval_timeout_s", 1800)))
         except (subprocess.TimeoutExpired, OSError) as exc:
             rec["holdout"]["error"] = str(exc)[:200]

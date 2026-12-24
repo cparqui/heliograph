@@ -20,6 +20,8 @@ from pathlib import Path
 
 import yaml
 
+from .driver import proc
+
 DEFAULTS = {"noise": 0.02, "seeds": [0, 1, 2], "seed_flag": "--seed", "reuse_flag": "--reuse",
             "max_model_hours": 4, "rounds": "all"}
 TIME_KEYS = ("run_seconds", "run_time_s", "elapsed_s", "duration_s", "wall_s", "seconds")
@@ -254,7 +256,7 @@ def _run(cmd: list, cwd: Path, log: Path, timeout: float) -> int:
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("w") as fh:
         try:
-            return subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, cwd=cwd, timeout=timeout).returncode
+            return proc.run(cmd, log.stem, stdout=fh, stderr=subprocess.STDOUT, cwd=cwd, timeout=timeout).returncode
         except subprocess.TimeoutExpired:
             fh.write("\n[ablation] timeout\n")
             return 124
@@ -334,8 +336,8 @@ def run_holdout(ctx: Ctx, round_dir: Path, results: dict) -> dict:
     results["holdout_used"] = True
     save(ctx, results)  # persisted before the run: a crash does not re-arm it
     cmd = score_cmd(ctx.goals["scorer"]["holdout_cmd"], round_dir)
-    p = subprocess.run(cmd, cwd=ctx.lab_root, capture_output=True, text=True,
-                       timeout=float(ctx.goals.get("eval_timeout_s", 1800)))
+    p = proc.run(cmd, "holdout", capture=True, cwd=ctx.lab_root,
+                 timeout=float(ctx.goals.get("eval_timeout_s", 1800)))
     out = p.stdout.strip()
     try:
         parsed = json.loads(out)

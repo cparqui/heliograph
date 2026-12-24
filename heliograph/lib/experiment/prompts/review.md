@@ -14,3 +14,4 @@ Use the ablation: `keep` changes are needed, `harmful` ones should be left out, 
 If you think the scorer, pass criteria or data must change, do not edit them: describe the change in
 `change_request` and the owner decides. Never edit `{goals}` or anything under `protected/`, and never open files
 with `holdout` in their name. Do not run experiments.
+Stop any server or background process you start before you finish; never stop one you did not start.

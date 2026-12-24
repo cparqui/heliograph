@@ -6,7 +6,8 @@ helpers in `lab/translation/` and `lab/ontology/`; model servers and clients com
 `experiments.translation` in the amoeba-agent repository, which `lab` puts on the path), so that `run_cmd` runs the full experiment.
 Then smoke-test it: run `run_cmd` (or a small variant of it) on 2-3 observations and
 confirm that the outputs exist, parse, and look sane by reading them. Fix what you find.
-Keep local model servers from running after you finish.
+Stop any server or background process you start (model servers included) before you finish;
+never stop one you did not start.
 
 Rules: never edit `{goals}`, anything under `workflows/` except `{round_dir}`, or
 `protected/` in this series. Add a unit test for any new parsing code. Finish by appending 3-5

@@ -7,6 +7,9 @@ still moving).
 
 ## [Unreleased]
 
+- experiment/campaign: every experiment step (researcher and other Claude calls, round run and scoring, preflight,
+  ablation, holdout, the series driver) and every dispatched researcher now runs in its own process group. When it
+  finishes, fails, times out or is stopped, whatever it started, including servers, is stopped and logged.
 - dispatch: revise and resume no longer exit silently (SIGPIPE, status 141) in a repo with many worktrees. An
   unexpected failure now reports its exit status, line and command.
 - experiment: an experiment now runs several series (default and minimum 2, at most 5) with ablation and a researcher
