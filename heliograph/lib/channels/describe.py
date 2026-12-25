@@ -146,6 +146,8 @@ def describe_words(item: dict, beads_lookup: Lookup | None = None, kids: list[di
         return f"will ask for your approval of {what} once it is ready" if stage else "will ask for your approval"
     if status == "paused":
         return "paused"
+    if status == "waiting":
+        return "waiting for your approval"
     if kind == "plan" or stage == "plan":
         w = item.get("worker")
         return ("plan being drafted" + (f" by {w}" if w else "")) if status == "in_progress" else "plan not started yet"
@@ -353,6 +355,8 @@ def _stage_words(vs: list[dict], views: list[dict] | None = None, beads_lookup: 
             return f"{st} approved, {word} {run}" if run == "running" else f"{st} approved, {run}"
         if ms == "paused":
             return f"{st} approved, {word} paused"
+        if ms == "waiting":
+            return f"{st} approved, {word} waiting for your approval"
         return f"{st} approved, {word} not started yet" if main else f"{st} approved"
     if st:
         gs, ns = _status(g), _status(n)
@@ -366,7 +370,7 @@ def _stage_words(vs: list[dict], views: list[dict] | None = None, beads_lookup: 
         rnd, mx = main.get("round"), main.get("max_rounds")
         return (f"running round {rnd}" + (f" of {mx}" if mx else "")) if (mk == "experiment" and rnd) else \
             "running" if mk == "experiment" else "being built" if mk == "build" else "in progress"
-    return "paused" if ms == "paused" else None
+    return "paused" if ms == "paused" else "waiting for your approval" if ms == "waiting" else None
 
 
 def _epic_label(vs: list[dict], beads_lookup: Lookup | None) -> str:

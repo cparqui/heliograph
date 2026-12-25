@@ -7,6 +7,9 @@ still moving).
 
 ## [Unreleased]
 
+- channels: `View` works for every kind of approval (and draft campaigns), with instructions that fit the type; bot
+  text no longer shows task ids or `br` commands for gates.
+- campaign: an item waiting on a gate no longer halts the campaign; other work runs and the item resumes on the answer.
 - campaign: `run`, `run-epic` and other commands no longer crash with `'bool' object has no attribute 'loads'` when
   reading `br` output.
 - experiment/campaign: every experiment step (researcher and other Claude calls, round run and scoring, preflight,

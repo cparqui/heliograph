@@ -101,8 +101,10 @@ Buttons never merge, push or delete, and no message contains the bot token.
 
 ## View: read the deliverable before approving
 
-`gate:plan` and `gate:charter` messages carry a third button `View` (`g:<gate>:view:<h8>`, same stale-hash check as
-Approve/Revise); `/view <gate-id>` does the same for any open gate in scope. The meta repo has no remote, so the content is
+Every gate message carries `View` (`g:<gate>:view:<h8>`, same stale-hash check as Approve/Revise); `/view <gate-id>` does the
+same for any open gate in scope, and a draft campaign has `View` too. `View` always sends what is being decided (the
+gate's own text in full) and how to answer for that type, after any files behind it. A missing file is said in a note;
+an unknown gate type shows its description. The meta repo has no remote, so the content is
 sent in the chat: a text of at most 3500 characters is a message (split at paragraph boundaries), a longer file is sent
 with `sendDocument` (filename = the file name).
 
@@ -110,7 +112,11 @@ with `sendDocument` (filename = the file name).
 |---|---|
 | `gate:plan` | the plan document named in the description, plus the `Child epics (...)` list |
 | `gate:charter` | from the lab branch `charter/<series>` (read with git): `git diff --stat main...charter/<series>`, `goals.yaml`, charter README/notes, the scorer (`score*.py`) |
-| `gate:build-to-deploy` | the PR link and its title (`/view` only) |
+| series change (`gate:charter`) | `goals.yaml`, notes and scorer from the series directory |
+| feature charter (`gate:charter`) | `features/<epic>/charter.yaml` |
+| `gate:plan-to-design`, `gate:design`, `gate:design-to-build` | the `designs/...md` files the gate names |
+| `gate:build-to-deploy` | the PR link and its title |
+| `gate:campaign-next`, any other | the gate's text only |
 
 Only files inside the meta repo (plan) or an allowlist of names on the charter branch are read; any other path is refused,
 and held-out data under `protected/` (gold sets, hashes, anything but the scorer script) is never sent. The lab repo is
