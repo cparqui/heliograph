@@ -132,7 +132,7 @@ def test_todo_sections_in_order_and_stale_items_absent(tmp_path):
         got = [json.loads(l) for l in (tmp_path / "out.jsonl").read_text().splitlines()[n:]]
         assert len(got) == 1 and [x["label"] for x in got[0]["actions"]] == labels
         seen.append(got[0])
-    assert "It delivers: The plan for the round runner" in seen[1]["text"] and "br close g-plan" in seen[1]["text"]
+    assert "It delivers: The plan for the round runner" in seen[1]["text"] and "br close" not in seen[1]["text"]
     assert "should the judge use the held-out set or the dev set?" in seen[2]["text"]
     assert "review loop exhausted after 2 revisions" in seen[3]["text"]
     blob = "\n".join(m["text"] for m in seen)

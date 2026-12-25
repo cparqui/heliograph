@@ -59,8 +59,8 @@ def test_gate_message_carries_guide_and_open_pr_has_no_approve(tmp_path):
     b, ch, out, *_ = setup(tmp_path)
     b.push_gates()
     m = msgs(out)[0]
-    assert "Merge it yourself on GitHub" in m["text"] and "br close g1" in m["text"]
-    assert [a["label"] for a in m["actions"]] == ["Open PR #6", "Check merged", "Revise"]
+    assert "Merge it yourself on GitHub" in m["text"] and "br close" not in m["text"]
+    assert [a["label"] for a in m["actions"]] == ["Open PR #6", "Check merged", "Revise", "View"]
     assert m["actions"][0]["url"] == PR and len(m["text"]) <= 3500
 
 
@@ -118,7 +118,7 @@ def test_draft_approve_then_start(tmp_path):
     b.br.issues.clear()
     mk(tmp_path)
     open_all(b, out)
-    assert [a["label"] for a in msgs(out)[0]["actions"]] == ["Approve campaign"]
+    assert [a["label"] for a in msgs(out)[0]["actions"]] == ["Approve campaign", "View"]
     cdir = tmp_path / "campaigns" / "c-1"
 
     def fake_run(argv):

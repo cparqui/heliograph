@@ -24,8 +24,9 @@ DEFAULT_SERIES, SERIES_CAP = 2, 5
 class Park(Exception):
     """The experiment cannot go on now; `str` says why, `summary` may say more."""
 
-    def __init__(self, reason: str, summary: str | None = None, retry: bool = False):
+    def __init__(self, reason: str, summary: str | None = None, retry: bool = False, gate: str | None = None):
         super().__init__(reason)
+        self.gate = gate
         self.summary, self.retry = summary or reason, retry   # retry: waiting on the owner, a resumed run goes on
 
 

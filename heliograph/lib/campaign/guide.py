@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from . import outcome, store
 from channels import describe
+from channels.view import HOW_TO_ANSWER, gate_kind
 
 PR_URL_RE = re.compile(r"https?://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 BARE_PR_RE = re.compile(r"\bPR\s*#(\d+)", re.I)
@@ -343,7 +344,7 @@ def charter_gate(g: dict, meta: Path, owner: str) -> Item:
              f"(or `git -C <lab-repo> log -p main..charter/{series}`)",
              f"Approve: `br close {gid} --reason \"approved: <note>\" --actor {owner}`. The campaign then runs the epic behind it.",
              f"To request changes: `br comments add {gid} --message \"revise: <what to change>\" --actor {owner}`, leave the gate open; "
-             "the architect revises charter/" + series + "."]
+             "the researcher revises charter/" + series + "."]
     return Item("gate", gid, g.get("title", gid), steps, extra={"gate": gid, "series": series})
 
 
@@ -360,10 +361,11 @@ def gate_item(g: dict, meta: Path, owner: str, gh: GhFn, pr_hint: str | None = N
     labels = g.get("labels") or []
     if BUILD_GATE in labels or "build-to-deploy" in (g.get("title") or ""):
         it = build_gate(g, meta, owner, gh, pr_hint)
-    elif CHARTER_GATE in labels:
+    elif gate_kind(g) == "charter":
         it = charter_gate(g, meta, owner)
     else:
         it = generic_gate(g, owner)
+        it.steps.insert(1, HOW_TO_ANSWER[gate_kind(g)])
     it.unblocks = int(g.get("dependent_count") or 0)
     return it
 
@@ -376,6 +378,7 @@ def gate_notes(it: Item, g: dict, br: Callable[..., Any]) -> Item:
         it.steps = [outcome.blocked_words(blockers) if s.startswith("Approve:") else s for s in it.steps]
     note = outcome.unmet_inputs(br, g.get("parent") or _epic_of(g))
     if note:
+        it.extra["note"] = note
         it.steps.insert(min(1, len(it.steps)), note)
     return it
 
@@ -383,7 +386,7 @@ def gate_notes(it: Item, g: dict, br: Callable[..., Any]) -> Item:
 def draft_item(cid: str, camp: dict, st: dict, owner: str) -> Item:
     eps = ", ".join(store.nid(i) for i in camp["items"])
     gate = st.get("gate_id")
-    return Item("draft", cid, f"Campaign {cid} awaits approval ({eps})",
+    return Item("draft", cid, f"A new campaign awaits your approval ({_plural(len(camp['items']), 'step')})",
                 [f"Look at it: `campaign show {cid}` (items: {eps})",
                  f"Approve: `campaign approve {cid} --by {owner}`" + (f" (or close its gate {gate})" if gate else ""),
                  f"Start it: `campaign run {cid}` (foreground) or `nohup campaign run {cid} >> campaigns/{cid}/run.log 2>&1 &`"],
@@ -469,10 +472,15 @@ def is_current_state(st: dict) -> bool:
 def gate_title(g: dict, epic: str | None, beads: "Beads") -> str:
     """The gate in words: 'Approve the build of E1: Phase 0 build'. Never the gate id."""
     labels = g.get("labels") or []
-    what = ("the build of" if BUILD_GATE in labels or "build-to-deploy" in (g.get("title") or "") else
-            "the plan for" if "gate:plan" in labels else "the charter for" if CHARTER_GATE in labels else None)
+    what = {"build": "the build of", "plan": "the plan for", "charter": "the charter for",
+            "feature-charter": "the feature charter for", "series-change": "a series change for",
+            "plan-to-design": "moving from plan to design for", "design": "the design for",
+            "design-to-build": "moving from design to build for"}.get(gate_kind(g))
     if epic and what:
-        return f"Approve {what} {describe.item_label({'id': epic, 'epic': epic}, beads.lookup)}"
+        name = describe.item_label({'id': epic, 'epic': epic}, beads.lookup) if beads.lookup(epic) else "this work"
+        return f"Approve {what} {name}"
+    if gate_kind(g) == "campaign":
+        return "Approve the next campaign"
     t = describe.clean_title(g.get("title") or "")
     return t if t and t != g["id"] else "A gate needs your decision"
 

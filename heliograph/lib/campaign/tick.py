@@ -51,7 +51,8 @@ def tick(meta_repo: Path, cfg: dict, br: Callable[..., Any], now: float,
                     store.save_state(root / cid, st)
                     states[cid] = st
             resumable = [c for c, s in states.items()
-                         if (s["status"] in ("approved", "paused") or _gate_answered(s, br)) and store.is_approved(store.load_campaign(root / c))
+                         if (s["status"] in ("approved", "paused") or _gate_answered(s, br)
+                             or _item_answered(s, store.load_campaign(root / c), br, cfg)) and store.is_approved(store.load_campaign(root / c))
                          and not store.control(root / c)]
             if resumable:
                 pid = spawn(root / resumable[0])
@@ -82,6 +83,18 @@ def _gate_answered(st: dict, br: Callable[..., Any]) -> bool:
                 return True
         except Exception:  # noqa: BLE001
             continue
+    return False
+
+
+def _item_answered(st: dict, camp: dict, br: Callable[..., Any], cfg: dict) -> bool:
+    """Ended `halted: awaiting human` with a stopped item (e.g. a question) the owner has since acted on."""
+    if st["status"] != "halted" or not store.awaiting_human(st):
+        return False
+    from .driver import owner_marker
+    for n in camp["items"]:
+        rec = st["items"].get(store.nid(n)) or {}
+        if rec.get("status") in store.STOPPED_ITEM and owner_marker(br, cfg.get("actor", "campaign"), n["epic"], rec):
+            return True
     return False
 
 
