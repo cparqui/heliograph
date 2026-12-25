@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 import json
 import subprocess
 import sys
@@ -503,3 +504,111 @@ def test_bad_threshold_spec_is_refused_before_anything_runs(lab, thresholds):
 def test_max_metric_missing_from_scorer_is_not_a_pass():
     with pytest.raises(RuntimeError, match="bias"):
         xd.threshold_gap("bias", {"max": 0.01}, {})
+
+
+def test_budget_stops_wait_retry_and_hold_without_failing(lab, monkeypatch):
+    s = series(lab)
+    clk, lines, prompts = Clock(1_000_000.0), [], []
+    goals_text = s.goals_file.read_text()
+
+    def sleep(sec):
+        clk.sleep(sec)
+        if "OWNER ACTION" in st.get("waiting", ""):  # the owner raises the cap
+            s.goals_file.write_text(goals_text + "\nusage: {call_guard_usd: 50}\n")
+
+    d = xd.Driver(s, sleep=sleep, clock=clk, out=lambda m, **k: lines.append(m))
+    st = s.load_state()
+    guard = d.goals()["usage"]["call_guard_usd"]
+    monkeypatch.setattr(d, "lease", lambda *a: SimpleNamespace(usd=guard))
+
+    def granted(st_, lease, g, prompt, model, label):
+        prompts.append(prompt)
+        if len(prompts) <= 3:
+            raise xd.BudgetStop("plan: error_max_budget_usd after $1.00")
+        assert g and d.goals()["usage"]["call_guard_usd"] == 50  # 4th call only once the cap was raised
+        return "ok"
+
+    monkeypatch.setattr(d, "_granted", granted)
+    assert d.claude(st, "go", "opus", "plan") == "ok"
+    assert len(prompts) == 4 and "do not redo" in prompts[1]
+    assert any("OWNER ACTION" in line for line in lines)
+    assert not st["failures"] and not st["budget_stops"] and "waiting" not in st
+
+
+@pytest.mark.parametrize("second", ["failed", "no_result"])
+def test_spend_is_released_once_per_call(lab, monkeypatch, second):
+    s = series(lab)
+    d = xd.Driver(s, out=lambda m, **k: None)
+    st = s.load_state()
+    released = []
+    lease = SimpleNamespace(usd=6, release=released.append)
+
+    def proc_run(cmd, label, **kw):
+        ev = {"type": "result", "result": "boom", "is_error": True, "total_cost_usd": 1.25}
+        return SimpleNamespace(stdout=json.dumps(ev) if label == "plan" else "", stderr="died")
+
+    monkeypatch.setattr(xd.proc, "run", proc_run)
+    st["calls"].append({"step": "plan", "usd_est": 3.0, "budget_stop": True})
+    with pytest.raises(RuntimeError):
+        d._granted(st, lease, d.goals(), "go", "opus", "plan" if second == "failed" else "review")
+    assert released == [1.25 if second == "failed" else None]
+
+
+@pytest.mark.parametrize("end", ["room", "pause"])
+def test_status_shows_budget_wait_until_it_ends(lab, monkeypatch, end):
+    s = series(lab)
+    clk, lines, seen = Clock(1_000_000.0), [], []
+
+    def sleep(sec):
+        before = len(lines)
+        xd.Driver(s, clock=clk, out=lambda m, **k: lines.append(m)).status()
+        seen.append(lines[before])
+        clk.sleep(sec)
+        if end == "pause":
+            s.pause.write_text("")
+
+    d = xd.Driver(s, sleep=sleep, clock=clk, out=lambda m, **k: None)
+    st = s.load_state()
+    monkeypatch.setattr(d, "lease", lambda *a: SimpleNamespace(usd=1))
+    calls = []
+
+    def granted(*a):
+        calls.append(1)
+        if len(calls) == 1:
+            raise xd.BudgetStop("plan: usage limit")
+        return "ok"
+
+    monkeypatch.setattr(d, "_granted", granted)
+    if end == "pause":
+        with pytest.raises(xd.Halt):
+            d.claude(st, "go", "opus", "plan")
+    else:
+        assert d.claude(st, "go", "opus", "plan") == "ok"
+    assert seen[0] == f"step plan waiting for budget until {xd.fmt_when(1_000_300.0)}"
+    assert "waiting" not in s.load_state()
+
+
+@pytest.mark.parametrize("event", ["usage_wait_grant", "usage_wait_5h", "usage_wait_weekly"])
+def test_status_shows_usage_gate_waits(lab, event):
+    s = series(lab)
+    lines = []
+    d = xd.Driver(s, out=lambda m, **k: lines.append(m))
+    st = s.load_state()
+    with d.clears_waiting(st):
+        d.gate(st).log(event, {"until": 4_102_444_800, "used": 0.3, "five_hour": 0.9, "ceiling": 0.6,
+                               "window_resets": None})
+        lines.clear()
+        d.status()
+        assert lines[0].startswith("waiting for ") and xd.fmt_when(4_102_444_800) in lines[0]
+    assert "waiting" not in s.load_state()
+
+
+def test_failed_series_leaves_no_uncommitted_logbook(lab, tools, monkeypatch):
+    s = series(lab)
+    monkeypatch.setenv("FAKE_CLAUDE_FAIL", "1")
+    git(lab, "checkout", "-q", "-B", "work")
+    s.logbook.parent.mkdir(parents=True, exist_ok=True)
+    s.logbook.write_text("half an entry\n")
+    halted = xd.run_series(s)
+    assert "failures in a row" in halted["reason"]
+    assert not git(lab, "status", "--porcelain", "--", "docs")

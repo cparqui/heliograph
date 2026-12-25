@@ -30,6 +30,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -43,7 +44,7 @@ import proc  # noqa: E402
 from gitsync import default_branch  # noqa: E402
 from ledger import default_ledger  # noqa: E402
 from usage import DEFAULTS as USAGE_DEFAULTS  # noqa: E402
-from usage import (WINDOW_S, UsageGate, UsageHalt, UsageInterrupted,  # noqa: E402,F401
+from usage import (WINDOW_S, BUDGET_WORDS, BudgetStop, step_floor_usd, UsageGate, UsageHalt, UsageInterrupted,  # noqa: E402,F401
                    five_hour_ceiling, resume_at)
 
 HERE = Path(__file__).resolve().parent
@@ -445,25 +446,79 @@ class Driver:
     def claude(self, st: dict, prompt: str, model: str, label: str) -> str:
         g = self.goals()
         # every call but the usage probe is granted its budget by the shared ledger first (see USAGE.md)
-        lease = None if label == "probe" else self.lease(st, label)
+        floor, stops = step_floor_usd(st["calls"], label, model), 0
+        while True:
+            self.hold_if_overspending(st, label)
+            lease = None if label == "probe" else self.lease(st, label, floor)
+            try:
+                text = self._granted(st, lease, g, prompt, model, label)
+                st.get("budget_stops", {}).pop(label, None)
+                return text
+            except BudgetStop as exc:
+                if label == "probe":
+                    raise
+                stops += 1
+                guard_usd = self.goals()["usage"]["call_guard_usd"]
+                # "full cap": the guard, or a grant that could not grow past the one that just ran out
+                if "error_max_budget_usd" in str(exc) and (lease.usd >= guard_usd or lease.usd < floor):
+                    rec = st.setdefault("budget_stops", {}).setdefault(label, {"n": 0})
+                    rec.update(n=rec["n"] + 1, guard=guard_usd)
+                    self.s.save_state(st)
+                floor = max(floor, lease.usd * 1.5)  # that grant was too small
+                end = self.clock() + min(300 * stops, 3600)
+                self.out(f"{exc}; waiting for budget until {fmt_when(end)}", flush=True)
+                with self.clears_waiting(st):
+                    self.set_waiting(st, f"step {label} waiting for budget until {fmt_when(end)}")
+                    while self.clock() < end:
+                        self.check_pause_or_stop(st)
+                        self.sleep(30)
+                if stops == 1:
+                    prompt = ("A previous attempt at this step ran out of budget. Check for output it already "
+                              "wrote and finish it; do not redo finished work.\n\n" + prompt)
+
+    def hold_if_overspending(self, st: dict, label: str) -> None:
+        """After 3 budget stops at the full cap, spend no more: wait until the owner raises call_guard_usd."""
+        rec = st.get("budget_stops", {}).get(label)
+        if not rec or rec["n"] < 3 or self.goals()["usage"]["call_guard_usd"] > rec["guard"]:
+            return
+        with self.clears_waiting(st):
+            self.set_waiting(st, f"OWNER ACTION: step {label} stopped on budget {rec['n']} times at the full cap; "
+                                 f"waiting until usage.call_guard_usd in goals.yaml is raised above {rec['guard']:g}")
+            self.out(st["waiting"], flush=True)
+            while self.goals()["usage"]["call_guard_usd"] <= rec["guard"]:
+                self.check_pause_or_stop(st)
+                self.sleep(30)
+        st["budget_stops"].pop(label)
+
+    def set_waiting(self, st: dict, why: str) -> None:
+        st["waiting"] = why
+        self.s.save_state(st)
+
+    @contextmanager
+    def clears_waiting(self, st: dict):
+        """Drop the `waiting` status when the wait ends, however it ends (room, pause, stop)."""
+        try:
+            yield
+        finally:
+            if st.pop("waiting", None):
+                self.s.save_state(st)
+
+    def _granted(self, st: dict, lease, g: dict, prompt: str, model: str, label: str) -> str:
         usd = lease.usd if lease else g["usage"]["call_guard_usd"]
         cmd = ["claude", "-p", prompt, "--model", model, "--output-format", "stream-json", "--verbose",
                "--max-budget-usd", f"{usd:g}", "--permission-mode", "acceptEdits",
                "--allowedTools", TOOLS, "--add-dir", str(self.s.runs)]
-        t0 = time.time()
+        t0, n = time.time(), len(st["calls"])
         try:
-            text = self._call(st, cmd, model, label, t0)
-        except BaseException:
-            if lease:
-                lease.release()
-            raise
-        if lease:
-            lease.release(st["calls"][-1]["usd_est"])
-        return text
+            return self._call(st, cmd, model, label, t0)
+        finally:
+            if lease:  # the cost of this call only, and only if it got as far as a result
+                lease.release(st["calls"][-1]["usd_est"] if len(st["calls"]) > n else None)
 
     def _call(self, st: dict, cmd: list[str], model: str, label: str, t0: float) -> str:
         p = proc.run(cmd, label, capture=True, cwd=self.s.lab_root)
         text, cost, win, usage, turns, failed = "", None, None, {}, None, False
+        subtype = None
         for line in p.stdout.splitlines():
             try:
                 ev = json.loads(line)
@@ -477,35 +532,42 @@ class Driver:
                 text, cost = ev.get("result") or "", ev.get("total_cost_usd")
                 usage, turns = ev.get("usage") or {}, ev.get("num_turns")
                 failed = bool(ev.get("is_error"))
+                subtype = ev.get("subtype")
         if win:
             self.gate(st).record_usage(win)
             self._last_win = win
-        if failed:
-            raise RuntimeError(f"{label}: {text[:300]}")
         if cost is None:
-            raise RuntimeError(f"{label}: no result from claude: {p.stderr[-300:]}")
+            why = f"{label}: no result from claude: {subtype} {text[:300]} {p.stderr[-300:]}"
+            raise (BudgetStop if any(w in why.lower() for w in BUDGET_WORDS) else RuntimeError)(why)
         st["calls"].append({"at": now(), "round": st["round"], "step": label, "model": model, "usd_est": cost,
                             "seconds": round(time.time() - t0, 1), "turns": turns,
                             "in_tokens": usage.get("input_tokens"), "out_tokens": usage.get("output_tokens"),
                             "cache_read": usage.get("cache_read_input_tokens"),
                             "cache_write": usage.get("cache_creation_input_tokens"),
                             "five_hour": st["usage"].get("five_hour"), "weekly": st["usage"].get("seven_day")})
+        if failed:  # recorded above: failed calls cost money too
+            why = f"{label}: {subtype or 'error'} after ${cost:.2f}: {text[:300]}"
+            if any(w in f"{subtype} {text}".lower() for w in BUDGET_WORDS):
+                st["calls"][-1]["budget_stop"] = True
+                raise BudgetStop(why)
+            raise RuntimeError(why)
         return text
 
     def gate(self, st: dict) -> UsageGate:
         """The shared usage gate, working directly on this run's state dict (state.json `usage` etc.),
         on the machine-wide ledger so campaigns and other series see this series' usage and leases."""
         return UsageGate(None, lambda: self.goals()["usage"], probe=lambda: self.probe_windows(st),
-                         now=self.clock, sleep=self.sleep, log=self._gate_log, state=st,
+                         now=self.clock, sleep=self.sleep, log=lambda event, d: self._gate_log(event, d, st), state=st,
                          persist=lambda: self.s.save_state(st), ledger=default_ledger())
 
-    def lease(self, st: dict, label: str):
+    def lease(self, st: dict, label: str, min_usd: float = 0.0):
         """Wait for room, then the budget (a usage.Lease) for one Claude call; Halt if there never will be."""
         def control() -> None:
             self.check_pause_or_stop(st)  # raises Halt
         try:
-            return self.gate(st).acquire(f"{self.s.name}/{label}", kind="experiment", control=control,
-                                         pid=os.getpid())
+            with self.clears_waiting(st):
+                return self.gate(st).acquire(f"{self.s.name}/{label}", kind="experiment", control=control,
+                                             pid=os.getpid(), min_usd=min_usd)
         except UsageHalt as exc:
             raise Halt(str(exc)) from exc
 
@@ -517,7 +579,11 @@ class Driver:
         self.claude(st, "Reply OK", "haiku", "probe")
         return self._last_win or {}
 
-    def _gate_log(self, event: str, d: dict) -> None:
+    def _gate_log(self, event: str, d: dict, st: dict | None = None) -> None:
+        if st is not None and "until" in d:  # every usage wait event carries its end time
+            what = {"usage_wait_weekly": "the weekly reset", "usage_wait_5h": "5-hour usage to drop",
+                    "usage_wait_grant": "a budget grant"}.get(event, "a usage probe")
+            self.set_waiting(st, f"waiting for {what} until {fmt_when(d['until'])}")
         if event == "usage_probe_failed":
             self.out(f"usage probe failed, retrying in 10 min: {d['error']}", flush=True)
         elif event == "usage_wait_weekly":
@@ -541,7 +607,8 @@ class Driver:
         def control() -> None:
             self.check_pause_or_stop(st)  # raises Halt
         try:
-            self.gate(st).wait_for_room(control, claude_step=st["step"] in CLAUDE_STEPS)
+            with self.clears_waiting(st):
+                self.gate(st).wait_for_room(control, claude_step=st["step"] in CLAUDE_STEPS)
         except UsageHalt as exc:
             raise Halt(str(exc)) from exc
 
@@ -706,6 +773,7 @@ class Driver:
         self.preflight()
         st = self.s.load_state()
         st["halted"] = None
+        st.pop("waiting", None)  # left over if the last run was killed mid-wait
         saved = {k: v for k, v in st["protected"].items() if "__pycache__" not in k}  # older state files hashed .pyc
         if saved and saved != self.s.protected_hashes():
             raise Refused("protected/ changed since the workflow started; refusing to continue")
@@ -743,10 +811,17 @@ class Driver:
         except Refused:
             self.s.save_state(st)
             raise
+        finally:  # leave no uncommitted files behind: they block the next series' branch switch
+            try:
+                self.commit("save work on exit")
+            except Refused:
+                pass  # not on the series branch: never commit elsewhere
 
     # -- status ----------------------------------------------------------------------------------
     def status(self, verbose: bool = False) -> None:
         st = self.s.load_state()
+        if st.get("waiting"):
+            self.out(st["waiting"])
         u = st["usage"]
         steps, calls = st.get("steps", []), [c for c in st["calls"] if c["step"] != "probe"]
         self.out(f"round {st['round']}, next step: {st['step']}, failures: {st['failures']}")

@@ -104,6 +104,22 @@ def _clock(t: float) -> str:
     return datetime.fromtimestamp(t).strftime("%a %d %b %H:%M")
 
 
+class BudgetStop(RuntimeError):
+    """A Claude call ran out of budget or usage. Not a failure: wait and retry."""
+
+
+BUDGET_WORDS = ("error_max_budget_usd", "usage limit", "hit your limit", "rate limit")
+MODEL_FLOOR_USD = {"opus": 1.5, "sonnet": 0.75}
+
+
+def step_floor_usd(calls: list, step: str, model: str) -> float:
+    """Smallest sensible grant for this step: the median recorded spend, at least the model's floor."""
+    spent = sorted(c["usd_est"] for c in calls
+                   if c.get("step") == step and c.get("model") == model and c.get("usd_est"))
+    floor = next((v for k, v in MODEL_FLOOR_USD.items() if k in model), 0.0)
+    return max(floor, spent[len(spent) // 2] if spent else 0.0)
+
+
 @dataclass
 class Lease:
     """Budget granted to one run before it launches. `usd` is its --max-budget-usd."""
@@ -296,7 +312,7 @@ class UsageGate:
 
     # -- per-run grants ----------------------------------------------------
     def acquire(self, label: str, kind: str = "worker", control: Callable[[], str | None] | None = None,
-                ttl_s: float | None = None, pid: int | None = None) -> Lease:
+                ttl_s: float | None = None, pid: int | None = None, min_usd: float = 0.0) -> Lease:
         """Block until a run may launch, then grant it a slice of the remaining 5-hour room.
 
         The slice is run_share (owner_active.run_share while the owner works) of the headroom
@@ -323,8 +339,11 @@ class UsageGate:
                 share = float(oa["run_share"] if active else u["run_share"])
                 pct = head * share
                 per_window = float((L.get("calib") or {}).get("usd_per_window") or u["usd_per_window"])
-                if pct >= float(u["min_run_pct"]):
-                    usd = round(min(guard, max(float(u["min_run_usd"]), pct * per_window)), 2)
+                # never launch with less than the step needs; capped at what an empty window could grant
+                most = min(guard, max(0.0, five_hour_ceiling(u, reset, now) - reserve) * share * per_window)
+                floor = max(float(u["min_run_usd"]), min(float(min_usd), most))
+                if pct >= float(u["min_run_pct"]) and (not min_usd or pct * per_window >= floor):
+                    usd = round(min(guard, max(floor, pct * per_window)), 2)
                     lid = Ledger.add_lease(L, label=label, kind=kind, pct=usd / per_window, usd=usd, now=now,
                                            ttl_s=float(ttl_s or u["lease_ttl_s"]), pid=pid)
                     grant = {"label": label, "usd": usd, "pct": round(usd / per_window, 4), "five_hour": five,
@@ -336,7 +355,7 @@ class UsageGate:
             if lease:
                 self.log("usage_grant", grant)
                 return lease
-            need = five + out + reserve + float(u["min_run_pct"]) / max(share, 1e-6)
+            need = five + out + reserve + max(float(u["min_run_pct"]), min_usd / per_window) / max(share, 1e-6)
             end = max(now + 60, min(resume_at(u, need, reset or 0), now + 300))
             self.log("usage_wait_grant", {"label": label, "five_hour": five, "headroom": round(head, 4),
                                           "outstanding": round(out, 4), "owner_active": active, "until": end})
