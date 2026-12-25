@@ -126,8 +126,10 @@ A campaign is a subgraph of nodes, listed topologically in `campaign.yaml`; each
 **Pull.** Seeds are ranked as before (phase, track balance, unblocks, cost) but need not be unblocked. A seed is
 pulled with its *closure*: itself, its transitive open blockers (parent-child edges ignored) and the stage nodes of
 every member. The epic comes `after` its stage gate and its blockers; the first stage has no `after`, so plan and
-charter gates reach you early. A closure is added atomically: `max_items` counts epic and stage nodes (not gates),
-`max_work` uses `stage_work` for stages; only nodes not already chosen count, so a shared blocker is paid once. A
+charter gates reach you early. A closure is added atomically: `max_items` (8) counts epic and stage nodes (not gates),
+and the estimated hours must stay within `target_hours` (see "Campaign size in hours"). Only nodes not already chosen
+count, so a shared blocker is paid once. After each pick the remaining seeds are ranked again, counting what the draft
+already holds, so tracks mix. A
 closure that does not fit is skipped and a later, smaller one may fit. Nothing is excluded for needing a plan or a
 charter. Excluded: epics with an `exclude_labels` label (default `hold`), no `kind:` label, or a `kind:` not in
 `kinds`; a seed with an excluded or already-campaigned blocker is skipped. Each reason is in `decisions.jsonl`
@@ -160,7 +162,7 @@ plan path, each child epic with its estimated cost, total work, and the node wai
 
 * `approved: ...` — `needs:plan` is removed from the epic and `plan:approved` added, and the driver **extends the
   running campaign**: the child epics (with their blocker closures and stage nodes) are appended as new nodes, as
-  long as the campaign's total work stays within `extend_max_work` (default 2 x `campaign.max_work`); a child that
+  long as the campaign's total work stays within `extend_max_work` (default 2 x `campaign.max_work`, abstract work units; the hour target does not bound extensions); a child that
   does not fit, or cannot be pulled, is refused with a reason (`extend_refused` in `decisions.jsonl`, comment on
   the epic) and the next pull can take it.
 * `revise: <text>` — the architect is re-dispatched once with the text (a second revise is not honoured).
@@ -183,6 +185,33 @@ gate") and the nodes it unblocks.
 `role:researcher` task drafts `features/<epic>/` (see `feature_charter_template/README.md`); the handler validates it,
 files `gate:charter` and pauses the item. Resume the campaign after closing the gate. After `approved:` it creates
 `feature/<epic>` in each repo and parks, since rounds are not implemented. A change to any approved file parks it.
+
+## Campaign size in hours
+
+A campaign is sized to finish in about a day. In `.heliograph/campaign.yaml`:
+
+```yaml
+campaign:
+  target_hours: 20        # the pull fills a draft up to this
+  experiment_cap_h: 10    # per experiment and campaign
+  default_hours: {experiment: 8, build: 2, design: 1, feature: 3, plan: 0.5, charter: 0.5}
+```
+
+- **Estimates** come from the recorded run times of the same series, else of the same kind, else `default_hours`.
+  An experiment is hours-per-series times the series still due (2, at least 1), at most the cap. `campaign pull`
+  prints `hours` per item and `total_hours`; `campaign todo` shows them on the draft.
+- **The pull** never exceeds `target_hours`, except that the first pick may be bigger: it is then taken alone (a seed
+  comes with its blockers, so this can be more than one node).
+- **The cap.** Once an experiment has run `experiment_cap_h` in this campaign it finishes the current series (with its
+  ablation and review), prepares the next and stops. The item is `carried`: not failed, not `not-met`, the epic stays
+  open and its dependents do not run. The next pull takes it first and the same series loop goes on. Waiting for
+  approval or budget does not count. `run-epic` has no cap. Both settings are frozen into the draft.
+
+## Stopping a campaign
+
+`campaign stop <id>` writes `STOP`. With no live runner, or a runner that is only waiting, the campaign is marked
+`halted: stopped` at once and its unfinished items can be pulled again. A runner inside a step marks it when the step
+ends. `campaign resume <id>` undoes it; do not resume a campaign whose items a newer one has taken.
 
 ## Keeping project repos current (`gitsync`)
 

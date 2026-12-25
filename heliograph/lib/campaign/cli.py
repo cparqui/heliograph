@@ -155,10 +155,13 @@ def main(argv: list[str] | None = None) -> int:
     else:  # pause / resume / stop: control files
         cdir = root / a.id
         flag = {"pause": "PAUSE", "stop": "STOP"}.get(a.cmd)
-        if flag:
+        if flag == "STOP":
+            store.stop(cdir, iso(now))
+        elif flag:
             (cdir / flag).write_text(iso(now))
         else:
             for f in ("PAUSE", "STOP"):
                 (cdir / f).unlink(missing_ok=True)
+            store.unstop(cdir)
         print(f"{a.cmd}: {a.id}")
     return 0

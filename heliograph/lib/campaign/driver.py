@@ -233,7 +233,7 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
 
         def put(nid: str, rec: dict) -> None:
             old = st["items"].get(nid, {})
-            for k in ("revisions", "attempts", "resumes"):
+            for k in ("revisions", "attempts", "resumes", "hours"):
                 if old.get(k):
                     rec.setdefault(k, old[k])
             st["items"][nid] = rec
@@ -418,7 +418,7 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                 nid, rec = store.nid(n), rec_of(n)
                 if rec.get("status") == "waiting" and rec.get("rerun") \
                         and gate_verdict(br, rec["awaiting"])[0] in ("approved", "revise-closed", "other"):
-                    st["items"][nid] = {k: rec[k] for k in ("revisions", "attempts", "resumes") if k in rec}
+                    st["items"][nid] = {k: rec[k] for k in ("revisions", "attempts", "resumes", "hours") if k in rec}
                     st.pop("wait_since", None)
                     store.save_state(cdir, st)
                     log.decision("item_resumed", f"{nid}: gate {rec['awaiting']} answered; running it again", "")
@@ -427,7 +427,7 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                 nid, rec = store.nid(n), rec_of(n)
                 if rec.get("status") in store.TERMINAL_ITEM or rec.get("status") in store.STOPPED_ITEM:
                     continue
-                dead = next((a for a in n["after"] if rec_of(a).get("status") in ("parked", "failed", "blocked", "dropped")), None)
+                dead = next((a for a in n["after"] if rec_of(a).get("status") in ("parked", "failed", "blocked", "dropped", "carried")), None)
                 if dead:
                     why = f"blocked-by {dead}" + (" (dropped by the owner)" if rec_of(dead).get("status") == "dropped" else "")
                     if rec.get("status") != "blocked" or rec.get("reason") != why:
@@ -464,6 +464,18 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                                     dry_run=dry_run, log=log.event, sleep=sleep, now=now,
                                     usage_gate=usage_gate, awaiting_ok=True, usage_lease=usage_lease)
                     put(nid, {"status": "in_progress", "started": iso(now())})
+                    cap_h = (camp.get("hours") or {}).get("experiment_cap") or cfg["campaign"].get("experiment_cap_h")
+                    ctx.cap_s = float(cap_h) * 3600 if cap_h else None
+                    waited = [0.0]
+                    if ctx.usage_lease:       # time spent waiting for budget is not run time
+                        def lease(label: str, _l=ctx.usage_lease, _w=waited):
+                            t = now()
+                            try:
+                                return _l(label)
+                            finally:
+                                _w[0] += now() - t
+                        ctx.usage_lease = lease
+                    ran_from = None
                     stuck = None
                     if do_sync:   # refresh the repos this stage needs; local changes park it transiently, offline is only logged
                         need = [r for r in [reposync.epic_repo(_one(_safe_show(br, item["epic"])))] if r]
@@ -476,6 +488,7 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                         else:
                             if usage_gate:
                                 usage_gate()
+                            ran_from = now()
                             res = handler(item["epic"], ctx)
                     except UsageHalt as exc:
                         res = Result("parked", f"usage ceiling: {exc}", reason=f"usage ceiling: {exc}", retry=True)
@@ -483,6 +496,12 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                         res = Result("parked", exc.reason, reason=exc.reason, retry=True)
                     except Exception as exc:  # noqa: BLE001
                         res = Result("failed", f"handler crashed: {exc}", reason=traceback.format_exc(limit=3), kind="crash")
+                ran = max(0.0, now() - ran_from - waited[0]) / 3600 if ran_from is not None else 0.0
+                if "run_s" in res.cost:        # the experiment counts its own, over every attempt in this campaign
+                    hours = res.cost["run_s"] / 3600
+                else:
+                    hours = float(rec_of(nid).get("hours", 0.0)) + ran
+                st["items"].setdefault(nid, {})["hours"] = round(hours, 3)
                 held = None
                 if res.status == "parked" and not dry_run:
                     held = next((a[5:] for a in res.artifacts if a.startswith("gate:")
@@ -495,7 +514,7 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                     _comment(br, item["epic"], actor, f"campaign {camp['id']}: waiting ({nid}). {res.summary}")
                     fails = 0
                     continue
-                status = "paused" if res.retry and res.status == "parked" else res.status
+                status = "paused" if res.retry and res.status == "parked" else "carried" if res.carried else res.status
                 rec = {"status": status, "summary": res.summary, "reason": res.reason,
                        "artifacts": res.artifacts, "cost": res.cost, "finished": iso(now())}
                 if res.awaiting and res.status == "done":
@@ -512,7 +531,7 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                         continue
                     rec["parked_at"] = iso(now())
                 put(nid, rec)
-                log.decision("item_" + res.status, f"{nid} ({item.get('roadmap') or item.get('kind')}): {res.summary}",
+                log.decision("item_" + ("carried" if res.carried else res.status), f"{nid} ({item.get('roadmap') or item.get('kind')}): {res.summary}",
                              res.reason or "", evidence=res.artifacts)
                 if not dry_run:
                     _comment(br, item["epic"], actor, f"campaign {camp['id']}: {res.status}"
@@ -591,6 +610,8 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                 break
             sleep_fn(min(poll_s, max(1.0, min(timers) - now())) if timers else poll_s)
         pending = [n for n in nodes if rec_of(n).get("status") not in store.TERMINAL_ITEM | {"blocked"}]
+        if store.control(cdir) == "stopped" and (halted or pending):
+            halted, retry_halt = "stopped", False      # a stop is final for this campaign, whatever the step returned
         if halted:
             st["status"] = "paused" if retry_halt or halted == "paused" else "halted"
             st["halted"] = {"reason": halted, "at": iso(now())}

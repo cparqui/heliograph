@@ -201,3 +201,19 @@ def test_dry_run(tmp_path, lab, monkeypatch):
     c = ctx_for(tmp_path, lab)
     c.dry_run = True
     assert h.run("e1", c).status == "done"
+
+
+def test_time_cap_carries_over_without_an_outcome(tmp_path, lab, monkeypatch):
+    def capped(first, *, run_id, cap_s, **kw):
+        rec = {"base": "s1", "approved": None, "done": None, "spent": {run_id: {"s": cap_s + 60, "series": ["s1"]}},
+               "series": [{"name": "s1", "branch": "exp/s1"}, {"name": "s1-s2", "branch": "exp/s1-s2"}]}
+        xl.save(lab, rec)
+        return rec
+
+    monkeypatch.setattr(h.xl, "run_experiment", capped)
+    c = ctx_for(tmp_path, lab)
+    c.cap_s = 36000
+    write_state(lab, "reached max_rounds (10)")
+    r = h.run("e1", c)
+    assert r.status == "done" and r.carried and r.outcome is None and "carried over" in r.summary
+    assert r.cost["run_s"] == 36060 and r.cost["series_run"] == 1

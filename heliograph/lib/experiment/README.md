@@ -104,3 +104,7 @@ An experiment is more than one series. The campaign's `experiment` handler runs:
 - **A finished single series** joins the loop: `campaign reopen <epic> --idea "..." --resume`. The lab must not be
   on main.
 
+
+**Time cap.** Under a campaign the loop adds up each series' run time (ablation and review included, budget and
+approval waits excluded). At `campaign.experiment_cap_h` it returns after preparing the next series, with `done` empty;
+the next campaign continues it. See `../campaign/USAGE.md`, "Campaign size in hours".

@@ -384,7 +384,9 @@ def gate_notes(it: Item, g: dict, br: Callable[..., Any]) -> Item:
 
 
 def draft_item(cid: str, camp: dict, st: dict, owner: str) -> Item:
-    eps = ", ".join(store.nid(i) for i in camp["items"])
+    eps = ", ".join(store.nid(i) + (f" {i['hours']:g} h" if i.get("hours") else "") for i in camp["items"])
+    if camp.get("total_hours") is not None:
+        eps += f"; about {camp['total_hours']:g} h in total"
     gate = st.get("gate_id")
     return Item("draft", cid, f"A new campaign awaits your approval ({_plural(len(camp['items']), 'step')})",
                 [f"Look at it: `campaign show {cid}` (items: {eps})",
