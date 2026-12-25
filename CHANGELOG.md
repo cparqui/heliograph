@@ -7,6 +7,8 @@ still moving).
 
 ## [Unreleased]
 
+- campaign: `run`, `run-epic` and other commands no longer crash with `'bool' object has no attribute 'loads'` when
+  reading `br` output.
 - experiment/campaign: every experiment step (researcher and other Claude calls, round run and scoring, preflight,
   ablation, holdout, the series driver) and every dispatched researcher now runs in its own process group. When it
   finishes, fails, times out or is stopped, whatever it started, including servers, is stopped and logged.
