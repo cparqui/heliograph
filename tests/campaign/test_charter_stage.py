@@ -110,7 +110,7 @@ def test_existing_charter_without_gate_skips_stage(tmp_path, monkeypatch):
 
 # ---- needs:charter filter ----------------------------------------------------
 def pulled(b):
-    cfg = config.load(Path("/nonexistent"), {"initiative": "amoeba", "campaign": {"max_items": 9, "max_work": 999}})
+    cfg = config.load(Path("/nonexistent"), {"initiative": "amoeba", "campaign": {"max_items": 9, "max_work": 999, "target_hours": 999}})
     camp = pull(Path("/tmp/unused-charter-test"), cfg, b, 1_800_000_000.0, save=False)
     return [i["epic"] for i in camp["items"]] if camp else []
 
@@ -128,7 +128,7 @@ def charter_beads():
 
 def test_needs_charter_epics_are_pulled_with_a_charter_stage():
     camp = pull(Path("/tmp/unused-charter-test"), config.load(Path("/nonexistent"), {
-        "initiative": "amoeba", "campaign": {"max_items": 9, "max_work": 999}}), charter_beads(), 1_800_000_000.0, save=False)
+        "initiative": "amoeba", "campaign": {"max_items": 9, "max_work": 999, "target_hours": 999}}), charter_beads(), 1_800_000_000.0, save=False)
     ids = [i["id"] for i in camp["items"]]
     assert {"none", "none#charter", "none#charter-gate", "drafted#charter"} <= set(ids)
 
@@ -170,7 +170,7 @@ def ordering_beads(blocker_kind="build", blocker_labels=()):
 
 
 def nodes(cfg_over=None, **kw):
-    cfg = config.load(Path("/nonexistent"), {"initiative": "amoeba", "campaign": {"max_items": 9, "max_work": 999},
+    cfg = config.load(Path("/nonexistent"), {"initiative": "amoeba", "campaign": {"max_items": 9, "max_work": 999, "target_hours": 999},
                                              **(cfg_over or {})})
     camp = pull(Path("/tmp/unused-charter-test"), cfg, ordering_beads(**kw), 1_800_000_000.0, save=False)
     return {i["id"]: i for i in camp["items"]}
@@ -185,7 +185,7 @@ def test_charter_waits_for_build_blocker_completion():
 def test_charter_without_plan_stage_waits_only_for_build():
     b = ordering_beads()
     b.issues["X"]["labels"].remove("needs:plan")
-    cfg = config.load(Path("/nonexistent"), {"initiative": "amoeba", "campaign": {"max_items": 9, "max_work": 999}})
+    cfg = config.load(Path("/nonexistent"), {"initiative": "amoeba", "campaign": {"max_items": 9, "max_work": 999, "target_hours": 999}})
     items = {i["id"]: i for i in pull(Path("/tmp/unused-charter-test"), cfg, b, 1_800_000_000.0, save=False)["items"]}
     assert items["X#charter"]["after"] == ["B"]
 

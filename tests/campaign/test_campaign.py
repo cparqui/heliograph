@@ -81,7 +81,7 @@ def test_rank_phase_first_then_alternates_tracks():
 
 # --- pull -----------------------------------------------------------------------------------
 def test_pull_drafts_and_logs(tmp_path):
-    c = cfg(initiative="amoeba", campaign={"max_items": 2, "max_work": 100})
+    c = cfg(initiative="amoeba", campaign={"max_items": 2, "max_work": 100, "target_hours": 999})
     camp = pull(tmp_path, c, beads(), NOW)
     assert [i["epic"] for i in camp["items"]] == ["e1", "e2"]
     cdir = tmp_path / camp["id"]
@@ -92,12 +92,18 @@ def test_pull_drafts_and_logs(tmp_path):
     assert entry["seeds"][0]["epic"] == "e1" and entry["nodes"] == ["e1", "e2"]
 
 
-def test_pull_respects_work_cap_and_excludes_active(tmp_path):
-    c = cfg(initiative="amoeba", campaign={"max_items": 5, "max_work": 20})
+def test_pull_fills_to_the_target_hours_and_excludes_active(tmp_path):
+    c = cfg(initiative="amoeba", campaign={"target_hours": 16})        # an experiment defaults to 8 h
     first = pull(tmp_path, c, beads(), NOW)
-    assert [i["epic"] for i in first["items"]] == ["e1", "e3"]     # e2 (30) would exceed the cap
+    assert [i["hours"] for i in first["items"]] == [8.0, 8.0] and first["total_hours"] == 16
+    assert first["hours"] == {"target": 16, "experiment_cap": 10.0}
     second = pull(tmp_path, c, beads(), NOW + 1)                   # draft still active: its items are excluded
-    assert [i["epic"] for i in second["items"]] == ["e2"]
+    assert not {i["epic"] for i in first["items"]} & {i["epic"] for i in second["items"]}
+
+
+def test_an_item_bigger_than_the_target_is_taken_alone(tmp_path):
+    camp = pull(tmp_path, cfg(initiative="amoeba", campaign={"target_hours": 1}), beads(), NOW)
+    assert len(camp["items"]) == 1 and camp["total_hours"] == 8
 
 
 def test_epic_with_open_children_is_pullable_and_blockers_are_pulled_with_it(tmp_path):
@@ -106,7 +112,7 @@ def test_epic_with_open_children_is_pullable_and_blockers_are_pulled_with_it(tmp
     b.epic("gated", "waits for a gate", ["initiative:amoeba", "kind:experiment", "rphase:0"])
     b.issues["g"] = {"id": "g", "issue_type": "gate", "status": "open", "labels": [], "comments": [], "title": "g"}
     b.depends("gated", "g")
-    c = cfg(initiative="amoeba", campaign={"max_items": 9, "max_work": 999})
+    c = cfg(initiative="amoeba", campaign={"max_items": 9, "max_work": 999, "target_hours": 999})
     items = {i["id"]: i for i in pull(tmp_path, c, b, NOW)["items"]}
     assert "e1" in items                                    # e1 has an open child task: still pullable
     assert items["blocked"]["after"] == ["e1"]              # not unblocked, but pulled after its blocker
@@ -126,7 +132,7 @@ def test_unblocks_counts_real_dependents_not_children():
 
 
 def test_done_and_parked_epics_are_not_pulled_again(tmp_path):
-    c = cfg(initiative="amoeba", campaign={"max_items": 1, "max_work": 100})
+    c = cfg(initiative="amoeba", campaign={"max_items": 1, "max_work": 100, "target_hours": 999})
     b = beads()
     first = pull(tmp_path, c, b, NOW)
     cdir = tmp_path / first["id"]
@@ -156,7 +162,7 @@ def test_pull_requires_initiative_and_skips_kindless_epics(tmp_path):
         pull(tmp_path, cfg(), beads(), NOW)
     b = beads()
     b.epic("nokind", "no kind", ["initiative:amoeba", "rphase:0"])
-    camp = pull(tmp_path, cfg(initiative="amoeba", campaign={"max_items": 9, "max_work": 999}), b, NOW)
+    camp = pull(tmp_path, cfg(initiative="amoeba", campaign={"max_items": 9, "max_work": 999, "target_hours": 999}), b, NOW)
     assert "nokind" not in [i["epic"] for i in camp["items"]]
 
 
@@ -167,7 +173,7 @@ def test_pull_dry_run_saves_nothing(tmp_path):
 
 # --- approval + driver ----------------------------------------------------------------------
 def drafted(tmp_path, **over):
-    camp = pull(tmp_path, cfg(initiative="amoeba", campaign={"max_items": 3, "max_work": 100}, **over), beads(), NOW)
+    camp = pull(tmp_path, cfg(initiative="amoeba", campaign={"max_items": 3, "max_work": 100, "target_hours": 999}, **over), beads(), NOW)
     return tmp_path / camp["id"], camp
 
 

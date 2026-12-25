@@ -27,7 +27,11 @@ DEFAULTS: dict[str, Any] = {
     "wait_gate_h": 24,             # a campaign that only waits on gates ends `halted: awaiting human` after this long
     "require_kind": True,          # epics without a kind:<x> label are never pulled
     "campaigns_dir": "campaigns",  # relative to the meta repo
-    "campaign": {"max_items": 4, "max_work": 12.0},
+    # a draft is filled to target_hours; an experiment stops at a series boundary after experiment_cap_h and carries
+    # over. max_work (abstract units) now only bounds plan-approval extensions.
+    "campaign": {"max_items": 8, "max_work": 12.0, "target_hours": 20.0, "experiment_cap_h": 10.0,
+                 "default_hours": {"experiment": 8.0, "build": 2.0, "design": 1.0, "feature": 3.0, "plan": 0.5,
+                                   "charter": 0.5}},
     "extend_max_work": None,       # cap on a campaign's total work after plan-approval extensions; None = 2x campaign.max_work
     "plan_identity": None,         # identity that drafts plans (gets the architect task); None = first one holding the architect role
     "work_weights": {"gpu_h": 1.0, "claude": 20.0, "build_h": 1.0, "default": 1.0},

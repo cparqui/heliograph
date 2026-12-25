@@ -16,7 +16,7 @@ from typing import Any, Iterator
 
 import yaml
 
-TERMINAL_ITEM = {"done", "dropped", "resolved"}   # finished for good
+TERMINAL_ITEM = {"done", "dropped", "resolved", "carried"}   # finished in this campaign (carried: pulled again)
 STOPPED_ITEM = {"parked", "failed"}               # stopped, not terminal: the owner can resume them in the running campaign
 
 
@@ -172,6 +172,8 @@ def active_item_ids(root: Path) -> set[str]:
         st = load_state(Path(root) / cid)
         if st["status"] in ("done", "rejected") or (st["status"] == "halted" and not awaiting_human(st)):
             continue
+        if (Path(root) / cid / "STOP").exists() and not (st["status"] == "running" and pid_alive(st.get("pid"))):
+            continue    # stopped, also when an older runner recorded it as paused
         out |= {i["epic"] for i in load_campaign(Path(root) / cid)["items"]}
     return out
 
@@ -191,6 +193,36 @@ def excluded_epics(root: Path, retry_parked: bool = False) -> set[str]:
             if rec.get("status") in skip and cid not in again.get(epic.split("#")[0], []):
                 out.add(epic)
     return out
+
+
+def carried_epics(root: Path) -> set[str]:
+    """Epics whose latest record is `carried`: stopped at the per-experiment cap, to be continued."""
+    last: dict[str, str] = {}
+    for cid in sorted(list_ids(root), key=lambda c: (c.rsplit("-", 1)[0], int(c.rsplit("-", 1)[1]))):
+        for node, rec in load_state(Path(root) / cid)["items"].items():
+            if "#" not in node:
+                last[node] = rec.get("status")
+    return {e for e, s in last.items() if s in ("carried", "paused")}
+
+
+def stop(cdir: Path, at: str) -> None:
+    """Write STOP. With no live runner, or one only waiting, mark the campaign stopped now, so that its unfinished
+    items can be pulled at once. A runner inside a step marks it itself when the step ends."""
+    cdir = Path(cdir)
+    (cdir / "STOP").write_text(at)
+    st = load_state(cdir)
+    finished = st["status"] in ("done", "rejected")
+    if not finished and (st["status"] != "running" or not pid_alive(st.get("pid"))):
+        st["status"], st["halted"] = "halted", {"reason": "stopped", "at": at}
+        save_state(cdir, st)
+
+
+def unstop(cdir: Path) -> None:
+    st = load_state(cdir)
+    if st["status"] == "halted" and (st.get("halted") or {}).get("reason") == "stopped":
+        st["status"] = "approved" if (load_campaign(cdir).get("approved")) else "draft"
+        st.pop("halted")
+        save_state(cdir, st)
 
 
 def history(root: Path, work_of_epic: dict[str, float] | None = None) -> list[dict]:
