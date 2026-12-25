@@ -6,7 +6,7 @@ gate. See BUILD_HANDLER.md next to this file.
 """
 from __future__ import annotations
 
-import json
+import json as _json
 import os
 import re
 import subprocess
@@ -67,7 +67,7 @@ def default_br(meta_repo: Path) -> Callable[..., Any]:
             raise BrError(f"{' '.join(cmd)} failed ({p.returncode}): {p.stderr.strip()[:500]}")
         if not json:
             return p.stdout
-        return json.loads(p.stdout) if p.stdout.strip() else None
+        return _json.loads(p.stdout) if p.stdout.strip() else None
     return br
 
 
@@ -293,7 +293,7 @@ class _Build:
         out = []
         for p in sorted(d.glob("*.meta.json")) if d.is_dir() else []:
             try:
-                m = json.loads(p.read_text())
+                m = _json.loads(p.read_text())
             except (OSError, ValueError):
                 continue
             if task_id and m.get("task_id") != task_id:
@@ -416,7 +416,7 @@ class _Build:
         """True if the task's last worker ended because it ran out of budget or usage."""
         path = self.result_path(tid, None)
         try:
-            res = json.loads(path.read_text()) if path else {}
+            res = _json.loads(path.read_text()) if path else {}
         except (OSError, ValueError):
             return False
         why = f"{res.get('subtype')} {res.get('result')}".lower()
@@ -425,7 +425,7 @@ class _Build:
     def hold_if_overspending(self, tid: str) -> None:
         """After 3 max-budget stops, spend no more: wait until the owner deletes the .waiting file."""
         path = self.result_path(tid, None)
-        if json.loads(path.read_text()).get("subtype") != "error_max_budget_usd":
+        if _json.loads(path.read_text()).get("subtype") != "error_max_budget_usd":
             return
         stops = self.__dict__.setdefault("budget_stops", {})
         stops[tid] = stops.get(tid, 0) + 1
