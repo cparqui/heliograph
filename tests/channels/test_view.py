@@ -199,7 +199,7 @@ def test_build_gate_view_shows_link_and_title(tmp_path):
     t = msgs(out)[-1]["text"]
     assert PR in t and "Add View button" in t
     b.push_gates()
-    assert "View" not in [a["label"] for a in msgs(out)[-1]["actions"]]
+    assert "View" in [a["label"] for a in msgs(out)[-1]["actions"]]
 
 
 def test_split_text_at_paragraphs():

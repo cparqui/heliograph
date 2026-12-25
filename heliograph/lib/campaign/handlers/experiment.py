@@ -188,10 +188,10 @@ class _Charter(_Build):
             if self.pm:
                 args += ["--actor", self.pm]
             gid = _one(self.br(*args)).get("id")
-            raise xl.Park(f"awaiting {CHARTER_GATE} {gid}", retry=True)
+            raise xl.Park(f"awaiting {CHARTER_GATE} {gid}", retry=True, gate=gid)
         g = found[-1]
         if g["id"] in self.gates_open:
-            raise xl.Park(f"awaiting {CHARTER_GATE} {g['id']}", retry=True)
+            raise xl.Park(f"awaiting {CHARTER_GATE} {g['id']}", retry=True, gate=g["id"])
         why = (g.get("close_reason") or g.get("reason") or "").strip()
         if not why.lower().startswith("approved"):
             raise xl.Park(f"change not approved in {g['id']}: {why[:200] or 'no reason'}")
@@ -431,7 +431,7 @@ def run(epic_id: str, ctx: Ctx) -> Result:
                                 log=lambda ev, **d: log(ev, **d))
     except xl.Park as e:
         log("park", reason=str(e))
-        return Result("parked", e.summary, str(e), artifacts, retry=e.retry)
+        return Result("parked", e.summary, str(e), artifacts + ([f"gate:{e.gate}"] if e.gate else []), retry=e.retry)
     except xd.Refused as e:
         return parked(str(e))
     except (RuntimeError, OSError, ValueError) as e:

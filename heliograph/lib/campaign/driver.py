@@ -414,6 +414,14 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
             for n in nodes:            # an umbrella epic that ran while its child epics were open: close it once they are
                 if rec_of(n).get("status") == "done" and any(a.startswith("child:") for a in rec_of(n).get("artifacts") or []):
                     satisfied(store.nid(n))
+            for n in nodes:            # an item held by a gate goes back in the queue once the gate is answered
+                nid, rec = store.nid(n), rec_of(n)
+                if rec.get("status") == "waiting" and rec.get("rerun") \
+                        and gate_verdict(br, rec["awaiting"])[0] in ("approved", "revise-closed", "other"):
+                    st["items"][nid] = {k: rec[k] for k in ("revisions", "attempts", "resumes") if k in rec}
+                    st.pop("wait_since", None)
+                    store.save_state(cdir, st)
+                    log.decision("item_resumed", f"{nid}: gate {rec['awaiting']} answered; running it again", "")
             ready, live, changed, timers = [], [], False, []
             for n in nodes:
                 nid, rec = store.nid(n), rec_of(n)
@@ -427,6 +435,8 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                         log.decision("item_blocked", f"{nid}: {why}", "a node it depends on stopped or was dropped")
                     continue
                 live.append(n)
+                if rec.get("status") == "waiting" and rec.get("rerun"):
+                    continue
                 if rec.get("status") == "retry_wait" and now() < float(rec.get("retry_at", 0)):
                     timers.append(float(rec["retry_at"]))
                     continue
@@ -473,6 +483,18 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                         res = Result("parked", exc.reason, reason=exc.reason, retry=True)
                     except Exception as exc:  # noqa: BLE001
                         res = Result("failed", f"handler crashed: {exc}", reason=traceback.format_exc(limit=3), kind="crash")
+                held = None
+                if res.status == "parked" and not dry_run:
+                    held = next((a[5:] for a in res.artifacts if a.startswith("gate:")
+                                 and gate_verdict(br, a[5:])[0] in ("open", "revise")), None)
+                if held:        # only this item (and what depends on it) waits for the owner
+                    put(nid, {"status": "waiting", "rerun": True, "awaiting": held, "summary": res.summary,
+                              "reason": res.reason, "artifacts": res.artifacts, "cost": res.cost, "since": iso(now())})
+                    log.decision("item_waiting", f"{nid}: waiting for gate {held}; other work goes on", res.reason or "",
+                                 evidence=res.artifacts)
+                    _comment(br, item["epic"], actor, f"campaign {camp['id']}: waiting ({nid}). {res.summary}")
+                    fails = 0
+                    continue
                 status = "paused" if res.retry and res.status == "parked" else res.status
                 rec = {"status": status, "summary": res.summary, "reason": res.reason,
                        "artifacts": res.artifacts, "cost": res.cost, "finished": iso(now())}
@@ -521,6 +543,11 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
             ids = {store.nid(n) for n in live}
             awaited: dict[str, dict] = {}
             for n in live:
+                held = rec_of(n)
+                if held.get("status") == "waiting" and held.get("rerun"):
+                    awaited.setdefault(held["awaiting"], {"gate": held["awaiting"], "node": store.nid(n), "epic": n["epic"],
+                                                          "label": gate_label(br, held["awaiting"]), "unblocks": []}
+                                       )["unblocks"].append(store.nid(n))
                 for a in n["after"]:
                     r = rec_of(a)
                     if a in ids and r.get("status") != "waiting":
@@ -547,10 +574,11 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
             fresh = [e for e in awaited_list if e["gate"] and e["gate"] not in seen]
             if fresh:
                 text = report.render_awaiting(fresh, cfg["continuation"]["gate_assignee"])
+                plain = report.render_waiting_plain(fresh, br)
                 log.decision("awaiting", f"waiting on {len(awaited_list)} gate(s): " + ", ".join(
                     e["gate"] or e["epic"] for e in awaited_list), text)
                 seen += [e["gate"] for e in fresh]
-                report.notify((cfg.get("report") or {}).get("notify_cmd"), cdir / "log.md", text)
+                report.notify((cfg.get("report") or {}).get("notify_cmd"), cdir / "log.md", plain)
             store.save_state(cdir, st)
             if not timers and now() - since > float(cfg.get("wait_gate_h", 24)) * 3600:
                 halted = "awaiting human"

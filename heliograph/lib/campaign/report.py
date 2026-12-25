@@ -36,6 +36,18 @@ def render_awaiting(awaited: list[dict], owner: str = "tai") -> str:
     return "\n".join(lines)
 
 
+def render_waiting_plain(awaited: list[dict], br) -> str:
+    """The notification: what is waiting for the owner, in words, with no beads ids."""
+    from channels.view import HOW_TO_ANSWER, gate_kind
+    from .guide import Beads, _epic_of, gate_title
+    beads = Beads(br)
+    lines = ["Waiting for you (other work goes on):"]
+    for n, e in enumerate(awaited, 1):
+        g = beads.lookup(e["gate"]) or {"id": e["gate"]}
+        lines.append(f"{n}. {gate_title(g, e.get('epic') or _epic_of(g), beads)}\n   {HOW_TO_ANSWER[gate_kind(g)]}")
+    return "\n".join(lines) + "\n/todo shows each one with its buttons."
+
+
 def todo_top(root: Path, meta: Path, cfg: dict, br, gh=None, k: int = 3) -> str:
     """Top-k owner to-do items as text ("" when nothing waits or the lookup fails)."""
     from . import guide

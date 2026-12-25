@@ -162,14 +162,6 @@ class Bridge:
     def _cb(self, gid: str, verb: str, h: str) -> str:
         return f"g:{gid}:{verb}:{h}"
 
-    @staticmethod
-    def _gate_kind(g: dict) -> str | None:
-        labels = g.get("labels") or []
-        for kind, lab in (("plan", "gate:plan"), ("charter", "gate:charter"), ("build", "gate:build-to-deploy")):
-            if lab in labels:
-                return kind
-        return "build" if "build-to-deploy" in (g.get("title") or "") else None
-
     def _lab_root(self) -> Path:
         """Lab repo: explicit arg, else `lab_root` in a campaign budget (newest first), else $HELIOGRAPH_LAB_ROOT / sibling."""
         if self._lab_root_arg:
@@ -194,14 +186,20 @@ class Bridge:
     def _gate_ui(self, g: dict, it: guide.Item, h: str, merged_now: bool = False) -> tuple[str, list[Action]]:
         """Message text + buttons for a gate: Approve only once its PR is merged (or when that cannot be checked)."""
         gid, ex = g["id"], it.extra
-        text = f"{it.title}\n\n" + self._delivers(it) + guide.render_item(it, steps_only=True)
-        kind = self._gate_kind(g)
-        if kind in ("plan", "charter"):
-            text += "\n\nTap View to read it before you approve."
+        kind = view.gate_kind(g)
+        lines = [view.HOW_TO_ANSWER[kind]]
+        if kind == "build":     # the merge steps; the br commands are replaced by the buttons
+            lines = [s for s in it.steps if "br close" not in s and "br comments" not in s
+                     and not s.startswith("Read what it delivers")] + lines
+        else:
+            lines += [s for s in it.steps if s == ex.get("note") or s.startswith("Unblocks:")]
+        lines.append("Tap View to read it before you approve.")
+        text = f"{it.title}\n\n" + self._delivers(it) + "\n".join(f"- {s}" for s in lines)
+        text = self._plain(text, gid)
         acts: list[Action] = []
         approve = Action(self._cb(gid, "a", h), "Approve")
         if ex.get("blocked"):
-            text += "\n\n" + outcome.blocked_words(ex["blocked"])
+            text += "\n\n" + self._plain(outcome.blocked_words(ex["blocked"]), gid)
             if ex.get("pr"):
                 acts.append(Action("", f"Open PR #{ex['pr']}", url=ex["pr_url"]))
         elif ex.get("pr"):
@@ -216,14 +214,15 @@ class Bridge:
         else:
             acts.append(approve)
         acts.append(Action(self._cb(gid, "r", h), "Revise"))
-        if kind in ("plan", "charter"):
-            acts.append(Action(self._cb(gid, "view", h), "View"))
+        acts.append(Action(self._cb(gid, "view", h), "View"))
         return text, acts
 
     @staticmethod
     def _delivers(it: guide.Item) -> str:
         d = it.extra.get("delivers")
-        return f"It delivers: {d}\n\n" if d and not it.steps[0].startswith("Read what it delivers") else ""
+        if not d and it.steps and it.steps[0].startswith("Read what it delivers: "):
+            d = it.steps[0].split(": ", 1)[1]
+        return f"It delivers: {d}\n\n" if d else ""
 
     def _send_gate(self, g: dict) -> None:
         h = gate_hash(g)
@@ -302,33 +301,32 @@ class Bridge:
         self.ch.ack(r, "sending")
         self._send_view(g, r.ref)
 
+    def _plain(self, text: str, gid: str = "") -> str:
+        def name(iid: str) -> str | None:
+            return self._epic_name(iid) if self._lookup(iid) else None
+        return view.plain_ids(text, name, gid)
+
     def _send_view(self, g: dict, ref: str | None) -> None:
-        kind = self._gate_kind(g)
-        try:
-            if kind == "plan":
-                docs = view.plan_view(g, self.meta)
-            elif kind == "charter":
-                docs = view.charter_view(g, self._lab_root(), self.git)
-            elif kind == "build":
-                ex = self._gate_item(g).extra
-                if not ex.get("pr"):
-                    raise view.ViewError("No PR is recorded on this gate, so there is nothing to show.")
+        kind = view.gate_kind(g)
+        docs, note = view.gate_docs(g, self.meta, self._lab_root, self.git)
+        title = guide.gate_title(g, guide._epic_of(g), guide.Beads(self.br))
+        parts = [title]
+        if kind == "build":
+            ex = self._gate_item(g).extra
+            if ex.get("pr"):
                 t = ""
                 try:
                     t = str((_json.loads(self.gh(["pr", "view", str(ex["pr"]), "--json", "title", "-R", ex["pr_repo"]]) or "{}") or {}).get("title") or "")
                 except (ValueError, AttributeError):
                     pass
-                title = f"PR #{ex['pr']}" + (f": {t}" if t else "")
-                docs = [view.Doc("pr.txt", f"{title}\n{ex['pr_url']}")]
+                parts.append(f"PR #{ex['pr']}" + (f": {t}" if t else "") + f"\n{ex['pr_url']}")
             else:
-                raise view.ViewError("This gate has no deliverable to show; read it with: br show " + g["id"])
-        except view.ViewError as e:
-            self.ch.send(str(e), ref=ref)
-            return
-        except OSError as e:
-            self.ch.send(f"Could not read the deliverable ({type(e).__name__}).", ref=ref)
-            return
-        view.deliver(self.ch, docs, ref)
+                note = "No pull request is recorded on this approval yet."
+        parts.append(self._plain(view.decision_text(g), g["id"]))
+        if note:
+            parts.append(self._plain(note, g["id"]))
+        parts.append("How to answer: " + view.HOW_TO_ANSWER[kind])
+        view.deliver(self.ch, [*docs, view.Doc("decision.txt", "\n\n".join(parts))], ref)
 
     def _gate_action(self, r: Reply, gid: str, verb: str, h: str) -> None:
         g = self._get(gid, scoped=False)
@@ -342,7 +340,7 @@ class Bridge:
         ex = it.extra
         if verb == "r":
             self.ch.ack(r, "send your revision")
-            ref = self.ch.send(f"Revise {gid}: reply to this message with what should change.", ref=r.ref, force_reply=True)
+            ref = self.ch.send(f"Revise \"{it.title}\": reply to this message with what should change.", ref=r.ref, force_reply=True)
             self.state["prompts"][ref] = {"gate": gid, "hash": h}
             return
         if ex.get("blocked"):
@@ -374,9 +372,24 @@ class Bridge:
                 raise          # not a refusal we can explain: reported as any br failure
             return self._refused(r, g, it, h)
         self.state["gates"].pop(gid, None)
+        self._wake(gid)
         self.ch.ack(r, "approved")
         nxt = f" Next: git -C {ex['local_repo']} pull --ff-only" if ex.get("pr") else ""
         self.ch.edit(r.ref, f"Approved: {it.title}.{nxt}{warn}")
+
+    def _wake(self, gid: str | None = None, ref: str | None = None) -> None:
+        """Start the runner again for a campaign that gave up waiting on this gate or item (the tick does the same)."""
+        root = self._root()
+        for cid in cstore.list_ids(root) if root.is_dir() else []:
+            try:
+                st = cstore.load_state(root / cid)
+                if st.get("status") != "halted" or not cstore.awaiting_human(st) or cstore.control(root / cid):
+                    continue
+                if (gid and any(e.get("gate") == gid for e in st.get("awaited") or [])) or (ref and ref in st.get("items", {})):
+                    self._launch(cid)
+                    return
+            except Exception:  # noqa: BLE001 - the answer is recorded; the next tick can still restart it
+                log.warning("could not restart campaign %s", cid)
 
     def _refused(self, r: Reply, g: dict, it: guide.Item, h: str) -> None:
         blockers = outcome.open_blockers(self.br, g)
@@ -390,13 +403,13 @@ class Bridge:
     def _icb(self, ref: str, verb: str, h: str) -> Action | None:
         data = self._cb(ref, verb, h)
         return Action(data, {"A": "Approve campaign", "S": "Start campaign", "s": "Status", "p": "Pause",
-                             "u": "Resume", "t": "Retry next campaign", "R": "Retry", "D": "Drop", "W": "Answer", "K": "Accept defaults"}[verb])
+                             "u": "Resume", "t": "Retry next campaign", "R": "Retry", "D": "Drop", "W": "Answer", "K": "Accept defaults", "V": "View"}[verb])
 
     def item_actions(self, it: guide.Item) -> list[Action]:
         root, ref = self._root(), it.ref
         verbs: list[str] = []
         if it.kind == "draft":
-            verbs = ["A"]
+            verbs = ["A", "V"]
         elif it.kind == "running":
             verbs = ["s", "p"]
         elif it.kind == "control" and it.extra.get("control") == "paused":
@@ -438,15 +451,19 @@ class Bridge:
 
     def _item_action(self, r: Reply, ref: str, verb: str, h: str) -> None:
         root = self._root()
-        if verb not in "ASspSutRDWK" or not NODE_RE.match(ref) or self._item_hash(root, ref, verb) != h:
+        if verb not in "ASspSutRDWKV" or not NODE_RE.match(ref) or self._item_hash(root, ref, verb) != h:
             return self._rejected(r)
         if verb in ("R", "D", "W", "K"):
             return self._park_action(r, ref, verb)
-        if not self.run and verb in "AuS":
+        if not self.run and verb in ("A", "u", "S"):
             self.ch.ack(r, "unavailable")
             self.ch.send("No campaign runner configured.", ref=r.ref)
             return
-        if verb == "A":
+        if verb == "V":
+            self.ch.ack(r, "sending")
+            for chunk in view.split_text(self._draft_words(ref)):
+                self.ch.send(chunk, ref=r.ref)
+        elif verb == "A":
             self.run(["campaign", "approve", ref, "--by", self.owner])
             self.ch.ack(r, "approved")
             self._edit_with(r, f"Approved {ref}. Next: start it.", ref, "S")
@@ -470,6 +487,15 @@ class Bridge:
             self.ch.ack(r, "retry on" if on else "retry is off")
             self.ch.edit(r.ref, f"{ref}: " + ("retry_parked is on, so the next campaign pulls it again. Nothing else to do." if on else
                                                "retry_parked is OFF in .heliograph/campaign.yaml; set `retry_parked: true` to retry it."))
+
+    def _draft_words(self, cid: str) -> str:
+        """A draft campaign in full: every piece of work in it, in words."""
+        camp = cstore.load_campaign(self._root() / cid)
+        lines = ["A new campaign is waiting for your approval. It would run, in this order:"]
+        for n, item in enumerate(camp["items"], 1):
+            what = "your approval" if item.get("kind") == "gate" else item.get("stage") or item.get("kind") or "work"
+            lines.append(f"{n}. {describe.item_label(item, self._lookup)} ({what})")
+        return "\n".join(lines) + "\n\n" + "Press Approve campaign to start it. Left alone, it stays waiting."
 
     def _epic_name(self, epic: str) -> str:
         return describe.item_label({"id": epic, "epic": epic}, self._lookup)
@@ -495,8 +521,8 @@ class Bridge:
             word = "retry" if verb == "R" else "drop"
             self.br("comments", "add", epic, "--actor", self.owner, "--message", word, json=False)
             self.ch.ack(r, word)
-            self.ch.edit(r.ref, f"{ref}: {word} recorded on {epic}. The running campaign picks it up within a minute"
-                                f" (if it already ended, `campaign run <id>` continues it).")
+            self.ch.edit(r.ref, f"{self._epic_name(epic)}: {word} recorded. The campaign picks it up within a minute.")
+            self._wake(ref=ref)
             return
         if kind != "question" or not task:
             return self._rejected(r)
@@ -511,16 +537,17 @@ class Bridge:
         self.state["prompts"].pop(r.ref, None)
         task = p["answer"]
         self.br("comments", "add", task, "--actor", self.owner, "--message", text, json=False)
+        self._wake(ref=p["item"])
         run = self.run
         if run is None:
-            self.ch.send(f"Answer posted on {task}; no runner configured to re-dispatch the worker.", ref=r.ref)
+            self.ch.send("Answer posted; no runner configured to re-dispatch the worker.", ref=r.ref)
             return
         script = Path(__file__).resolve().parents[2] / "skills" / "dispatch" / "dispatch.sh"
         try:
             run(["bash", str(script), "--action", "revise", task])
-            self.ch.send(f"Answer posted on {task} and the worker re-dispatched (--action revise). The campaign resumes {p['item']}.", ref=r.ref)
+            self.ch.send("Answer posted and the worker started again. The campaign resumes this item.", ref=r.ref)
         except Exception as e:  # noqa: BLE001
-            self.ch.send(f"Answer posted on {task}, but the re-dispatch failed: {str(e)[:200]}. The campaign still resumes {p['item']}.", ref=r.ref)
+            self.ch.send(f"Answer posted, but starting the worker again failed: {str(e)[:200]}. The campaign still resumes this item.", ref=r.ref)
 
     def _edit_with(self, r: Reply, text: str, ref: str, *verbs: str) -> None:
         acts = [a for a in (self._icb(ref, v, self._item_hash(self._root(), ref, v)) for v in verbs
@@ -549,6 +576,8 @@ class Bridge:
             return
         if it.kind == "parked":
             text = f"{n}. {it.title}"
+        elif it.kind == "draft":
+            text = f"{n}. {it.title}\n\nTap View to read what is in it, then Approve campaign."
         else:
             text = f"{n}. {it.title}\n" + guide.render_item(it, steps_only=True)
         self.ch.send(text, self.item_actions(it) or None)
@@ -635,6 +664,7 @@ class Bridge:
                 self.br("comments", "add", p["gate"], "--actor", self.owner, "--message", f"revise: {t}", json=False)
             del self.state["prompts"][r.ref]
             self.state["gates"].pop(p["gate"], None)
+            self._wake(p["gate"])
             self.ch.send(f"Sent back for revision: {guide.gate_title(g, guide._epic_of(g), guide.Beads(self.br))}.", ref=r.ref)
             return
         tid = self.state["refs"].get(r.ref or "")

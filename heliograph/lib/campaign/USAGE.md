@@ -143,7 +143,9 @@ not dispatched, not counted in `max_consecutive_failures`, re-evaluated on resum
 When only gates are outstanding the campaign status is `waiting`: it polls beads every `gate_poll_s` (60), honours
 PAUSE/STOP and the usage gate, and fires `report.notify_cmd` once per newly awaited gate. After `wait_gate_h` (24) it
 ends `halted: awaiting human` (not parked; its epics stay reserved) and `campaign run <id>` resumes it; `campaign tick`
-restarts it by itself once an awaited gate has been closed. A `revise: <text>` comment (or a gate closed `revise:`)
+restarts it by itself once an awaited gate has been closed or a stopped item (e.g. a question) was answered. The same
+holds for a handler that parks on an open gate (series change, blocked task): only that item and its dependents wait, the
+rest keeps running, and it is run again when the gate is closed. A `revise: <text>` comment (or a gate closed `revise:`)
 re-runs the stage once; a second revise is not honoured.
 
 `charter` reuses the experiment handler's charter stage.

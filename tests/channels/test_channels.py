@@ -154,7 +154,7 @@ def test_gate_sent_once_and_resent_on_change(tmp_path):
     br.gate("pl-other", assignee="someone")
     assert b.push_gates() == 1 and b.push_gates() == 0
     msgs = outbox(tmp_path)
-    assert len(msgs) == 1 and [a["label"] for a in msgs[0]["actions"]] == ["Approve", "Revise"]
+    assert len(msgs) == 1 and [a["label"] for a in msgs[0]["actions"]] == ["Approve", "Revise", "View"]
     assert all(len(a["id"].encode()) <= 64 for a in msgs[0]["actions"])
     b2 = Bridge(FileChannel(tmp_path / "out.jsonl"), br, "tai", tmp_path / "state.json", initiatives=["*"])
     assert b2.push_gates() == 0            # state survives restart

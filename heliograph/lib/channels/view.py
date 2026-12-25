@@ -171,6 +171,112 @@ def charter_view(g: dict, lab_root: Path, git: GitFn = default_git) -> list[Doc]
     return out
 
 
+HOW_TO_ANSWER = {
+    "charter": "Approve to let the experiment series run on this charter (goals, scorer, data). "
+               "Revise to send it back once, saying what to change.",
+    "series-change": "This changes the scorer, pass criteria or data of a running experiment. To accept, make any "
+                     "edit in the series directory first, then Approve. To refuse, press Revise and say why; "
+                     "the experiment then stops.",
+    "feature-charter": "Approve to start building against this charter. Revise to send it back once.",
+    "plan": "Approve to accept the plan; the work it lists is then added. Revise to say what to change.",
+    "plan-to-design": "Approve to start the design phase. Revise to say what to change in the plan.",
+    "design": "Approve to accept the design. Revise to say what to change.",
+    "design-to-build": "Approve to start building from this design. Revise to say what to change.",
+    "build": "Review and merge the pull request on GitHub, then Approve. Revise to have it changed first.",
+    "campaign": "Approve to start this campaign. Revise to discard it and have a new one drafted.",
+    "other": "Approve if you agree with what is described. Otherwise press Revise and write your answer.",
+}
+DESIGN_PATH_RE = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*designs/[\w.-]+/[\w.-]+\.md)\b")
+_LABEL_KINDS = (("gate:plan-to-design", "plan-to-design"), ("gate:design-to-build", "design-to-build"),
+                ("gate:design", "design"), ("gate:plan", "plan"), ("gate:build-to-deploy", "build"),
+                ("gate:campaign-next", "campaign"), ("gate:charter", "charter"))
+
+
+def gate_kind(g: dict) -> str:
+    """Which kind of approval this gate asks for; "other" for anything unknown."""
+    labels, title = g.get("labels") or [], g.get("title") or ""
+    kind = next((k for lab, k in _LABEL_KINDS if lab in labels), None)
+    if kind is None:
+        return "build" if "build-to-deploy" in title else "other"
+    if kind == "charter":
+        if "series change — " in title:
+            return "series-change"
+        if re.search(r"(?m)^(Charter hashes:|Feature charter in )", g.get("description") or ""):
+            return "feature-charter"
+    return kind
+
+
+def plain_ids(text: str, names: Callable[[str], "str | None"], gid: str = "") -> str:
+    """Replace beads ids in prose with the item's name (paths, branches and URLs are left alone)."""
+    prefixes = {"pl"} | ({gid.split("-")[0]} if "-" in gid else set())
+    pat = rf"(?<![\w/.-])(?:{'|'.join(map(re.escape, sorted(prefixes)))})-(?:[\w-]*[A-Za-z0-9])(?:\.\d+)*(?:#[\w-]+)?(?![\w/-])"
+    return re.sub(pat, lambda m: names(m.group(0).split("#")[0]) or "this item", text)
+
+
+def decision_text(g: dict) -> str:
+    """Everything the gate says about what is being decided (its own how-to-respond boilerplate removed)."""
+    desc = re.sub(r"(?ms)^## How to (?:respond|answer)\b.*?(?=^## |\Z)", "", g.get("description") or "")
+    desc = re.sub(r"(?m)^Charter hashes: .*\n?", "", desc)
+    parts = [desc.strip(), (g.get("design") or "").strip()]
+    notes = [(c.get("text") or "").strip() for c in g.get("comments") or [] if isinstance(c, dict)]
+    notes = [n for n in notes if n and not n.startswith("dispatch ")]
+    if notes:
+        parts.append("Comments:\n" + "\n\n".join(notes))
+    return "\n\n".join(p for p in parts if p) or (g.get("title") or "No description was recorded.")
+
+
+def series_docs(g: dict, lab_root: Path) -> list[Doc]:
+    """The series' goals, notes and scorer from the directory a series-change gate names (allow-listed files only)."""
+    m = re.search(r"(?m)^Series directory: (.+?)\s*$", g.get("description") or "")
+    if not m:
+        return []
+    lab, d = Path(lab_root).resolve(), Path(m.group(1)).resolve()
+    if not d.is_dir() or not (d == lab or lab in d.parents):
+        return []
+    out = []
+    for p in sorted(d.rglob("*"), key=lambda p: (p.name.lower() != "goals.yaml", str(p))):
+        rel = p.relative_to(d.parent).as_posix()
+        if p.is_file() and not p.is_symlink() and allowed_charter_file(rel, d.name):
+            out.append(Doc(p.name, p.read_text(errors="replace")))
+    return out
+
+
+def feature_docs(g: dict, meta: Path) -> list[Doc]:
+    m = re.search(r"features/([\w.-]+)/", g.get("description") or "")
+    p = inside(meta, f"features/{m.group(1)}/charter.yaml") if m else None
+    return [Doc(p.name, p.read_text(errors="replace"))] if p and p.is_file() else []
+
+
+def design_docs(g: dict, meta: Path) -> list[Doc]:
+    out = []
+    for rel in dict.fromkeys(DESIGN_PATH_RE.findall(gate_text(g))):
+        p = inside(meta, rel)
+        if p.is_file():
+            out.append(Doc(p.name, p.read_text(errors="replace")))
+    return out
+
+
+def gate_docs(g: dict, meta: Path, lab_root: Callable[[], Path], git: GitFn = default_git) -> tuple[list[Doc], str]:
+    """(documents behind the gate, note when they cannot be read). Never raises: the gate's own text always shows."""
+    kind = gate_kind(g)
+    try:
+        if kind == "plan":
+            return plan_view(g, meta), ""
+        if kind == "charter":
+            return charter_view(g, lab_root(), git), ""
+        if kind == "series-change":
+            return series_docs(g, lab_root()), ""
+        if kind == "feature-charter":
+            return feature_docs(g, meta), ""
+        if kind in ("plan-to-design", "design", "design-to-build"):
+            return design_docs(g, meta), ""
+    except ViewError as e:
+        return [], str(e)
+    except Exception as e:  # noqa: BLE001 - View must always answer
+        return [], f"Could not read the attached files ({type(e).__name__})."
+    return [], ""
+
+
 def deliver(ch, docs: list[Doc], ref: str | None, limit: int = MAX_TEXT) -> int:
     """Send each doc as a message (<= limit) or a document; returns the number of sends."""
     n = 0
