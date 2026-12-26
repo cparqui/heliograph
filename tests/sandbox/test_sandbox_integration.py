@@ -1,13 +1,18 @@
 """One real round trip on Docker: up, SSH, isolation, down. Skipped when Docker is unavailable."""
+import tempfile
+import os
 import json
 import shutil
 import socket
 import subprocess
 import urllib.request
 
+from pathlib import Path
+
 import pytest
 
 from sandbox.__main__ import main
+from sandbox.lifecycle import Sandbox
 
 CONFIG = """
 default: unit
@@ -77,3 +82,45 @@ def test_ports_and_data(tmp_path, monkeypatch, capsys):
         assert (data / "f").read_text() == "real\n"
     finally:
         main(["down", name])
+
+
+@pytest.mark.skipif(not docker_available(), reason="Docker is unavailable")
+def test_sources_container_root_cannot_read(tmp_path, monkeypatch):
+    """Mode 600 under NFS root squash. HG_SQUASHED_DIR names a directory on such a filesystem."""
+    base = os.environ.get("HG_SQUASHED_DIR") or str(Path(__file__).parent)
+    with tempfile.TemporaryDirectory(dir=base, prefix=".hg-squash-") as top:
+        probe = Path(top) / "probe"
+        probe.write_text("x")
+        probe.chmod(0o600)
+        if subprocess.run(["docker", "run", "--rm", "--network", "none", "--mount",
+                           f"type=bind,src={top},dst=/p,readonly", "python:3.12-slim", "cat", "/p/probe"],
+                          capture_output=True).returncode == 0:
+            pytest.skip("container root can read mode 600 files here; set HG_SQUASHED_DIR")
+        repo, data = Path(top) / "repo", Path(top) / "data"
+        data.mkdir(parents=True)
+        repo.mkdir()
+        for f in (data / "f", data / "one", repo / ".env.sandbox"):
+            f.write_text("private\n")
+            f.chmod(0o600)
+        data.chmod(0o700)
+        check = ("cat copied/f single /mnt/ro/f /mnt/one .env.sandbox && "
+                 "! (echo x > /mnt/ro/f) && ! (echo x > /mnt/one) && ! (echo x > /sandbox/env/.env.sandbox)")
+        profile = {"image": "python:3.12-slim", "env_files": [".env.sandbox"], "test": ["sh", "-c", check],
+                   "data": [{"from": str(data), "to": "copied"}, {"from": str(data / "one"), "to": "single"},
+                            {"from": str(data), "to": "/mnt/ro", "mode": "ro"},
+                            {"from": str(data / "one"), "to": "/mnt/one", "mode": "ro"}]}
+        (repo / ".heliograph").mkdir()
+        (repo / ".heliograph/sandbox.yaml").write_text(json.dumps({"default": "a", "profiles": {"a": profile}}))
+        for args in (["init", "-b", "main"], ["add", ".heliograph"], ["commit", "-m", "init"]):
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True,
+                           capture_output=True)
+        monkeypatch.setenv("HELIOGRAPH_SANDBOX_DIR", str(tmp_path / "state"))
+        with Sandbox(repo, config_ref="main") as box:
+            name = box.instance.name
+            result = box.test()
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.count("private") == 5
+        assert (data / "f").stat().st_mode & 0o777 == 0o600
+        left = subprocess.run(["docker", "volume", "ls", "-q", "--filter", f"label=heliograph.sandbox={name}"],
+                              capture_output=True, text=True)
+        assert left.stdout == ""

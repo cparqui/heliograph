@@ -15,7 +15,7 @@ From Python: `with Sandbox(repo, commit=...) as sb: sb.deploy(); sb.test()`.
 ## Behaviour to know about
 
 - `sandbox.yaml` is read from the local `main` branch. Only committed files are copied to `/work` (no `.git`).
-- `env_files` are mounted read-only under `/sandbox/env` and linked into `/work`. Results go to `/results`, kept
+- `env_files` are read-only under `/sandbox/env` and linked into `/work`. Results go to `/results`, kept
   under `~/.heliograph/sandbox/results/` after teardown.
 - SSH runs over `docker exec`; no port is opened unless the profile lists `ports`,
   which `up` forwards from 127.0.0.1. The image is extended with `openssh-server` (needs apt or apk).
@@ -23,7 +23,16 @@ From Python: `with Sandbox(repo, commit=...) as sb: sb.deploy(); sb.test()`.
   `Sandbox` also ends itself after that time.
 
 - `data` entries are mounted read-only (`mode: ro`) or copied in (`mode: copy`); secrets are refused.
-- `image: heliograph/browser` is built from `images/browser` (Playwright and Chromium; a large download).
+- `data` and `env_files` sources are read on the host as you and streamed in, so mode 600 files that container root
+  cannot read (NFS root squash) work. Host permissions are never changed; ownership, ACLs and xattrs are not carried
+  over, so files are owned by root inside. `ro` data and `env_files` are read-only in the sandbox (a bind mount if
+  everything is world-readable, otherwise a per-instance Docker volume removed with the sandbox; a volume is a
+  snapshot, so later host changes do not show).
+- `data` may name `.claude/agents`, `.claude/roles` and `.claude/dispatch-logs` (or paths under them). `.claude`
+  itself, anything else under it and every other secret name are refused, also through symlinks or when nested inside
+  a listed directory.
+- `image: heliograph/browser` is built from `images/browser` (Playwright, Chromium, PyYAML,
+  FastAPI, uvicorn, Jinja2 and httpx; a large download).
 
 ## Container backend limits
 

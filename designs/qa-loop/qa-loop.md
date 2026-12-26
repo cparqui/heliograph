@@ -152,7 +152,8 @@ Stop rules belong to the loop and are not applied by one round.
 
 ### Web applications
 
-A profile with `image: heliograph/browser` gets headless Playwright and Chromium inside the sandbox, next to the app.
+A profile with `image: heliograph/browser` gets headless Playwright and Chromium (plus pinned PyYAML, FastAPI, uvicorn, Jinja2
+and httpx, so these work with the network off) inside the sandbox, next to the app.
 A case or reproduction can be a Python browser script using `from hg_browser import page`, which saves a screenshot,
 console errors, page errors and failed requests to `/results`. For server logs, either write them under `/results`
 or give the profile a `logs` command, whose output is saved in the round directory.
@@ -256,10 +257,19 @@ implement it.
 **Ports** are published only by `sandbox up`, so the owner can open the app on the host. They are forwarded over the
 same `docker exec` SSH channel, so `network.allow: []` stays in force.
 
-**Data** is mounted read-only; `copy` (the default) then copies it inside the sandbox, so nothing can write to the
-real data. A source holding secrets or channel config (`.env*`, `channels.yaml`, `gh`, `.ssh`, `.claude`, git or
+**Data** and `env_files` can never be written back to the host. `copy` (the default) streams a private copy into the
+sandbox; `ro` is read-only there. A source holding secrets or channel config (`.env*`, `channels.yaml`, `gh`, `.ssh`, `.claude`, git or
 netrc credentials, Telegram config) is refused, as is one holding the home directory. The check goes by file name, so
 it does not find a secret stored under another name. Only `env_files` brings secrets in.
+
+- `data` and `env_files` sources are read on the host as you and streamed in, so mode 600 files that container root
+  cannot read (NFS root squash) work. Host permissions are never changed; ownership, ACLs and xattrs are not carried
+  over, so files are owned by root inside. `ro` data and `env_files` are read-only in the sandbox (a bind mount if
+  everything is world-readable, otherwise a per-instance Docker volume removed with the sandbox; a volume is a
+  snapshot, so later host changes do not show).
+- `data` may name `.claude/agents`, `.claude/roles` and `.claude/dispatch-logs` (or paths under them). `.claude`
+  itself, anything else under it and every other secret name are refused, also through symlinks or when nested inside
+  a listed directory.
 
 **Config is read from `main`, never from the feature branch**, so an agent cannot loosen its own sandbox. A change to
 it goes through the merge gate and applies to later features.
