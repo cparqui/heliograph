@@ -16,7 +16,7 @@ import heapq
 from pathlib import Path
 from typing import Any, Callable
 
-from . import store
+from . import estimate, store
 from .decisions import DecisionLog, iso
 from .epic import Candidate, candidate
 from .ranking import rank
@@ -223,15 +223,23 @@ def pull(root: Path, cfg: dict, br: Callable[..., Any], now: float, save: bool =
     cands = ready_candidates(br, cfg, exclude, left_out)
     if not cands:
         return None
-    ranked = rank(cands, store.history(root), cfg["ranking"].get("alternate_tracks", True))
+    history, alternate = store.history(root), cfg["ranking"].get("alternate_tracks", True)
+    ranked = rank(cands, history, alternate)
+    carried, past = store.carried_epics(root), estimate.records(root)
     size = cfg["campaign"]
     g = _Graph(br, cfg, exclude)
     chosen: dict[str, dict] = {}     # node id -> node, insertion ordered
     prio: dict[str, int] = {}
     seeds, skipped = [], []
-    count, total = 0, 0.0
-    for idx, r in enumerate(ranked):
-        c = r.cand
+    count, total, hours = 0, 0.0, 0.0
+    remaining, picked = list(cands), []
+    while remaining:
+        # re-ranked after each pick, counting what the draft already holds, so that tracks mix; carry-overs go first
+        r = min(rank(remaining, history + picked, alternate), key=lambda x: x.cand.id not in carried)
+        c, idx = r.cand, len(cands) - len(remaining)
+        remaining.remove(c)
+        if c.id in carried:
+            r.reasons.append("carried over from the last campaign")
         if c.id in chosen:
             continue  # pulled in by a better-ranked seed
         members, bad = g.closure(c.id)
@@ -239,26 +247,31 @@ def pull(root: Path, cfg: dict, br: Callable[..., Any], now: float, save: bool =
             skipped.append({"epic": c.id, "why": bad})
             continue
         new = [n for n in _nodes_for(g, members, cfg) if n["id"] not in chosen]
+        for n in new:
+            n["hours"], n["hours_from"] = estimate.estimate(n, past, cfg)
         n_items, n_work = sum(_counts(n) for n in new), sum(n["work"] for n in new)
-        if count + n_items > size["max_items"] or (chosen and total + n_work > size["max_work"]):
+        n_hours = sum(n["hours"] for n in new)
+        if count + n_items > size["max_items"] or (chosen and hours + n_hours > size["target_hours"]):
             skipped.append({"epic": c.id, "why": "campaign size cap"
-                            + (f" (closure of {n_items} node(s), work {n_work:g}, does not fit)" if len(new) > 1 else "")})
+                            + (f" (closure of {n_items} node(s), {n_hours:g} h, does not fit)" if len(new) > 1 else "")})
             continue
         for n in new:
             chosen[n["id"]] = n
             prio[n["id"]] = idx
-        count, total = count + n_items, total + n_work
+        count, total, hours = count + n_items, total + n_work, hours + n_hours
+        picked += [{"track": c.track, "work": c.work}]
         seeds.append({"epic": c.id, "pulled_in": [n["id"] for n in new if n["id"] != c.id], "why": r.reasons})
     items = _toposort(chosen, prio)
     cid = store.new_id(root, now)
     camp = {"id": cid, "created": iso(now), "policy": cfg["continuation"]["policy"],
-            "budget": cfg["budget"], "items": items, "total_work": round(total, 3)}
+            "budget": cfg["budget"], "items": items, "total_work": round(total, 3), "total_hours": round(hours, 2),
+            "hours": {"target": size["target_hours"], "experiment_cap": size["experiment_cap_h"]}}
     if save:
         cdir = Path(root) / cid
         store.save_campaign(cdir, camp)
         store.save_state(cdir, {"status": "draft", "items": {}, "drafted": iso(now)})
         DecisionLog(cdir, now=lambda: now).decision(
-            "pull", f"drafted {cid} with {len(items)} node(s) for {len(seeds)} seed(s), work {total:g}",
+            "pull", f"drafted {cid} with {len(items)} node(s) for {len(seeds)} seed(s), about {hours:g} h of {size['target_hours']:g}",
             "Ranked epics by phase, track balance, unblock count and work; each seed was pulled with its whole open "
             "dependency closure and the plan/charter stages of every member.",
             candidates=[{"epic": r.cand.id, "kind": r.cand.kind, "key": list(r.key), "why": r.reasons}

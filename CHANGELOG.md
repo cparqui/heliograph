@@ -7,6 +7,8 @@ still moving).
 
 ## [Unreleased]
 
+- campaign: drafts are sized in hours (`campaign.target_hours`, default 20) instead of `max_work`; an experiment
+  stops at a series boundary after `experiment_cap_h` (10) and carries over; `campaign stop` frees the items at once.
 - channels: `View` works for every kind of approval (and draft campaigns), with instructions that fit the type; bot
   text no longer shows task ids or `br` commands for gates.
 - campaign: an item waiting on a gate no longer halts the campaign; other work runs and the item resumes on the answer.

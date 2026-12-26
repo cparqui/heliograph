@@ -497,10 +497,12 @@ class Driver:
     @contextmanager
     def clears_waiting(self, st: dict):
         """Drop the `waiting` status when the wait ends, however it ends (room, pause, stop)."""
+        t0 = self.clock()
         try:
             yield
         finally:
             if st.pop("waiting", None):
+                st["waited_s"] = st.get("waited_s", 0.0) + max(0.0, self.clock() - t0)  # not run time
                 self.s.save_state(st)
 
     def _granted(self, st: dict, lease, g: dict, prompt: str, model: str, label: str) -> str:

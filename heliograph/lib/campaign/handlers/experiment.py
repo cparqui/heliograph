@@ -420,6 +420,10 @@ def run(epic_id: str, ctx: Ctx) -> Result:
             raise xl.Park(f"{detail}; this needs approval and there is no br to file a gate")
         charter.approve_change(s, key, detail)
 
+    def spent() -> dict:
+        mine = ((xl.load(lab, name) or {}).get("spent") or {}).get(ctx.campaign_id)
+        return {"run_s": int(mine["s"]), "series_run": max(1, len(mine["series"]))} if mine else {}
+
     try:
         control()
         if ctx.dry_run:
@@ -428,12 +432,22 @@ def run(epic_id: str, ctx: Ctx) -> Result:
         # 3. run the series, ablation and review until the experiment ends
         t0 = (ctx.now or time.time)()
         rec = xl.run_experiment(series, run_series=run_series, approve=approve, control=control,
+                                run_id=ctx.campaign_id, cap_s=ctx.cap_s, clock=ctx.now or time.time,
                                 log=lambda ev, **d: log(ev, **d))
     except xl.Park as e:
         log("park", reason=str(e))
-        return Result("parked", e.summary, str(e), artifacts + ([f"gate:{e.gate}"] if e.gate else []), retry=e.retry)
+        return Result("parked", e.summary, str(e), artifacts + ([f"gate:{e.gate}"] if e.gate else []), spent(),
+                      retry=e.retry)
     except xd.Refused as e:
         return parked(str(e))
     except (RuntimeError, OSError, ValueError) as e:
         return parked(f"experiment stopped: {str(e)[:300]}")
-    return result(rec, {"wall_s": int((ctx.now or time.time)() - t0)})
+    cost = {"wall_s": int((ctx.now or time.time)() - t0), **spent()}
+    if rec["done"]:
+        return result(rec, cost)
+    n = len(rec["series"]) - 1   # the last one is prepared but not run
+    why = (f"experiment {name} reached the time cap of {ctx.cap_s / 3600:g} h after {n} series; "
+           f"carried over to the next campaign")
+    log("carried", reason=why)
+    return Result("done", why, None, artifacts + [f"lab-branch:{e['branch']}" for e in rec["series"][1:]],
+                  {**cost, "series": n}, carried=True)

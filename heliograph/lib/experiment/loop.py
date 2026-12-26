@@ -12,6 +12,7 @@ import json
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -223,14 +224,32 @@ def final_holdout(s: xd.Series, rec: dict, goals: dict, rnd: int | None) -> None
 def run_experiment(first: xd.Series, *, run_series: Callable[[xd.Series], None],
                    approve: Callable[[xd.Series, str, str], None], control: Callable[[], None] = lambda: None,
                    ablate: Callable[[xd.Series], None] = ablate, review: Callable[[xd.Series], None] = review,
-                   log: Callable[..., None] = lambda ev, **d: None) -> dict:
+                   log: Callable[..., None] = lambda ev, **d: None, run_id: str = "", cap_s: float | None = None,
+                   clock: Callable[[], float] = time.time) -> dict:
     """Run the experiment to its end and return the record (`done`: {met, reason}). Raises Park.
 
     `run_series` runs one series to its halt, `approve` returns once the owner approved a changed charter,
-    `control` checks for campaign PAUSE/STOP; all three raise Park instead of returning when they cannot."""
+    `control` checks for campaign PAUSE/STOP; all three raise Park instead of returning when they cannot.
+
+    Run time (without budget and approval waits) is added up per `run_id` in rec["spent"]. Once it reaches `cap_s`
+    the loop returns at the next series boundary with `done` still empty; a later run continues it."""
     lab = first.lab_root
     rec = load(lab, first.name) or {"base": first.name, "approved": None, "done": None,
                                     "series": [{"name": first.name, "branch": first.branch}]}
+
+    def timed(s: xd.Series, fn: Callable[[xd.Series], None]) -> None:
+        def waited() -> float:
+            return float(s.load_state().get("waited_s") or 0.0)
+        t0, w0 = clock(), waited()
+        try:
+            fn(s)
+        finally:
+            mine = rec.setdefault("spent", {}).setdefault(run_id, {"s": 0.0, "series": []})
+            mine["s"] += max(0.0, clock() - t0 - (waited() - w0))
+            if s.name not in mine["series"]:
+                mine["series"].append(s.name)
+            save(lab, rec)
+
     while not rec["done"]:
         cur, n = rec["series"][-1], len(rec["series"])
         s = xd.Series(lab, cur["name"], cur["branch"])
@@ -245,7 +264,7 @@ def run_experiment(first: xd.Series, *, run_series: Callable[[xd.Series], None],
             save(lab, rec)
             halted = s.load_state().get("halted") or {}
             if xd.halt_kind(halted.get("reason")) not in xd.TERMINAL_KINDS:
-                run_series(s)
+                timed(s, run_series)
                 halted = s.load_state().get("halted") or {}
             if xd.halt_kind(halted.get("reason")) not in xd.TERMINAL_KINDS:
                 raise Park(f"series {s.name} halted: {halted.get('reason') or 'no halt record'}")
@@ -256,7 +275,7 @@ def run_experiment(first: xd.Series, *, run_series: Callable[[xd.Series], None],
         if not cur.get("ablated"):
             control()
             log("ablation_start", ablated=s.name)
-            ablate(s)
+            timed(s, ablate)
             xd.Driver(s).commit(f"ablation of series {s.name}")
             cur["ablated"] = True
         cur["best"] = best(s, goals)
@@ -290,7 +309,7 @@ def run_experiment(first: xd.Series, *, run_series: Callable[[xd.Series], None],
             control()
             log("review_start", reviewed=s.name)
             if not (s.dir / "review.json").exists():
-                review(s)
+                timed(s, review)
             cur["review"] = read_review(s)
             xd.Driver(s).commit(f"review of series {s.name}")
             save(lab, rec)
@@ -304,4 +323,6 @@ def run_experiment(first: xd.Series, *, run_series: Callable[[xd.Series], None],
         rec["series"].append({"name": name, "branch": nxt.branch})
         save(lab, rec)
         log("next_series", started=name, picks=rev["picks"], note=note)
+        if cap_s and ((rec.get("spent") or {}).get(run_id) or {}).get("s", 0.0) >= cap_s:
+            break
     return rec
