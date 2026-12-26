@@ -135,6 +135,64 @@ def test_changes_to_what_is_measured_wait_for_the_owner(lab, files):
     assert c.gates and git(lab, "rev-parse", "exp/s1") == before
 
 
+def test_fix_already_on_the_series_branch_still_waits_for_the_owner(lab):
+    c, f, a = filed(lab)
+    work(lab, c, a, {f"{SERIES}/protected/score.py": "print(1)\n"})
+    git(lab, "merge", "-q", "--ff-only", f"agent-rita/task-{a['task']}")
+    with pytest.raises(xl.Park, match="awaiting gate"):
+        f.advance()
+    assert c.gates and not f.attempts()[-1]["done"]
+    assert not xd.Series(lab, "s1").load_state()["protected"]   # not recorded as approved
+
+
+@pytest.mark.parametrize("task_branch_moves", [False, True])
+def test_commits_put_on_the_series_branch_do_not_run_unapproved(lab, task_branch_moves):
+    c, f, a = filed(lab)
+    if task_branch_moves:
+        work(lab, c, a, {"lab/run.py": "assert exact\nmax_tokens = 5\nprint(2)\n"})
+        git(lab, "merge", "-q", "--ff-only", f"agent-rita/task-{a['task']}")
+    c.tasks[a["task"]]["status"] = "ready_for_merge"
+    commit(lab, {"lab/extra.py": "x = 1\n"})
+    for _ in range(2):   # a later retry must not get past it either
+        with pytest.raises(xl.Park, match="awaiting gate"):
+            f.advance()
+        assert not f.attempts()[-1]["done"]
+    git(lab, "reset", "-q", "--hard", a["base"])
+    if not task_branch_moves:
+        with pytest.raises(xl.Park, match="changed nothing"):
+            f.advance()
+
+
+def test_driver_state_commit_does_not_block_a_fix(lab):
+    c, f, a = filed(lab)
+    work(lab, c, a, {"lab/run.py": "assert exact\nmax_tokens = 5\nprint(2)\n"})
+    commit(lab, {f"{SERIES}/state.json": json.dumps(xd.Series(lab, "s1").load_state())})
+    f.advance()
+    assert not c.gates and "print(2)" in (lab / "lab/run.py").read_text()
+
+
+@pytest.mark.parametrize("old,new", [
+    ("if abs(a - b) > 1e-6:\n    bad()\n", "if abs(a - b) > 1e-1:\n    bad()\n"),
+    ("ok = isclose(a, b, abs_tol=0.001)\n", "ok = isclose(a, b, abs_tol=0.5)\n"),
+    ("if not ok:\n    bad()\n", "if False:\n    bad()\n"),
+    ("go()\n", "try:\n    go()\nexcept Exception:\n    pass\n"),
+])
+def test_loosened_check_waits_for_the_owner(lab, old, new):
+    commit(lab, {"lab/cmp.py": old})
+    c, f, a = filed(lab)
+    work(lab, c, a, {"lab/cmp.py": new})
+    with pytest.raises(xl.Park, match="awaiting gate"):
+        f.advance()
+
+
+def test_any_fix_of_a_failed_check_waits_for_the_owner(lab):
+    c, f, a = filed(lab, "2 failures in a row: run failed: exactness check failed on 3 rows")
+    work(lab, c, a, {"lab/run.py": "assert exact\nmax_tokens = 5\nprint(2)\n"})
+    with pytest.raises(xl.Park, match="awaiting gate"):
+        f.advance()
+    assert "failed a check" in c.gates[0]
+
+
 def test_same_error_and_the_limit_park(lab):
     c, f, a = filed(lab)
     s = xd.Series(lab, "s1")

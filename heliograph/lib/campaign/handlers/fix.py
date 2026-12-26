@@ -31,6 +31,13 @@ DATA_SUFFIXES = {".json", ".jsonl", ".csv", ".tsv", ".yaml", ".yml", ".toml", ".
 CHECK = re.compile(r"\b(assert\w*|raise|sys\.exit|exact\w*|tol(erance)?|threshold\w*)\b", re.I)
 MEASURE = re.compile(r"max[_-]?(new[_-]?|output[_-]?|completion[_-]?)?tokens|max[_-]output|n_predict|num_predict|"
                      r"temperature|top[_-][pk]\b|\bseed\b|n[_-]samples|num[_-]ctx|--limit\b|holdout", re.I)
+# a comparison, a tolerance or a new exception handler on any changed line; a condition that was changed or removed
+COMPARE = re.compile(r"==|!=|<=|>=|(?<![-<>=])[<>](?![<>=])|\s-(eq|ne|lt|le|gt|ge)\s|isclose|allclose|"
+                     r"(abs|rel)_tol|\b[ar]tol\b|eps(ilon)?\b|places=|delta=|\de-\d", re.I)
+CONDITION = re.compile(r"^-\s*((el)?if|while)\b|^\+\s*except\b")
+FAILED_CHECK = re.compile(r"AssertionError|\bassert|mismatch|toleran|exactness|not (equal|close)|do(es)?(n't| not) match|"
+                          r"\b(check|validation|verification)\b[^\n]{0,60}\bfail|"
+                          r"\bfail\w*[^\n]{0,60}\b(check|validation|verification)\b", re.I)
 
 
 class Pending(Exception):
@@ -80,6 +87,8 @@ def needs_owner(lab: Path, base: str, tip: str) -> list[str]:
                 out.append(f"{path}: a setting that changes what is measured (e.g. output limits)")
             elif any(l.startswith("-") and CHECK.search(l) for l in lines):
                 out.append(f"{path}: a check is changed or removed")
+            elif any(COMPARE.search(l[1:]) or CONDITION.search(l) for l in lines):
+                out.append(f"{path}: a condition, comparison or tolerance is changed")
     return out
 
 
@@ -168,13 +177,12 @@ class Fixer:
         title = f"Fix: series {s.name} — {short(error)[:80]}"
         epic = self.create(title, "epic", ["kind:fix", *labels], self.c.epic_id, desc)
         task = self.create(title, "task", [f"role:{role}", *labels], epic, desc, who)
-        tip = None
+        tip = xd.git(self.lab, "rev-parse", "--verify", f"refs/heads/{s.branch}", check=True).stdout.strip()
         if repo:
             integ = self.create(f"Integrate {title}", "task", ["role:integrator", *labels], epic,
                                 "Review, merge into the epic branch, push, open a PR.", integrator)
             self.c.br("dep", "add", integ, task, json=False)
         else:
-            tip = xd.git(self.lab, "rev-parse", "--verify", f"refs/heads/{s.branch}", check=True).stdout.strip()
             xd.git(self.lab, "branch", f"epic/{epic}", tip, check=True)
         rows.append({"sig": sig, "error": error, "log": log, "series": s.name, "branch": s.branch, "role": role,
                      "repo": slug, "epic": epic, "task": task, "base": tip, "done": False})
@@ -218,7 +226,9 @@ class Fixer:
         self.save(rows)
 
     def give_up(self, rows: list, a: dict, why: str) -> "xl.Park":
-        """End this attempt without applying it (it still counts), so a later retry runs the series again."""
+        """End this attempt without applying it (it still counts), so a later retry runs the series again. Not
+        ended while the series branch holds changes that may not run."""
+        self.guard(a)
         a["done"] = True
         self.save(rows)
         return xl.Park(why)
@@ -237,20 +247,87 @@ class Fixer:
         elif res.status != "done":
             raise xl.Park(f"the fix of {short(a['error'])} did not finish: {res.reason}", retry=res.retry)
         reposync.sync_repos(self.ctx.meta_repo, [a["repo"]], lambda *x, **k: None)
-        self.restart(a)
+        self.restart(a, approved=self.guard(a) == "other")
         self.finish(rows, a, "fix merged")
+
+    # -- what may run ------------------------------------------------------
+    def series(self, a: dict) -> "xd.Series":
+        return xd.Series(self.lab, a["series"], a["branch"])
+
+    def rev(self, ref: str) -> str:
+        return xd.git(self.lab, "rev-parse", "--verify", "--quiet", f"refs/heads/{ref}").stdout.strip()
+
+    def task_tip(self, a: dict) -> str:
+        return self.rev(f"agent-{self.c.show(a['task']).get('assignee')}/task-{a['task']}")
+
+    def same(self, a: dict, ref: str, other: str) -> bool:
+        """Equal but for the series' state file, which the driver itself commits."""
+        state = self.series(a).state.relative_to(self.lab).as_posix()
+        diff = xd.git(self.lab, "diff", "--no-renames", "--name-only", ref, other, check=True).stdout.splitlines()
+        return all(path == state for path in diff)
+
+    def descends(self, a: dict, ref: str) -> bool:
+        return xd.git(self.lab, "merge-base", "--is-ancestor", a["base"], ref).returncode == 0
+
+    def reasons(self, a: dict, ref: str) -> list[str]:
+        why = needs_owner(self.lab, a["base"], ref)
+        log = Path(a["log"]) if a.get("log") else None
+        said = a["error"] + "\n" + (log.read_text(errors="replace")[-4000:] if log and log.is_file() else "")
+        if FAILED_CHECK.search(said):
+            why.append("the run failed a check, so the result itself may be wrong: any change in answer to it")
+        return why
+
+    def approve(self, a: dict, ref: str, why: list[str]) -> None:
+        """Return once the owner approved base..ref; keyed by the exact commit: what is approved is what runs."""
+        s = self.series(a)
+        key = hashlib.sha256(f"{a['base']}..{ref}".encode()).hexdigest()
+        held = not self.same(a, a["base"], s.branch)
+        try:
+            self.c.approve_change(s, key, f"An automatic fix for \"{short(a['error'])}\" needs your approval:\n- "
+                                  + "\n- ".join(why) + f"\n\nReview: git -C {self.lab} diff {a['base'][:12]} {ref[:12]}\n"
+                                  + (f"It is already on {s.branch}; the series does not run until you approve it, or "
+                                     f"reset the branch to {a['base'][:12]}." if held else "It is applied on approval."))
+        except xl.Park as e:
+            if e.retry or not held:
+                raise
+            raise xl.Park(f"{e}. {s.branch} still holds that change, so the series is not run; to drop it, reset "
+                          f"the branch to {a['base'][:12]}")
+
+    def guard(self, a: dict) -> str:
+        """Raise unless what the series branch holds may run. Returns what it holds: "base" (as when the fix was
+        filed), "tip" (the fix) or "other" (something else, which the owner approved)."""
+        now, tip = self.rev(a["branch"]), self.task_tip(a)
+        if self.same(a, a["base"], now):
+            return "base"
+        if tip and self.same(a, tip, now) and self.descends(a, tip):
+            if why := self.reasons(a, tip):
+                self.approve(a, tip, why)
+            return "tip"
+        self.approve(a, now, ["commits on the series branch that did not come through the fix's task branch",
+                              *self.reasons(a, now)])
+        return "other"
+
+    def bless(self, a: dict) -> None:
+        """Record what the owner approved, so the experiment does not ask again."""
+        if rec := xl.load(self.lab, self.base.name):
+            xd.ensure_branch(self.series(a))
+            rec["approved"] = xl.fingerprint(self.series(a))
+            xl.save(self.lab, rec)
 
     def apply(self, rows: list, a: dict) -> None:
         t = self.c.show(a["task"])
-        branch = f"agent-{t.get('assignee')}/task-{a['task']}"
-        s = xd.Series(self.lab, a["series"], a["branch"])
-
-        def rev(ref: str) -> str:
-            return xd.git(self.lab, "rev-parse", "--verify", "--quiet", f"refs/heads/{ref}").stdout.strip()
-
-        tip, now = rev(branch), rev(s.branch)
-        if tip and now != tip and now != a["base"]:
-            raise self.give_up(rows, a, f"branch {s.branch} changed while the fix ran; {branch} was not applied")
+        branch, s = f"agent-{t.get('assignee')}/task-{a['task']}", self.series(a)
+        tip = self.task_tip(a)
+        try:
+            held = self.guard(a)
+        except xl.Park as e:
+            if not e.retry and self.same(a, a["base"], s.branch):
+                self.give_up(rows, a, str(e))
+            raise
+        if held == "other":
+            self.bless(a)
+            self.restart(a, approved=True)
+            return self.finish(rows, a, f"the owner approved what is on {s.branch}")
         if not tip or tip == a["base"]:
             said = " ".join(c.get("text") or "" for c in self.c.comments(t))
             m = re.search(r"FIX-IN-REPO:\s*([\w.-]+)", said)
@@ -260,27 +337,24 @@ class Fixer:
                 rows.pop()   # one fix, handed on: it counts once
                 self.file(rows, s, a["error"], a["sig"], a["log"], repo)
             raise self.give_up(rows, a, f"the fix agent changed nothing for: {short(a['error'])}. Its note: {said[-300:] or 'none'}")
-        if xd.git(self.lab, "merge-base", "--is-ancestor", a["base"], tip).returncode:
+        if not self.descends(a, tip):
             raise self.give_up(rows, a, f"{branch} is not built on the series branch; not applied")
+        why = self.reasons(a, tip)
+        if why:
+            try:
+                self.approve(a, tip, why)
+            except xl.Park as e:
+                if not e.retry:   # the owner said no
+                    self.give_up(rows, a, str(e))
+                raise
         xd.ensure_branch(s)
-        why = needs_owner(self.lab, a["base"], tip)
-        if now != tip:
-            if why:   # keyed by the exact commit: what is approved is what gets applied
-                key = hashlib.sha256(f"{a['base']}..{tip}".encode()).hexdigest()
-                try:
-                    self.c.approve_change(s, key, f"An automatic fix for \"{short(a['error'])}\" changes what is "
-                                          f"measured:\n- " + "\n- ".join(why) + f"\n\nReview: git -C {self.lab} "
-                                          f"diff {a['base'][:12]} {tip[:12]}\nIt is applied on approval.")
-                except xl.Park as e:
-                    if not e.retry:   # the owner said no
-                        self.give_up(rows, a, str(e))
-                    raise
-            p = xd.git(self.lab, "merge", "-q", "--ff-only", tip)
+        if held == "base":
+            p = xd.git(self.lab, "merge", "-q", "--no-edit", tip)
             if p.returncode:
-                raise xl.Park(f"could not apply the fix to {s.branch}: {p.stderr.strip()[:300]}")
-            if why and (rec := xl.load(self.lab, self.base.name)):
-                rec["approved"] = xl.fingerprint(s)
-                xl.save(self.lab, rec)
+                xd.git(self.lab, "merge", "--abort")
+                raise xl.Park(f"could not apply the fix to {s.branch}: {(p.stderr or p.stdout).strip()[:300]}")
+        if why:
+            self.bless(a)
         self.restart(a, approved=bool(why))
         self.c.log("fix_applied", task=a["task"], series=s.name, commit=tip[:12])
         self.finish(rows, a, f"applied {tip[:12]} to {s.branch}")

@@ -293,9 +293,15 @@ go on.
 - **Product repos** (the traceback's innermost repo frame is outside the lab, or the researcher comments
   `FIX-IN-REPO: <repo>`): `engineer` + `integrator` tasks through the build handler, ending in a PR and your merge gate.
 - **Your gate first** for any change to `protected/`, `goals.yaml`, data or settings files (a `spec.json` change of
-  `timeout_s` only is applied), tests, removed checks, or lines setting output limits, sampling, seeds or holdout. The
-  gate is bound to the exact commit. This is read from the diff, so a script edit that changes what is measured in a
-  way these rules do not name would be applied: review `git log` of the series branch if in doubt.
+  `timeout_s` only is applied), tests, removed checks, changed conditions, comparisons or tolerances, new exception
+  handlers, or lines setting output limits, sampling, seeds or holdout. **Any** fix is gated when the failure was a
+  failed check (assertion, mismatch, exactness, validation). The gate is bound to the exact commit.
+- **Series branch:** commits the fix agent put there itself are held to the same rules, and any that did not come
+  through its task branch are gated. The series does not run while the branch holds a change that is not approved.
+- **What the diff rules cannot detect:** they match text, not meaning. For example, a changed constant that a check
+  reads from another line (`LIMIT = 5` to `LIMIT = 500`), changed input filtering or row selection, a different
+  computation of the measured value, a changed model or endpoint name, or a prompt change would be applied. Review
+  `git log` of the series branch if in doubt. Product-repo fixes rely on your PR merge gate.
 - **Bounds:** 2 fixes per experiment (`budget: {max_fixes: 2}` in `campaign.yaml`; 0 switches it off), and never a
   second fix for the same error. After that the experiment parks with the reason.
 - A blocked task (missing prerequisite, open question) parks the experiment with the agent's question. A series with
