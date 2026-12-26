@@ -32,7 +32,7 @@ From Python: `with Sandbox(repo, commit=...) as sb: sb.deploy(); sb.test()`.
   itself, anything else under it and every other secret name are refused, also through symlinks or when nested inside
   a listed directory.
 - `image: heliograph/browser` is built from `images/browser` (Playwright, Chromium, PyYAML,
-  FastAPI, uvicorn, Jinja2 and httpx; a large download).
+  FastAPI, uvicorn, Jinja2, httpx and pytest; a large download).
 
 ## Container backend limits
 

@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from sandbox.__main__ import main
+from sandbox.backend import BROWSER_IMAGE, ContainerBackend
 from sandbox.lifecycle import Sandbox
 
 CONFIG = """
@@ -124,3 +125,16 @@ def test_sources_container_root_cannot_read(tmp_path, monkeypatch):
         left = subprocess.run(["docker", "volume", "ls", "-q", "--filter", f"label=heliograph.sandbox={name}"],
                               capture_output=True, text=True)
         assert left.stdout == ""
+
+
+@pytest.mark.skipif(not docker_available(), reason="Docker is unavailable")
+def test_browser_image_runs_the_tests_offline():
+    """The committed tree, as a sandbox gets it (no .git), passes tests/channels in the browser image."""
+    root = Path(__file__).parents[2]
+    image = ContainerBackend()._image(BROWSER_IMAGE)
+    tree = subprocess.run(["git", "-C", str(root), "archive", "--format=tar", "HEAD"], check=True,
+                          capture_output=True).stdout
+    p = subprocess.run(["docker", "run", "--rm", "-i", "--init", "--network", "none", "--entrypoint", "sh", image, "-c",
+                        "mkdir /work && tar -xf - -C /work && cd /work && python3 -m pytest tests/channels -q"],
+                       input=tree, capture_output=True, timeout=600)
+    assert p.returncode == 0, (p.stdout + p.stderr).decode(errors="replace")[-4000:]
