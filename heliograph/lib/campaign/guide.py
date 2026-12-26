@@ -193,6 +193,8 @@ def live_lines(root: Path, br: Callable[..., Any], initiatives: list[str] | None
             elif status == "in_progress" and "since" in v:
                 since = f" since {v['since']}" if v["since"] else ""
                 running.append(f"- {name}: {describe.describe_words(v, beads.lookup)}{since}")
+            elif status == "retry_wait" and v.get("told") and runner_alive(st):   # a fix is under way
+                running.append(f"- {name}: {v['told']}")
             elif status in ("pending", "retry_wait") and not describe._is_gate(v) and runner_alive(st):
                 up_next.append(name)
     running += [f"- {line}" for line in outside_runs(root, beads, initiatives)]

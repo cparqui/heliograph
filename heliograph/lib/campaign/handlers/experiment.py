@@ -41,6 +41,8 @@ if str(LIB) not in sys.path:  # pragma: no cover - import convenience
 from experiment import driver as xd  # noqa: E402
 from experiment import loop as xl  # noqa: E402
 
+from . import fix  # noqa: E402
+
 
 def _metrics_line(series: "xd.Series") -> str:
     got = series.last_metrics()
@@ -403,6 +405,10 @@ def run(epic_id: str, ctx: Ctx) -> Result:
             if (Path(ctx.campaign_dir) / ctl).exists():
                 raise xl.Park(f"campaign {ctl} present; experiment not continued")
 
+    fixer = fix.Fixer(charter, series) if charter and not ctx.dry_run else None
+    if fixer and fixer.max <= 0:
+        fixer = None
+
     def run_series(s: "xd.Series") -> None:
         log("series_start", lab_root=str(lab), branch=s.branch, running=s.name)
         with xd.clean.guard([s.lab_root], f"run of series {s.name}", lambda m: print(m, flush=True),  # also logged via record_outcome
@@ -411,10 +417,14 @@ def run(epic_id: str, ctx: Ctx) -> Result:
         if rc != 0:
             reason = tail.splitlines()[-1] if tail else f"driver exited {rc}"
             log("series_refused", rc=rc, reason=reason)
+            if fixer and fix.fixable(reason):
+                fixer.on_failure(s, reason)
             raise xl.Park(reason)
         halted = (s.load_state().get("halted") or {}).get("reason") or "driver exited without a halt record"
         log("series_halt", kind=xd.halt_kind(halted), reason=halted, metrics=_metrics_line(s))
         if xd.halt_kind(halted) not in xd.TERMINAL_KINDS:
+            if fixer and fix.fixable(halted):
+                fixer.on_failure(s, halted)
             raise xl.Park(halted, f"series {s.name} halted: {halted}; metrics {_metrics_line(s)}")
 
     def approve(s: "xd.Series", key: str, detail: str) -> None:
@@ -433,9 +443,24 @@ def run(epic_id: str, ctx: Ctx) -> Result:
 
         # 3. run the series, ablation and review until the experiment ends
         t0 = (ctx.now or time.time)()
-        rec = xl.run_experiment(series, run_series=run_series, approve=approve, control=control,
-                                run_id=ctx.campaign_id, cap_s=ctx.cap_s, clock=ctx.now or time.time,
-                                log=lambda ev, **d: log(ev, **d))
+        while True:
+            try:
+                if fixer:
+                    fixer.advance()
+                rec = xl.run_experiment(series, run_series=run_series, approve=approve, control=control,
+                                        run_id=ctx.campaign_id, cap_s=ctx.cap_s, clock=ctx.now or time.time,
+                                        log=lambda ev, **d: log(ev, **d))
+                break
+            except fix.Pending as e:
+                log("fix_pending", what=str(e))
+                if ctx.awaiting_ok:   # the campaign goes on with other items and comes back
+                    return Result("parked", str(e), str(e), artifacts, spent(), retry=True, wait_s=fix.POLL_S)
+                (ctx.sleep or time.sleep)(fix.POLL_S)
+                control()
+    except _Exit as e:   # from the dispatch / wait machinery
+        r = e.result
+        r.artifacts = artifacts + r.artifacts
+        return r
     except xl.Park as e:
         log("park", reason=str(e))
         return Result("parked", e.summary, str(e), artifacts + ([f"gate:{e.gate}"] if e.gate else []), spent(),

@@ -121,6 +121,8 @@ def describe_words(item: dict, beads_lookup: Lookup | None = None, kids: list[di
     if item.get("words"):                # set from live state (queued, running since, interrupted)
         return item["words"]
     status = item.get("status") or "pending"
+    if status == "retry_wait" and item.get("told"):   # e.g. a failed run whose fix is under way
+        return item["told"]
     kind = item.get("kind")
     stage = item.get("stage") or split_id(str(item.get("id", "")))[1]
     stage = (stage or "").replace("-gate", "") or None
