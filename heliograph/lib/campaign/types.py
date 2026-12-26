@@ -33,4 +33,5 @@ class Result:
     kind: str = "other"                  # park class: transient | question | review | crash | other (drives auto-retry / resume)
     outcome: str | None = None           # experiment that ran to the end: "met" | "not-met" (the epic is closed)
     carried: bool = False                # stopped at the time cap, unfinished: the next pull continues it
+    wait_s: float | None = None          # not finished, nothing to decide: run the handler again after this long
     awaiting: str | None = None          # id of the human gate the handler filed/found: the driver waits on it instead of parking
