@@ -26,8 +26,6 @@ profiles:
     build: [sh, -c, 'PATH="/work/bin:$PATH" PYTHONPATH=heliograph/lib python3 tests/dashboard/seed_project.py project']
 
   # A copy of the real project, dashboard in dry-run: actions only show what they would run.
-  # NOT WORKING YET: needs the sandbox fixes (host-user data copy, the three .claude folders). Do not name it in a
-  # charter until they are merged.
   real:
     extends: base
     data:

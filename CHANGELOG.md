@@ -13,7 +13,7 @@ still moving).
 - sandbox: profiles can publish ports on 127.0.0.1, bring in host data (copy or read-only) and use a
   `heliograph/browser` image (Playwright, Chromium). A charter can name several profiles per repo.
 - sandbox: `data` and `env_files` work from mode 600 files on NFS with root squash (read on the host and streamed in).
-  The `heliograph/browser` image adds PyYAML, FastAPI, uvicorn, Jinja2 and httpx. `data` may name `.claude/agents`,
+  The `heliograph/browser` image adds PyYAML, FastAPI, uvicorn, Jinja2, httpx and pytest. `data` may name `.claude/agents`,
   `.claude/roles` and `.claude/dispatch-logs`; the rest of `.claude` stays refused.
 - campaign: a series that halts on run/implement failures (or a failed preflight) gets a fix filed, dispatched,
   applied and retried automatically, at most twice per experiment; other items keep running meanwhile. Changes to
