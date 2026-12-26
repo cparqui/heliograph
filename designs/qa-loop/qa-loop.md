@@ -1,6 +1,7 @@
 # Feature QA loop
 
-Status: partly implemented (sandbox `container` backend, the charter gate, one QA round). The build loop is not.
+Status: phase 1 implemented (sandbox `container` backend, charter gate, QA round, round loop, final integration), not yet
+tried end to end. There is no architect split: the handler writes each engineer task from the charter and findings.
 
 ## Summary
 

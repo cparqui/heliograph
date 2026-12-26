@@ -181,10 +181,23 @@ children close, and the driver then closes the umbrella epic itself.
 exact action (`br close <gate> --reason "approved: ..."`, a `revise:` comment, or "merge the PR, then close the
 gate") and the nodes it unblocks.
 
-**Feature epics** (`kind:feature`, `designs/qa-loop/qa-loop.md`). Only the charter step exists. The epic's
+**Feature epics** (`kind:feature`, `designs/qa-loop/qa-loop.md`). The charter step comes first; then the build loop (below). The epic's
 `role:researcher` task drafts `features/<epic>/` (see `feature_charter_template/README.md`); the handler validates it,
 files `gate:charter` and pauses the item. Resume the campaign after closing the gate. After `approved:` it creates
 `feature/<epic>` in each repo and parks, since rounds are not implemented. A change to any approved file parks it.
+
+After approval the handler files one `kind:round` build epic per repo per round (one engineer and one integrator
+task, feature mode, no `gate:plan`), runs it with the build handler, then runs a QA round. Open blocker and major
+findings, and failed metric limits, become the next engineer task. Acceptance check scripts are never put in that
+task. Progress is in `features/<id>/state.json` (`loop`), so a resume continues where it stopped.
+
+- Parked with no PR (the reason gives the report and `git diff main...feature/<id>`): `max_rounds`, plateau, budget
+  (the charter's `usage`) or an unanswered question. Raising a limit means approving the charter again.
+- A QA round that cannot run is retried and does not count.
+- On success the handler merges `main` into the feature branch (re-testing if that changed anything), has the
+  integrator open one PR per repo, and files one `gate:build-to-deploy`. `revise: <text>` starts another round.
+- `python3 -m sandbox up <id> --meta DIR` starts the tested commits; `python3 -m sandbox down <id> --meta DIR`.
+
 
 ## Campaign size in hours
 

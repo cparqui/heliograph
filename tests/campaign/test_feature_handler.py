@@ -11,6 +11,7 @@ from campaign import charter as fc
 from campaign import config
 from campaign.handlers import REGISTRY
 from campaign.handlers import feature as h
+from campaign.types import Result
 from fakes import World
 
 TEMPLATE = Path(h.__file__).resolve().parents[1] / "feature_charter_template"
@@ -103,7 +104,8 @@ def test_symlink_in_protected_refused(w):
         fc.validate(w.dir, w.meta)
 
 
-def test_approved_records_hashes_and_creates_branch(w):
+def test_approved_records_hashes_and_creates_branch(w, monkeypatch):
+    monkeypatch.setattr(h.build, "run", lambda epic, ctx: Result("parked", "stub", "build stub"))
     run(w)
     g = close(w, "approved: ok")
     r = run(w)
@@ -111,8 +113,7 @@ def test_approved_records_hashes_and_creates_branch(w):
     assert state == {"gate": g["id"], "hashes": fc.hashes(w.dir, w.meta)}
     assert set(state["hashes"]) == {"charter.yaml", "protected/cases/a1.sh", "sandbox:service-a"}
     assert git(w.repo, "rev-parse", "feature/E1") == git(w.repo, "rev-parse", "main")
-    assert r.status == "parked" and "not implemented" in r.reason
-    assert "not implemented" in run(w).reason
+    assert r.status == "parked" and r.reason == "build stub"  # on to the build loop (test_feature_loop.py)
 
 
 @pytest.mark.parametrize("what", ["charter", "protected", "added", "sandbox"])
