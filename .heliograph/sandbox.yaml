@@ -26,8 +26,8 @@ profiles:
     build: [sh, -c, 'PATH="/work/bin:$PATH" PYTHONPATH=heliograph/lib python3 tests/dashboard/seed_project.py project']
 
   # A copy of the real project, dashboard in dry-run: actions only show what they would run.
-  # NOT WORKING YET: copying fails for private (mode 600) files on NFS, and identities, roles and dispatch logs
-  # (under .claude/) are not brought in because the sandbox refuses that directory. Do not name it in a charter yet.
+  # NOT WORKING YET: needs the sandbox fixes (host-user data copy, the three .claude folders). Do not name it in a
+  # charter until they are merged.
   real:
     extends: base
     data:
@@ -35,6 +35,9 @@ profiles:
       - {from: ../.beads, to: project/.beads}
       - {from: ../campaigns, to: project/campaigns}
       - {from: ../.heliograph/campaign.yaml, to: project/.heliograph/campaign.yaml}
+      - {from: ../.claude/agents, to: project/.claude/agents}
+      - {from: ../.claude/roles, to: project/.claude/roles}
+      - {from: ../.claude/dispatch-logs, to: project/.claude/dispatch-logs}
       - {from: "~/.heliograph/usage", to: usage}
     up:
       - sh

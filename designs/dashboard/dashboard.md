@@ -9,7 +9,7 @@ epics and everything waiting on them. Each view is a different window on the sam
 a campaign or a dispatch has exactly one page, and every mention of it anywhere links there.
 
 It ships in the plugin but stays off until the owner runs it (`python3 -m dashboard serve`, or a systemd user service
-like channels). Like channels it is stdlib only, reads the same files and `br` output, and shares one actions layer
+like channels). It is built on FastAPI, reads the same files and `br` output, and shares one actions layer
 with the Telegram bot, so a gate approved on the phone and one approved in the browser go through identical code.
 
 Goals:
@@ -95,7 +95,7 @@ heliograph/lib/
 │   │   ├── usage.py      # ledger reading, leases, spend
 │   │   ├── todo.py       # wraps guide.build_todo, adds .waiting dispatches
 │   │   └── snapshot.py   # joins all of the above + reverse indexes
-│   ├── web/              # http.server routes, templates, SSE, static/htmx.min.js
+│   ├── web/              # FastAPI routes, Jinja2 templates, SSE, static/htmx.min.js
 │   ├── README.md
 │   └── __main__.py       # serve | snapshot --json
 └── channels/bridge.py    # becomes a Telegram adapter over ops/
@@ -121,10 +121,12 @@ id, the verb, the content hash and an actor (`via: telegram|dashboard|cli`) and 
 `approved: via <channel>` / `revise: <text>`. The hash functions (`bridge.gate_hash`, `guide.camp_sig`,
 `guide.park_sig`) move with it or are re-exported from it.
 
-**Web layer.** Stdlib `ThreadingHTTPServer`, server-rendered HTML from small templates (`string.Template` or plain
-f-string functions), and one vendored `htmx.min.js` (about 14 KB) for in-place updates. A `/events` Server-Sent Events
-stream sends `changed: <object ids>` whenever a new snapshot differs, and htmx swaps only the affected fragments. No
-build step and no pip install, matching how channels runs from `PYTHONPATH`.
+**Web layer.** FastAPI served by uvicorn, server-rendered HTML from Jinja2 templates, and one vendored `htmx.min.js`
+(about 14 KB) for in-place updates. A `/events` Server-Sent Events stream sends `changed: <object ids>` whenever a new
+snapshot differs, and htmx swaps only the affected fragments. There is no front-end build step. The dashboard is the
+one part of the plugin with Python dependencies (FastAPI, uvicorn, Jinja2, PyYAML): the owner runs it through `uv run`
+with them, and the sandbox image has them built in. `model/` and `ops/` stay free of them, so the Telegram bot does not
+gain dependencies.
 
 **JSON twin.** Every page has a JSON form (`/i/<id>.json`, `/api/todo`, `/api/snapshot`), so the same data can feed
 `supervise --json`, a future skill, or a phone widget.
@@ -179,8 +181,8 @@ lease), so "what is alive" has one answer.
 
 The agent page has: `identity.md` rendered, roles with links to the role yaml, a timeline of dispatches (action, task,
 epic, start, duration, outcome, cost, links to log and result), tasks done and in review, and a **Memory bank** box
-with the bank id, a link to the Hindsight UI when `hindsight.ui_url` is configured, and an "Ask this bank" field that
-calls `reflect` through `hindsight_admin`.
+with the bank id and, when `hindsight.ui_url` is configured, a link straight to that bank in the Hindsight UI
+(`<ui>/banks/{bank}`, with the bank id URL-encoded). The dashboard does not query banks itself.
 
 ### Campaigns
 
@@ -283,7 +285,7 @@ refresh_s: 10
 initiatives: inherit          # inherit from channels.yaml | ["*"] | explicit list
 public_url: null              # e.g. http://homelab.tailnet:7340, used for Telegram links
 hindsight:
-  ui_url: null                # e.g. http://localhost:<port>/banks/{bank}
+  ui_url: null                # e.g. http://localhost:<port>/banks/{bank}  ({bank} is URL-encoded)
 auth:
   token_file: null            # required if bind is not loopback
 ```
@@ -314,14 +316,15 @@ owner checks in Telegram.
 
 D0 must land first; D1 and D2 can run in parallel after it; D3 needs D0 and D1.
 
-## Open questions
+## Decisions
 
-1. **Stdlib or FastAPI?** Proposed: stdlib `http.server` + htmx, because the plugin is not pip-installed and channels
-   already runs stdlib-only from `PYTHONPATH`. FastAPI + uvicorn would give nicer routing and validation at the cost
-   of an install step.
-2. **Where it runs and how the owner reaches it.** Proposed: on the machine that runs campaigns, loopback only,
-   reached over Tailscale.
-3. **Scope of Todo.** Same initiative filter as the bot, or every gate assigned to the owner across all initiatives?
-4. **Dispatch or draft from the dashboard?** Proposed: not in v1.
-5. **One project or many?** One instance per meta repo, or one dashboard with a project switcher?
-6. **Hindsight UI.** Link to the Hindsight web UI (which URL pattern?), or only the in-page `reflect` box?
+Made by the owner on 2026-12-26.
+
+| Topic | Decision |
+|---|---|
+| Web framework | FastAPI |
+| Where it runs | the machine that runs campaigns, loopback by default; the auth rule above applies to any other bind |
+| Todo scope | the same list as the Telegram bot by default, with a toggle for all the owner's gates |
+| Dispatch or draft from the dashboard | future work |
+| One project or many | one dashboard per project, not per repo; installed at the owner's top-level project only for now |
+| Hindsight | a direct link to the relevant memory bank in the Hindsight UI; no in-page queries |
