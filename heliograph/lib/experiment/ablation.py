@@ -21,7 +21,7 @@ from pathlib import Path
 
 import yaml
 
-from .driver import proc
+from .driver import COMMIT_PATHS, clean, proc
 
 DEFAULTS = {"noise": 0.02, "seeds": [0, 1, 2], "seed_flag": "--seed", "reuse_flag": "--reuse",
             "max_model_hours": 4, "rounds": "all"}
@@ -399,6 +399,13 @@ def render_plan(plan: dict) -> str:
 
 def run_ablation(lab_root: Path, series: str, do_holdout: bool = True, only: list | None = None,
                  dry_run: bool = False) -> dict:
+    if dry_run:
+        return _run_ablation(lab_root, series, do_holdout, only, dry_run)
+    with clean.guard([lab_root], f"ablation of {series}", lambda m: print(m, flush=True), own=COMMIT_PATHS):
+        return _run_ablation(lab_root, series, do_holdout, only, dry_run)
+
+
+def _run_ablation(lab_root: Path, series: str, do_holdout: bool, only: list | None, dry_run: bool) -> dict:
     lab_root = Path(lab_root).resolve()
     series_dir = find_series_dir(lab_root, series)
     goals = load_goals(series_dir)

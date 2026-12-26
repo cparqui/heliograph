@@ -830,6 +830,7 @@ $DIRECTIVES_MD
 - When done: \`br update $TASK_ID --status ready_for_merge --actor $WORKER\`. Do NOT close the task — the integrator closes it after merging.
 - If blocked on a human decision: file a gate task and set this task's status to blocked.
 - Do not push your branch — the integrator handles push.
+- Before you finish, commit your own work, including dependency changes (e.g. pyproject.toml and uv.lock), in every checkout you wrote to. Leave no modified or untracked files (never commit on main/master for this), and say so in your report. Anything left over is moved to a \`rescue/\` branch and reported to the owner.
 
 ## Role-specific reminders
 
@@ -935,6 +936,10 @@ RESULT_PATH="${LOG_PATH%.log}.result.json"
 (
   cd "$META_REPO"
   export HELIOGRAPH_TASK_ID="$TASK_ID"
+  # checked after the worker exits; never the meta-repo itself, whose br state is always in flux
+  HELIOGRAPH_CLEAN_REPOS="$WORKTREE"
+  [[ "$INNER_REPO_PATH" != "$META_REPO" ]] && HELIOGRAPH_CLEAN_REPOS+=$'\n'"$INNER_REPO_PATH"
+  export HELIOGRAPH_CLEAN_REPOS
   if [[ "$ROLE" == researcher ]]; then export HELIOGRAPH_REAP=1; else unset HELIOGRAPH_REAP; fi
   printf '%s' "$ENVELOPE" | setsid bash "$SCRIPT_DIR/run_worker.sh" "$RESULT_PATH" "$LOG_PATH" \
     --settings "$SETTINGS_JSON" \

@@ -15,3 +15,5 @@ If you think the scorer, pass criteria or data must change, do not edit them: de
 `change_request` and the owner decides. Never edit `{goals}` or anything under `protected/`, and never open files
 with `holdout` in their name. Do not run experiments.
 Stop any server or background process you start before you finish; never stop one you did not start.
+
+Leave the repository clean: the driver commits what is under docs/, workflows/, lab/ and tests/. Commit any other change of yours yourself (including dependency files such as pyproject.toml and uv.lock), never on main/master, leave no other modified or untracked files, and say so in your answer. Leftovers are moved to a rescue branch and reported to the owner.

@@ -7,6 +7,9 @@ still moving).
 
 ## [Unreleased]
 
+- campaign, experiment, dispatch: no agent or run leaves a checkout dirty. Leftovers are committed to a local
+  `rescue/...` branch (never pushed), the checkout is restored, and the campaign log and the owner are told, naming
+  what was already uncommitted before the step. Ignored files are left alone.
 - campaign: drafts are sized in hours (`campaign.target_hours`, default 20) instead of `max_work`; an experiment
   stops at a series boundary after `experiment_cap_h` (10) and carries over; `campaign stop` frees the items at once.
 - channels: `View` works for every kind of approval (and draft campaigns), with instructions that fit the type; bot

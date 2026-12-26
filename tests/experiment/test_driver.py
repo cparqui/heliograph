@@ -612,3 +612,21 @@ def test_failed_series_leaves_no_uncommitted_logbook(lab, tools, monkeypatch):
     halted = xd.run_series(s)
     assert "failures in a row" in halted["reason"]
     assert not git(lab, "status", "--porcelain", "--", "docs")
+
+
+def test_series_run_rescues_files_the_commit_does_not_cover(lab, capsys):
+    git(lab, "checkout", "-q", "-b", "work")
+    s = series(lab)
+
+    def step(driver, st):
+        (lab / "uv.lock").write_text("torch\n")
+        raise xd.Halt("stop here")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(xd.Driver, "do_step", step)
+        mp.setattr(xd.Driver, "check_budget", lambda self, st: None)
+        xd.run_series(s)
+    assert git(lab, "status", "--porcelain") == ""
+    refs = git(lab, "for-each-ref", "--format=%(refname)", "refs/heads/rescue").split()
+    assert git(lab, "show", f"{refs[0]}:uv.lock") == "torch"
+    assert "uv.lock" in capsys.readouterr().out
