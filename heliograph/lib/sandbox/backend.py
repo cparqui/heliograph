@@ -10,34 +10,43 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .config import ConfigError, Profile
 
 WORKDIR = "/work"
 RESULTS = "/results"
 ENV_DIR = "/sandbox/env"
+RO_DIR = "/sandbox/ro"
 SSH_WAIT_S = 60
 BROWSER_IMAGE = "heliograph/browser"  # built from images/browser on first use
-DATA_DIR = "/sandbox/data"
 # Never brought in as data: secrets and channel config. env_files is the only way to pass any of them.
 _SECRET = re.compile(r"^(\.env(\..*)?|channels\.ya?ml|hosts\.yml|\.ssh|gh|\.claude|\.netrc|\.git-credentials"
                      r"|.*telegram.*(\.(json|ya?ml|env|toml|token)))$", re.I)
+# The only parts of a .claude directory that data may name (and never env settings or anything else in it).
+_CLAUDE_DATA = ("agents", "roles", "dispatch-logs")
 
 
 class SandboxError(RuntimeError):
     pass
 
 
-def run_process(argv: list[str], input: bytes | None = None, timeout: float | None = None):
+def run_process(argv: list[str], input=None, timeout: float | None = None):
+    """`input` is bytes or an open file."""
+    if input is None:
+        feed = {"stdin": subprocess.DEVNULL}
+    else:
+        feed = {"input": input} if isinstance(input, bytes) else {"stdin": input}
     try:
-        p = subprocess.run(argv, input=input, capture_output=True, timeout=timeout,
-                           **({} if input is not None else {"stdin": subprocess.DEVNULL}))
+        p = subprocess.run(argv, capture_output=True, timeout=timeout, **feed)
     except subprocess.TimeoutExpired as e:
         raise SandboxError(f"timed out after {timeout:.0f}s: {shlex.join(argv)}") from e
     return subprocess.CompletedProcess(argv, p.returncode, p.stdout.decode(errors="replace"),
@@ -51,22 +60,52 @@ def run_detached(argv: list[str], log: Path) -> int:
                               start_new_session=True).returncode
 
 
-def _check_data(src: Path) -> None:
+def _refused(path: Path) -> bool:
+    """Whether a path has a secret or channel-config name in it, or is in .claude outside what data may name."""
     home = Path.home().resolve()
-    if home.is_relative_to(src):
+    parts = (path.relative_to(home) if path.is_relative_to(home) else path).parts
+    for i, part in enumerate(parts):
+        if part == ".claude" and parts[i + 1:i + 2] and parts[i + 1] in _CLAUDE_DATA:
+            continue
+        if _SECRET.match(part):
+            return True
+    return False
+
+
+def _check_data(src: Path, named: str) -> None:
+    """`src` is the resolved source, `named` is what the profile wrote; a symlink must not launder either."""
+    if Path.home().resolve().is_relative_to(src):
         raise SandboxError(f"data {src} holds the home directory; list something narrower")
     if not src.exists():
         raise SandboxError(f"data {src} does not exist")
-    for part in (src.relative_to(home) if src.is_relative_to(home) else src).parts:
-        if _SECRET.match(part):
-            raise SandboxError(f"data {src} is secret or channel config; only env_files may bring it in")
-    for root, dirs, files in os.walk(src):
+    if _refused(src) or _refused(Path(os.path.normpath(os.path.expanduser(named)))):
+        raise SandboxError(f"data {named} ({src}) is secret or channel config; only env_files may bring it in")
+
+    def unreadable(e):
+        raise SandboxError(f"data {src} cannot be read: {e}")
+
+    for root, dirs, files in os.walk(src, onerror=unreadable) if src.is_dir() else ():
         for n in (*dirs, *files):
             p = Path(root) / n
-            if _SECRET.match(n):
+            # realpath, not resolve: a symlink loop must not raise.
+            if _SECRET.match(n) or (p.is_symlink() and _refused(Path(os.path.realpath(p)))):
                 raise SandboxError(f"data {src} contains {p}: secrets are only brought in through env_files")
             if not (p.is_symlink() or p.is_dir() or p.is_file()):
                 raise SandboxError(f"data {src} contains a socket or device: {p}")
+
+
+def _world_readable(src: Path) -> bool:
+    """Whether container root can read a bind mount of this even where it is squashed to nobody (NFS)."""
+    def ok(p, need):
+        return os.stat(p).st_mode & need == need
+
+    if not all(ok(p, stat.S_IXOTH) for p in src.parents):
+        return False
+    if not src.is_dir():
+        return ok(src, stat.S_IROTH)
+    return all(ok(root, stat.S_IROTH | stat.S_IXOTH)
+               and all(os.path.islink(f) or ok(f, stat.S_IROTH) for f in (os.path.join(root, n) for n in files))
+               for root, _, files in os.walk(src))
 
 
 @dataclass
@@ -138,25 +177,51 @@ class ContainerBackend(Backend):
         raise ConfigError(f"the container backend supports network.allow [] or ['*'], not {list(profile.allow)}")
 
     @staticmethod
-    def _env_mounts(profile: Profile, repo: Path) -> list[str]:
+    def _env_sources(profile: Profile, repo: Path) -> list[tuple]:
         root, out = repo.resolve(), []
         for rel in profile.env_files:
             src = (root / rel).resolve()
             # A symlink in the checkout must not pull in other host files (or a socket).
-            if not src.is_relative_to(root) or not src.is_file() or "," in str(src):
+            if not src.is_relative_to(root) or not src.is_file():
                 raise SandboxError(f"env file {rel!r} is missing or is not a regular file inside {root}")
-            out += ["--mount", f"type=bind,src={src},dst={ENV_DIR}/{rel},readonly"]
+            out.append((src, rel))
         return out
 
     @staticmethod
-    def _data_mounts(profile: Profile, repo: Path) -> list[str]:
+    def _data_sources(profile: Profile, repo: Path) -> list[tuple]:
+        """(checked source, profile entry) for each data entry."""
         out = []
-        for i, d in enumerate(profile.data):
+        for d in profile.data:
             src = (repo.resolve() / Path(d["from"]).expanduser()).resolve()
-            _check_data(src)
-            dst = d["to"] if d["mode"] == "ro" else f"{DATA_DIR}/{i}"
-            out += ["--mount", f"type=bind,src={src},dst={dst},readonly,bind-nonrecursive=true"]
+            _check_data(src, d["from"])
+            out.append((src, d))
         return out
+
+    def _unpack(self, argv: list[str], entries: list[tuple], read_only: bool = False) -> None:
+        """Read host files as the invoking user into a tar stream for `argv` to unpack.
+        Host permissions are not touched, and ownership, ACLs and xattrs are not carried over."""
+        def member(info):
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            if read_only:
+                info.mode &= ~0o222
+            return info
+
+        with tempfile.TemporaryFile() as archive:  # already unlinked and private to this user
+            try:
+                with tarfile.open(fileobj=archive, mode="w") as tar:
+                    for src, name in entries:
+                        tar.add(src, arcname=name, filter=member)
+            except OSError as e:
+                raise SandboxError(f"cannot read a data or env file source: {e}") from e
+            archive.seek(0)
+            self._check(argv, input=archive)
+
+    def _volume(self, instance: Instance, image: str, volume: str, entries: list[tuple]) -> None:
+        """Fill a volume the instance mounts read-only, through a short-lived container that may write it."""
+        self._unpack(["docker", "run", "--rm", "-i", "--network", "none",
+                      "--mount", f"type=volume,src={volume},dst=/volume", "--entrypoint", "tar",
+                      image, "-xf", "-", "-C", "/volume"], entries, read_only=True)
 
     def _image(self, base: str) -> str:
         if base == BROWSER_IMAGE:
@@ -173,7 +238,8 @@ class ContainerBackend(Backend):
 
     def create(self, instance, profile, repo, keep=False):
         network = self._network(profile)
-        mounts = self._env_mounts(profile, repo) + self._data_mounts(profile, repo)
+        env_files = self._env_sources(profile, repo)
+        data = self._data_sources(profile, repo)
         results = Path(instance.results_dir).resolve()
         if "," in str(results):
             raise SandboxError(f"results directory must not contain a comma: {results}")
@@ -181,6 +247,26 @@ class ContainerBackend(Backend):
         key = Path(instance.state_dir) / "key"
         self._check(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", instance.name, "-f", str(key)])
         image = self._image(profile.image)
+        mounts, volumes, links = [], [], []
+
+        def volume(suffix, dst, entries):
+            name = f"{instance.container}-{suffix}"
+            self._check(["docker", "volume", "create", "--label", f"heliograph.sandbox={instance.name}", name])
+            mounts.extend(["--mount", f"type=volume,src={name},dst={dst},readonly,volume-nocopy"])
+            volumes.append((name, entries))
+
+        if env_files:
+            volume("env", ENV_DIR, env_files)
+        for i, (src, d) in enumerate(data):
+            if d["mode"] != "ro":
+                continue
+            if "," not in str(src) and _world_readable(src):
+                mounts.extend(["--mount", f"type=bind,src={src},dst={d['to']},readonly,bind-nonrecursive=true"])
+            elif src.is_dir():
+                volume(f"data-{i}", d["to"], [(child, child.name) for child in sorted(src.iterdir())])
+            else:  # a volume cannot be mounted on a single file, so link to the file inside one
+                volume(f"data-{i}", f"{RO_DIR}/{i}", [(src, src.name)])
+                links.append((f"{RO_DIR}/{i}/{src.name}", d["to"]))
         lim = profile.limits
         # The container ends itself after `minutes`, in case nothing else does. Owner-started ones stay up.
         lifetime = 2**31 - 1 if keep else max(1, int(lim["minutes"] * 60))
@@ -196,7 +282,7 @@ class ContainerBackend(Backend):
             print(f"sandbox: this Docker storage driver cannot limit disk; {lim['disk']} is NOT enforced",
                   file=sys.stderr)
             instance.unenforced.append("disk")
-            self.runner(["docker", "rm", "-f", instance.container])
+            self.runner(["docker", "rm", "-f", instance.container])  # named volumes stay
             self._check([*argv, *tail])
         elif p.returncode != 0:
             raise SandboxError(f"docker run failed: {p.stderr.strip()[-2000:]}")
@@ -209,10 +295,19 @@ class ContainerBackend(Backend):
         for k in ("HOME", "HOSTNAME"):
             image_env.pop(k, None)
         instance.env = {**image_env, **profile.env}
-        for i, d in enumerate(profile.data):
-            if d["mode"] == "copy":
-                script = 'if [ -d "$1" ]; then mkdir -p "$2" && cp -a "$1/." "$2"; else mkdir -p "$(dirname "$2")" && cp -a "$1" "$2"; fi'
-                self._check(["docker", "exec", instance.container, "sh", "-c", script, "sh", f"{DATA_DIR}/{i}", d["to"]])
+        for name, entries in volumes:
+            self._volume(instance, image, name, entries)
+        into = ["docker", "exec", "-i", instance.container]
+        for target, dst in links:
+            self._check([*into[:2], instance.container, "sh", "-c", 'mkdir -p "$(dirname "$2")" && ln -sfn "$1" "$2"',
+                         "sh", target, dst])
+        for src, d in data:
+            if d["mode"] != "copy":
+                continue
+            dst = PurePosixPath(d["to"])
+            target, entries = ((dst, [(child, child.name) for child in sorted(src.iterdir())]) if src.is_dir()
+                               else (dst.parent, [(src, dst.name)]))
+            self._unpack([*into, "sh", "-c", 'mkdir -p "$1" && tar -xf - -C "$1"', "sh", str(target)], entries)
 
     def forward(self, instance, ports):
         """Publish ports on the host's 127.0.0.1 by SSH forwarding, so the sandbox's network stays as it was.
@@ -248,7 +343,7 @@ class ContainerBackend(Backend):
         if p.returncode != 0:
             raise SandboxError(f"git archive {commit} failed: {p.stderr.decode(errors='replace').strip()}")
         self._check([*self.ssh_command(instance), f"mkdir -p {WORKDIR} && tar -x -C {WORKDIR}"], input=p.stdout)
-        # env files are mounted outside the tree and linked to where the repo expects them.
+        # env files are kept outside the tree and linked to where the repo expects them.
         link = 'for f; do mkdir -p "/work/$(dirname "$f")" && ln -sfn "/sandbox/env/$f" "/work/$f"; done'
         mounted = self._check(["docker", "exec", instance.container, "sh", "-c",
                                f"[ ! -d {ENV_DIR} ] || (cd {ENV_DIR} && find . -type f -print0)"]).stdout
@@ -274,6 +369,9 @@ class ContainerBackend(Backend):
         p = self.runner(["docker", "rm", "-f", "-v", instance.container], timeout=120)
         if p.returncode != 0 and "No such container" not in p.stderr:
             raise SandboxError(f"could not remove {instance.container}: {p.stderr.strip()}")
+        left = self.runner(["docker", "volume", "ls", "-q", "--filter", f"label=heliograph.sandbox={instance.name}"])
+        if left.stdout.split():
+            self._check(["docker", "volume", "rm", "-f", *left.stdout.split()])
         shutil.rmtree(instance.state_dir, ignore_errors=True)
 
 
