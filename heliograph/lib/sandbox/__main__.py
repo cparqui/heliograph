@@ -38,6 +38,8 @@ def main(argv: list[str] | None = None) -> int:
         print("sandbox: interrupted", file=sys.stderr)
         return 130
     i = sb.instance
+    for host, _ in sb.profile.ports:
+        print(f"open:    http://127.0.0.1:{host}")
     print(f"up: {i.name}\nssh:     {shlex.join(sb.backend.ssh_command(i))}\n"
           f"results: {i.results_dir}\nremove:  python3 -m sandbox down {i.name}")
     return 0

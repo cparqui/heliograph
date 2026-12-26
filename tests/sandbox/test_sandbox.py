@@ -216,3 +216,30 @@ def test_cli_errors(repo, capsys):
     assert main(["down", "nothing"]) == 1
     assert main(["up", "--repo", str(repo), "--profile", "nope"]) == 1
     assert "unknown profile" in capsys.readouterr().err
+
+
+def test_ports_are_forwarded_on_localhost_only_when_kept(repo):
+    cfg = repo / ".heliograph" / "sandbox.yaml"
+    cfg.write_text(CONFIG.replace('env: {A: "1"}', 'env: {A: "1"}\n    ports: [8000, "9001:9000"]'))
+    git(repo, "commit", "-am", "ports")
+    spawned = []
+    backend = ContainerBackend(Fake(), spawner=lambda argv, log: spawned.append(argv) or 0)
+    with Sandbox(repo, backend=backend) as sb:
+        sb.deploy()
+    assert not spawned
+    up(repo, backend=backend)
+    assert "127.0.0.1:8000:127.0.0.1:8000" in spawned[0] and "127.0.0.1:9001:127.0.0.1:9000" in spawned[0]
+    with pytest.raises(ConfigError):
+        parse('default: a\nprofiles: {a: {image: x, ports: ["0.0.0.0:80:80"]}}')
+
+
+@pytest.mark.parametrize("secret", [".env", "channels.yaml", ".env.prod"])
+def test_data_never_brings_in_secrets(repo, tmp_path, secret):
+    data = tmp_path / "data"
+    data.mkdir()
+    profile = parse(f"default: a\nprofiles: {{a: {{image: x, data: [{{from: {data}, to: d}}]}}}}")
+    mounts = ContainerBackend._data_mounts(profile, repo)
+    assert "readonly" in mounts[1] and "dst=/sandbox/data/0" in mounts[1]
+    (data / secret).write_text("s")
+    with pytest.raises(SandboxError, match="env_files"):
+        ContainerBackend._data_mounts(profile, repo)

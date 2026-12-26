@@ -149,6 +149,8 @@ class Sandbox:
         self.up()
         self.ready()
         self.seed()
+        if self.keep and self.profile.ports:  # only an owner-started sandbox takes host ports
+            self.backend.forward(self.instance, self.profile.ports)
 
     def test(self):
         """The test command's result; a failing test is a result, not an error."""

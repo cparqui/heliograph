@@ -15,8 +15,8 @@ import yaml
 CONFIG_PATH = ".heliograph/sandbox.yaml"
 DEFAULT_REF = "refs/heads/main"  # fully qualified: a tag called "main" must not win
 BACKENDS = ("container", "vm")
-COMMANDS = ("build", "up", "ready", "seed", "test", "down")
-PROFILE_KEYS = {"extends", "backend", "image", "network", "limits", "env", "env_files", *COMMANDS}
+COMMANDS = ("build", "up", "ready", "seed", "test", "down", "logs")
+PROFILE_KEYS = {"extends", "backend", "image", "network", "limits", "env", "env_files", "ports", "data", *COMMANDS}
 LIMIT_DEFAULTS = {"cpus": 4, "memory": "8G", "disk": None, "minutes": 30}
 _SIZE = re.compile(r"^[1-9]\d*[kKmMgG]$")
 _ENV_KEY = re.compile(r"^[A-Za-z_]\w*$")
@@ -37,6 +37,8 @@ class Profile:
     env: dict = field(default_factory=dict)
     env_files: tuple[str, ...] = ()
     commands: dict = field(default_factory=dict)  # step -> argv
+    ports: tuple[tuple[int, int], ...] = ()  # (host, sandbox), on 127.0.0.1 only
+    data: tuple[dict, ...] = ()  # {from, to, mode: copy|ro}
 
 
 def _mapping(value, where: str, keys: set | None = None) -> dict:
@@ -71,6 +73,35 @@ def _resolve(name: str, profiles: dict, seen: tuple = ()) -> dict:
     return out
 
 
+def _ports(value, where: str) -> tuple:
+    if not isinstance(value, list):
+        raise ConfigError(f"{where} must be a list")
+    out = []
+    for v in value:
+        m = re.fullmatch(r"(\d{1,5})(?::(\d{1,5}))?", str(v))
+        pair = (int(m[1]), int(m[2] or m[1])) if m else (0, 0)
+        if isinstance(v, bool) or not all(0 < n < 65536 for n in pair):
+            raise ConfigError(f"{where}: {v!r} must be PORT or HOSTPORT:PORT (the address is always 127.0.0.1)")
+        out.append(pair)
+    return tuple(out)
+
+
+def _data(value, where: str) -> tuple:
+    if not isinstance(value, list):
+        raise ConfigError(f"{where} must be a list")
+    out = []
+    for v in value:
+        v = {"mode": "copy", **_mapping(v, where, {"from", "to", "mode"})}
+        _strings([v.get("from"), v.get("to"), v["mode"]], f"{where} entries (from, to, mode)")
+        if v["mode"] not in ("copy", "ro"):
+            raise ConfigError(f"{where}: mode must be copy or ro")
+        to = PurePosixPath("/work") / v["to"]
+        if ".." in to.parts or str(to) in ("/", "/work") or "," in v["from"] + v["to"]:
+            raise ConfigError(f"{where}: bad path {v['to']!r} or {v['from']!r}")
+        out.append({**v, "to": str(to)})
+    return tuple(out)
+
+
 def _profile(name: str, raw: dict) -> Profile:
     backend = raw.get("backend", "container")
     if backend not in BACKENDS:
@@ -96,7 +127,9 @@ def _profile(name: str, raw: dict) -> Profile:
         p = PurePosixPath(f)
         if p.is_absolute() or ".." in p.parts or not p.parts or "," in f:
             raise ConfigError(f"{name}.env_files: {f!r} must be a path inside the repo, without commas")
-    return Profile(name=name, backend=backend, image=image,
+    ports = _ports(raw.get("ports", []), f"{name}.ports")
+    data = _data(raw.get("data", []), f"{name}.data")
+    return Profile(ports=ports, data=data, name=name, backend=backend, image=image,
                    allow=tuple(_strings(network.get("allow", []), f"{name}.network.allow")),
                    limits=limits, env={k: str(v) for k, v in env.items()}, env_files=tuple(env_files),
                    commands={s: _strings(raw[s], f"{name}.{s}") for s in COMMANDS if s in raw})

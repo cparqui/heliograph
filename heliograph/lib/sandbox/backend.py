@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -22,6 +23,11 @@ WORKDIR = "/work"
 RESULTS = "/results"
 ENV_DIR = "/sandbox/env"
 SSH_WAIT_S = 60
+BROWSER_IMAGE = "heliograph/browser"  # built from images/browser on first use
+DATA_DIR = "/sandbox/data"
+# Never brought in as data: secrets and channel config. env_files is the only way to pass any of them.
+_SECRET = re.compile(r"^(\.env(\..*)?|channels\.ya?ml|hosts\.yml|\.ssh|gh|\.claude|\.netrc|\.git-credentials"
+                     r"|.*telegram.*(\.(json|ya?ml|env|toml|token)))$", re.I)
 
 
 class SandboxError(RuntimeError):
@@ -36,6 +42,31 @@ def run_process(argv: list[str], input: bytes | None = None, timeout: float | No
         raise SandboxError(f"timed out after {timeout:.0f}s: {shlex.join(argv)}") from e
     return subprocess.CompletedProcess(argv, p.returncode, p.stdout.decode(errors="replace"),
                                        p.stderr.decode(errors="replace"))
+
+
+def run_detached(argv: list[str], log: Path) -> int:
+    """Run a command that forks into the background (ssh -f); no pipes, so we do not wait on the child."""
+    with open(log, "ab") as out:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, timeout=SSH_WAIT_S,
+                              start_new_session=True).returncode
+
+
+def _check_data(src: Path) -> None:
+    home = Path.home().resolve()
+    if home.is_relative_to(src):
+        raise SandboxError(f"data {src} holds the home directory; list something narrower")
+    if not src.exists():
+        raise SandboxError(f"data {src} does not exist")
+    for part in (src.relative_to(home) if src.is_relative_to(home) else src).parts:
+        if _SECRET.match(part):
+            raise SandboxError(f"data {src} is secret or channel config; only env_files may bring it in")
+    for root, dirs, files in os.walk(src):
+        for n in (*dirs, *files):
+            p = Path(root) / n
+            if _SECRET.match(n):
+                raise SandboxError(f"data {src} contains {p}: secrets are only brought in through env_files")
+            if not (p.is_symlink() or p.is_dir() or p.is_file()):
+                raise SandboxError(f"data {src} contains a socket or device: {p}")
 
 
 @dataclass
@@ -88,8 +119,8 @@ RUN set -e; \\
 
 
 class ContainerBackend(Backend):
-    def __init__(self, runner=run_process):
-        self.runner = runner
+    def __init__(self, runner=run_process, spawner=run_detached):
+        self.runner, self.spawner = runner, spawner
 
     def _check(self, argv: list[str], **kw):
         p = self.runner(argv, **kw)
@@ -117,7 +148,23 @@ class ContainerBackend(Backend):
             out += ["--mount", f"type=bind,src={src},dst={ENV_DIR}/{rel},readonly"]
         return out
 
+    @staticmethod
+    def _data_mounts(profile: Profile, repo: Path) -> list[str]:
+        out = []
+        for i, d in enumerate(profile.data):
+            src = (repo.resolve() / Path(d["from"]).expanduser()).resolve()
+            _check_data(src)
+            dst = d["to"] if d["mode"] == "ro" else f"{DATA_DIR}/{i}"
+            out += ["--mount", f"type=bind,src={src},dst={dst},readonly,bind-nonrecursive=true"]
+        return out
+
     def _image(self, base: str) -> str:
+        if base == BROWSER_IMAGE:
+            context = Path(__file__).parent / "images" / "browser"
+            digest = hashlib.sha256(b"".join(p.read_bytes() for p in sorted(context.iterdir()) if p.is_file()))
+            base = f"heliograph-browser:{digest.hexdigest()[:16]}"
+            if self.runner(["docker", "image", "inspect", base]).returncode != 0:
+                self._check(["docker", "build", "-t", base, str(context)], timeout=1800)
         dockerfile = _DOCKERFILE.format(image=base)
         tag = f"heliograph-sandbox:{hashlib.sha256(dockerfile.encode()).hexdigest()[:16]}"
         if self.runner(["docker", "image", "inspect", tag]).returncode != 0:
@@ -126,7 +173,7 @@ class ContainerBackend(Backend):
 
     def create(self, instance, profile, repo, keep=False):
         network = self._network(profile)
-        mounts = self._env_mounts(profile, repo)
+        mounts = self._env_mounts(profile, repo) + self._data_mounts(profile, repo)
         results = Path(instance.results_dir).resolve()
         if "," in str(results):
             raise SandboxError(f"results directory must not contain a comma: {results}")
@@ -162,6 +209,19 @@ class ContainerBackend(Backend):
         for k in ("HOME", "HOSTNAME"):
             image_env.pop(k, None)
         instance.env = {**image_env, **profile.env}
+        for i, d in enumerate(profile.data):
+            if d["mode"] == "copy":
+                script = 'if [ -d "$1" ]; then mkdir -p "$2" && cp -a "$1/." "$2"; else mkdir -p "$(dirname "$2")" && cp -a "$1" "$2"; fi'
+                self._check(["docker", "exec", instance.container, "sh", "-c", script, "sh", f"{DATA_DIR}/{i}", d["to"]])
+
+    def forward(self, instance, ports):
+        """Publish ports on the host's 127.0.0.1 by SSH forwarding, so the sandbox's network stays as it was.
+        The forward ends by itself when the container is removed."""
+        ssh = self.ssh_command(instance)
+        opts = [a for h, c in ports for a in ("-L", f"127.0.0.1:{h}:127.0.0.1:{c}")]
+        log = Path(instance.state_dir) / "forward.log"
+        if self.spawner([*ssh[:-1], "-f", "-N", "-o", "ExitOnForwardFailure=yes", *opts, ssh[-1]], log) != 0:
+            raise SandboxError(f"could not publish ports {[h for h, _ in ports]}: {log.read_text()[-500:] if log.exists() else ''}")
 
     def ssh_command(self, instance):
         proxy = shlex.join(["docker", "exec", "-i", instance.container, "/usr/sbin/sshd", "-i",
@@ -200,6 +260,12 @@ class ContainerBackend(Backend):
         env = [f"{k}={v}" for k, v in instance.env.items()]
         remote = f"cd {WORKDIR} && exec {shlex.join(['env', *env, *argv])}"
         return self.runner([*self.ssh_command(instance), remote], timeout=timeout)
+
+    def put(self, instance, path, content: bytes):
+        """Write an executable file inside the instance."""
+        q = shlex.quote(path)
+        return self.runner([*self.ssh_command(instance),
+                            f"mkdir -p $(dirname {q}) && cat > {q} && chmod 700 {q}"], input=content)
 
     def destroy(self, instance):
         # Give the results back to the host user; the code under test ran as root.
