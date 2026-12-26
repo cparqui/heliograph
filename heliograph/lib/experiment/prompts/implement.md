@@ -13,3 +13,5 @@ Rules: never edit `{goals}`, anything under `workflows/` except `{round_dir}`, o
 `protected/` in this series. Add a unit test for any new parsing code. Finish by appending 3-5
 lines to the logbook under the round's proposal: what you built, what the smoke test
 showed, and any caveat.
+
+Leave the repository clean: the driver commits what is under docs/, workflows/, lab/ and tests/. Commit any other change of yours yourself (including dependency files such as pyproject.toml and uv.lock), never on main/master, leave no other modified or untracked files, and say so in your answer. Leftovers are moved to a rescue branch and reported to the owner.

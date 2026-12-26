@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 import traceback
 from pathlib import Path
@@ -60,8 +61,23 @@ def gate_label(br: Callable[..., Any], gid: str | None) -> str:
     return next((lb.split(":", 1)[1] for lb in labels if lb.startswith("gate:")), "")
 
 
+def drain_cleanups(br: Callable[..., Any], epic: str, actor: str, log: DecisionLog) -> None:
+    """Move the cleanup reports of agents and runs into the campaign log and tell the owner on the epic."""
+    path = log.dir / "cleanups.jsonl"
+    try:
+        lines = path.read_text().splitlines()
+        path.unlink()
+    except OSError:
+        return
+    for line in lines:
+        what = json.loads(line)["what"]
+        log("cleanup", what, "")
+        _comment(br, epic, actor, what)
+
+
 def record_outcome(br: Callable[..., Any], epic: str, res: Result, actor: str, log: DecisionLog) -> None:
     """Keep the tracker in step with an experiment that ran to the end: close it with its outcome."""
+    drain_cleanups(br, epic, actor, log)
     if res.status != "done" or not res.outcome:
         return
     branch = [a for a in res.artifacts if a.startswith("lab-branch:")]
@@ -79,6 +95,7 @@ def build_ctx(meta_repo: Path, campaign_id: str, cdir: Path, cfg: dict, br: Call
               now: Callable[[], float] = time.time, usage_gate: Callable[[], None] | None = None,
               awaiting_ok: bool = False, usage_lease: Callable[[str], Any] | None = None) -> Ctx:
     """The one place a handler's Ctx is wired; shared by run_campaign and run_epic."""
+    os.environ["HELIOGRAPH_CLEAN_LOG"] = str(Path(cdir).resolve() / "cleanups.jsonl")
     ctx = Ctx(meta_repo=Path(meta_repo), campaign_id=campaign_id, campaign_dir=Path(cdir),
               budget={**cfg["budget"], **(camp_budget or {}), "series": series},
               dry_run=dry_run, br=br, log=log, sleep=sleep, now=now,

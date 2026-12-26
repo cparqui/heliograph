@@ -405,7 +405,9 @@ def run(epic_id: str, ctx: Ctx) -> Result:
 
     def run_series(s: "xd.Series") -> None:
         log("series_start", lab_root=str(lab), branch=s.branch, running=s.name)
-        rc, tail = _launch(s, ctx, float(cfg.get("poll_interval_s", 5)))
+        with xd.clean.guard([s.lab_root], f"run of series {s.name}", lambda m: print(m, flush=True),  # also logged via record_outcome
+                            own=xd.COMMIT_PATHS, switch_back=False):
+            rc, tail = _launch(s, ctx, float(cfg.get("poll_interval_s", 5)))
         if rc != 0:
             reason = tail.splitlines()[-1] if tail else f"driver exited {rc}"
             log("series_refused", rc=rc, reason=reason)
