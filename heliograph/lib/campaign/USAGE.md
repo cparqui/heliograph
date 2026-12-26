@@ -272,3 +272,11 @@ waiting (never fails) until the owner acts:
 
 Manual workers wait 30 minutes after a budget stop and resume their session (`run_worker.sh`). The series driver
 commits its own files on every exit.
+
+## Clean checkouts
+
+After every agent step, series run, ablation and dispatched worker (success, failure or timeout), `lib/clean.py`
+checks the repos it could write to. Modified or untracked files are committed to a local `rescue/<what>-<time>` branch
+(never pushed), the checkout is restored, and the report (which files the step left, which were already uncommitted
+before it) goes to the campaign log and an epic comment (a task comment for a worker). Ignored files are left alone,
+and the meta-repo itself is not checked. To get files back: `git checkout rescue/<name> -- <path>`.

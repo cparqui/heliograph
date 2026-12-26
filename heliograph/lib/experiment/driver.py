@@ -40,6 +40,7 @@ import yaml
 LIB = Path(__file__).resolve().parents[1]
 if str(LIB) not in sys.path:  # pragma: no cover - import convenience
     sys.path.insert(0, str(LIB))
+import clean  # noqa: E402
 import proc  # noqa: E402
 from gitsync import default_branch  # noqa: E402
 from ledger import default_ledger  # noqa: E402
@@ -639,7 +640,7 @@ class Driver:
             raise Refused(f"lab repo is on {cur!r}, not {self.s.branch!r}; refusing to commit")
         paths = [p for p in COMMIT_PATHS if (self.s.lab_root / p).exists()]
         if paths:
-            git(self.s.lab_root, "add", *paths)
+            git(self.s.lab_root, "add", "--", *paths, ":(exclude,glob)**/driver.pid")
         git(self.s.lab_root, "commit", "-q", "-m", f"workflow: {msg}")
 
     def do_step(self, st: dict) -> None:
@@ -788,6 +789,7 @@ class Driver:
                 self.out(f"[{now()}] round {st['round']} step {st['step']}", flush=True)
                 entry = {"at": now(), "round": st["round"], "step": st["step"]}
                 t0 = time.time()
+                before = clean.snapshot(self.s.lab_root)
                 try:
                     self.do_step(st)
                     entry["outcome"] = "ok"
@@ -804,6 +806,8 @@ class Driver:
                 finally:
                     entry["seconds"] = round(time.time() - t0, 1)
                     st.setdefault("steps", []).append(entry)
+                    self.s.save_state(st)
+                    self.tidy(before, st)
                 self.s.save_state(st)
         except Halt as h:
             st["halted"] = {"reason": str(h), "at": now()}
@@ -818,6 +822,27 @@ class Driver:
                 self.commit("save work on exit")
             except Refused:
                 pass  # not on the series branch: never commit elsewhere
+
+    def tidy(self, before: dict | None, st: dict) -> None:
+        """Commit the workflow's files, then rescue anything else the step left behind."""
+        if before is None:
+            return
+        try:
+            self.commit("save work after step")
+        except Refused:
+            pass  # not on the series branch: the rescue below takes everything
+        msg = clean.restore(before, f"series {self.s.name} round {st['round']}")
+        if msg:
+            st.setdefault("cleanups", []).append({"at": now(), "what": msg})
+            self.out(msg, flush=True)
+            self.s.save_state(st)
+            self.commit_quietly("record cleanup")
+
+    def commit_quietly(self, msg: str) -> None:
+        try:
+            self.commit(msg)
+        except Refused:
+            pass
 
     # -- status ----------------------------------------------------------------------------------
     def status(self, verbose: bool = False) -> None:
@@ -898,14 +923,16 @@ def acquire_lock(s: Series) -> Path:
 def run_series(s: Series) -> dict:
     """Start or resume the series; blocks until it halts. Returns the halted record."""
     s.require_charter()
-    ensure_branch(s)
-    s.require_charter()  # the branch just checked out must hold it
-    lock = acquire_lock(s)
-    try:
-        s.pause.unlink(missing_ok=True)
-        return Driver(s).run_loop()
-    finally:
-        lock.unlink(missing_ok=True)
+    # also covers a failed switch and the preflight; the lab stays on the series branch afterwards
+    with clean.guard([s.lab_root], f"series {s.name}", lambda m: print(m, flush=True), switch_back=False):
+        ensure_branch(s)
+        s.require_charter()  # the branch just checked out must hold it
+        lock = acquire_lock(s)
+        try:
+            s.pause.unlink(missing_ok=True)
+            return Driver(s).run_loop()
+        finally:
+            lock.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -133,7 +133,8 @@ def review(s: xd.Series) -> None:
     st = s.load_state()
     prompt = d.prompt_for("review", st)
     try:
-        d.claude(st, prompt, d.goals()["models"]["analyze"], "review")
+        with xd.clean.guard([s.lab_root], f"review of {s.name}", lambda m: print(m, flush=True), own=xd.COMMIT_PATHS):
+            d.claude(st, prompt, d.goals()["models"]["analyze"], "review")
     except xd.Halt as h:
         raise Park(str(h)) from h
     finally:
