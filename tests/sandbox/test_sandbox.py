@@ -1,4 +1,5 @@
 """Sandbox config and lifecycle, with a fake docker/ssh runner."""
+import json
 import signal
 import subprocess
 from pathlib import Path
@@ -132,19 +133,19 @@ def test_lifecycle_and_container_options(repo, fake):
         assert f"-i {key}" in fake.having("ssh -F")[0]
     run = fake.having("docker run")[0]
     for part in ("--network none", "--cpus 2", "--memory 1G", "--memory-swap 1G",
-                 f"src={repo / '.env.sandbox'},dst=/sandbox/env/.env.sandbox,readonly", "dst=/results"):
+                 "dst=/sandbox/env,readonly,volume-nocopy", "dst=/results"):
         assert part in run
     assert run.count("--mount") == 2 and "docker.sock" not in run and "--privileged" not in run
     order = [c.rsplit(" make ", 1)[1] for c in fake.calls if " make " in c]
     assert order == ["build", "up", "ready", "seed", "test", "down"]
-    assert "docker rm -f" in fake.calls[-1] and not Path(sb.instance.state_dir).exists()
+    assert fake.having("docker rm -f") and "docker volume rm" not in fake.calls[-1] and not Path(sb.instance.state_dir).exists()
 
 
 def test_network_allowed_and_disk_unsupported(repo, fake):
     fake.fail["--storage-opt"] = ("--storage-opt is supported only for ...", 1)
     with sandbox(repo, fake, profile="net") as sb:
         assert sb.instance.unenforced == ["disk"]
-    assert all("--network bridge" in c for c in fake.having("docker run"))
+    assert all("--network bridge" in c for c in fake.having("docker run -d"))
 
 
 def test_host_allow_list_fails_closed(repo, fake):
@@ -238,8 +239,42 @@ def test_data_never_brings_in_secrets(repo, tmp_path, secret):
     data = tmp_path / "data"
     data.mkdir()
     profile = parse(f"default: a\nprofiles: {{a: {{image: x, data: [{{from: {data}, to: d}}]}}}}")
-    mounts = ContainerBackend._data_mounts(profile, repo)
-    assert "readonly" in mounts[1] and "dst=/sandbox/data/0" in mounts[1]
+    assert ContainerBackend._data_sources(profile, repo)[0][0] == data
     (data / secret).write_text("s")
     with pytest.raises(SandboxError, match="env_files"):
-        ContainerBackend._data_mounts(profile, repo)
+        ContainerBackend._data_sources(profile, repo)
+
+
+def data_sources(repo, source, mode="copy"):
+    profile = parse(json.dumps({"default": "a", "profiles": {"a": {"image": "x",
+                    "data": [{"from": str(source), "to": "d", "mode": mode}]}}}))
+    return ContainerBackend._data_sources(profile, repo)
+
+
+@pytest.mark.parametrize("mode", ["copy", "ro"])
+@pytest.mark.parametrize("named", [".claude/agents", ".claude/roles", ".claude/dispatch-logs",
+                                   ".claude/agents/x/identity.md"])
+def test_data_may_name_some_of_dot_claude(repo, named, mode):
+    (repo / ".claude/agents/x").mkdir(parents=True)
+    (repo / ".claude/agents/x/identity.md").write_text("x")
+    (repo / ".claude/roles").mkdir()
+    (repo / ".claude/dispatch-logs").mkdir()
+    assert data_sources(repo, named, mode)
+
+
+@pytest.mark.parametrize("named", [
+    ".claude", ".claude/settings.json", ".claude/settings.local.json", ".claude/hooks",
+    ".claude/agents/../settings.json", "holder", "alias", "linked", ".claude/agents/x",
+])
+def test_data_refuses_the_rest_of_dot_claude(repo, named):
+    (repo / ".claude/agents/x").mkdir(parents=True)
+    (repo / ".claude/hooks").mkdir()
+    for f in ("settings.json", "settings.local.json"):
+        (repo / ".claude" / f).write_text("{}")
+    (repo / "holder/.claude/agents").mkdir(parents=True)  # nested inside a listed directory
+    (repo / "alias").symlink_to(repo / ".claude/settings.json")
+    (repo / "linked").mkdir()
+    (repo / "linked/s").symlink_to(repo / ".claude/settings.json")
+    (repo / ".claude/agents/x/.env").write_text("s")  # other secrets stay refused inside an allowed directory
+    with pytest.raises(SandboxError, match="env_files"):
+        data_sources(repo, named)
