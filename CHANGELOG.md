@@ -7,6 +7,9 @@ still moving).
 
 ## [Unreleased]
 
+- qa: new `qa` role and one QA round, `python3 -m campaign.qa round <feature-id>`, against an approved charter.
+- sandbox: profiles can publish ports on 127.0.0.1, bring in host data (copy or read-only) and use a
+  `heliograph/browser` image (Playwright, Chromium). A charter can name several profiles per repo.
 - campaign: a series that halts on run/implement failures (or a failed preflight) gets a fix filed, dispatched,
   applied and retried automatically, at most twice per experiment; other items keep running meanwhile. Changes to
   what is measured wait for your gate; product-repo fixes go through a PR and your merge gate.
