@@ -1,6 +1,6 @@
 # Feature QA loop
 
-Status: proposed. Nothing described here is implemented.
+Status: partly implemented (sandbox `container` backend, the charter gate, one QA round). The build loop is not.
 
 ## Summary
 
@@ -62,9 +62,10 @@ goal: >
   What the feature is and what it must do, in the owner's terms.
 repos:
   service-a: {sandbox: default}
-  web: {sandbox: browser}
+  web: {sandbox: [real-data, fake-data]}  # one profile, or several
 acceptance:                # each must pass; some may live only in protected/
   - id: A1
+    repo: service-a          # required when there is more than one repo
     behaviour: Uploading a CSV produces one record per row.
     check: protected/cases/a1.sh
 metrics:
@@ -84,7 +85,10 @@ explore:
 usage: {}                  # same keys as experiment goals.yaml
 ```
 
-Approval records a hash of `charter.yaml`, `protected/` and each repo's sandbox config. The handler refuses to
+A case names its `profile` when its repo has more than one. Every profile is covered by the sandbox config hash.
+
+Approval records a hash of `charter.yaml`, `protected/` and each repo's sandbox config. `protected/found/` is
+excluded, because QA adds to it; `state.json` records the hash of each file there instead. The handler refuses to
 continue if any of them changes. Changing the charter means a new `gate:charter`.
 
 Hashing detects edits, not reads. Hidden cases are withheld from the engineer's instructions, but workers run on the
@@ -128,6 +132,29 @@ finding. This keeps QA from expanding the scope.
 | minor | cosmetic or unlikely | no, listed in the handback |
 
 Confirmed reproductions are added to `protected/found/` and rerun in every later round.
+
+### Running a round by hand
+
+```
+PYTHONPATH=heliograph/lib python3 -m campaign.qa round <feature-id> [--meta DIR] [--ref REF]
+```
+
+It needs an approved charter and deploys `feature/<feature-id>` unless `--ref` is given. Results go to
+`features/<id>/rounds/NN/`. Exit code 0 means passed, 1 not passed, 2 the round could not run and does not count.
+Stop rules belong to the loop and are not applied by one round.
+
+- A case is run from `/work` with the profile's environment. `.py` runs with `python3`, `.sh` with `sh`, and a file
+  with a `#!` line runs itself. Exit 0 passes. A case prints `METRIC <name> <input> <number>` to record a metric.
+- The QA agent probes through `campaign.qa probe`, which counts probes and refuses them past `max_probes` or
+  `patience`. The agent could call SSH directly, so this is a guard, not enforcement.
+- Each reproduction is confirmed by running it 3 times on a fresh sandbox.
+
+### Web applications
+
+A profile with `image: heliograph/browser` gets headless Playwright and Chromium inside the sandbox, next to the app.
+A case or reproduction can be a Python browser script using `from hg_browser import page`, which saves a screenshot,
+console errors, page errors and failed requests to `/results`. For server logs, either write them under `/results`
+or give the profile a `logs` command, whose output is saved in the round directory.
 
 ### Fix rounds
 
@@ -214,9 +241,24 @@ profiles:
     down: ["docker", "compose", "down", "-v"]
     env: {PAYMENTS_URL: "http://fake-payments:8080"}
     env_files: [".env.sandbox"] # local files on the host, mounted into the sandbox; never committed
+    logs: ["docker", "compose", "logs", "--no-color"]
+    ports: [8000, "9001:9000"]  # PORT or HOST:SANDBOX, published on 127.0.0.1 only
+    data:                       # host data to bring in
+      - {from: "~/datasets/app", to: data, mode: copy}     # to: relative to /work, or absolute
+      - {from: "/srv/reference", to: /mnt/ref, mode: ro}
 ```
 
-The charter picks a profile per repo.
+The charter picks one or more profiles per repo, for example real data with the app in dry-run mode, and fake data
+read-write. Dry-run belongs to the app under test (the profile turns it on by env or command); heliograph does not
+implement it.
+
+**Ports** are published only by `sandbox up`, so the owner can open the app on the host. They are forwarded over the
+same `docker exec` SSH channel, so `network.allow: []` stays in force.
+
+**Data** is mounted read-only; `copy` (the default) then copies it inside the sandbox, so nothing can write to the
+real data. A source holding secrets or channel config (`.env*`, `channels.yaml`, `gh`, `.ssh`, `.claude`, git or
+netrc credentials, Telegram config) is refused, as is one holding the home directory. The check goes by file name, so
+it does not find a secret stored under another name. Only `env_files` brings secrets in.
 
 **Config is read from `main`, never from the feature branch**, so an agent cannot loosen its own sandbox. A change to
 it goes through the merge gate and applies to later features.
@@ -231,8 +273,8 @@ it goes through the merge gate and applies to later features.
 The backend is an interface (create, wait for SSH, copy in, run, destroy), so cloud backends can be added later.
 
 Rules for every backend: a fresh instance per round, reachable over SSH with a key made for that instance; network
-denied except what the profile allows; no host filesystem beyond the checkout, the listed `env_files` and a results
-directory. External services need fakes, recordings or test accounts. Building these is likely the largest per-repo
+denied except what the profile allows; no host filesystem beyond the checkout, the listed `env_files` and `data`, and
+a results directory. External services need fakes, recordings or test accounts. Building these is likely the largest per-repo
 cost.
 
 ## Where things run

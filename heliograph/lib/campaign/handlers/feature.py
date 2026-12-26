@@ -52,7 +52,7 @@ class _Feature(_Charter):
             raise self.park(f"invalid charter for {self.epic_id}: {e}", kind="review") from e
         slug = next((l.split(":", 1)[1] for l in self.epic.get("labels") or [] if l.startswith("initiative:")), "unknown")
         cases = "\n".join(f"- {c['id']}: {c['behaviour']}" for c in doc["acceptance"])
-        repos = ", ".join(f"{n} ({s['sandbox']})" for n, s in doc["repos"].items())
+        repos = ", ".join(f"{n} ({', '.join(fc.profiles(s))})" for n, s in doc["repos"].items())
         desc = (f"## What's being approved\n\nFeature charter in features/{self.epic_id}/ "
                 f"(charter.yaml and protected/), and the sandbox config on main of each repo.\n\n"
                 f"Goal: {doc['goal'].strip()}\n\nRepos (sandbox profile): {repos}\nStop: {doc['stop']}\n"
