@@ -87,6 +87,9 @@ class World:
     def br(self, *args, json=True):
         self.calls.append(("br", args))
         cmd = args[0]
+        if cmd == "dep" and args[1] == "add":
+            self.deps.setdefault(args[2], []).append((args[3], "blocks"))
+            return None
         if cmd == "show":
             if args[1] not in self.issues:
                 raise RuntimeError("not found")

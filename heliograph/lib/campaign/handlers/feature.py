@@ -1,4 +1,4 @@
-"""`feature` handler (designs/qa-loop/qa-loop.md). So far the charter step only.
+"""`feature` handler (designs/qa-loop/qa-loop.md). Charter step here; rounds and final integration in feature_loop.py.
 
 The researcher task of the epic drafts features/<epic-id>/charter.yaml and protected/ in the meta repo. The handler
 validates them, files `gate:charter` with their hashes and parks (retry) until it is closed. `approved:` records the
@@ -19,6 +19,7 @@ if str(LIB) not in sys.path:  # pragma: no cover - import convenience
 
 from .. import charter as fc  # noqa: E402
 from ..types import Ctx, Result  # noqa: E402
+from . import build  # noqa: E402,F401
 from .build import _Build, _Exit, _one  # noqa: E402
 from .experiment import CHARTER_GATE, _Charter  # noqa: E402
 
@@ -120,8 +121,8 @@ class _Feature(_Charter):
                 return Result("done", f"dry run: charter of {self.epic_id} is approved and unchanged")
             self.record(approved)
             self.artifacts = self.create_branches()
-            # build -> integrate -> QA rounds go here; until then the epic must not count as done
-            raise self.park("charter approved; feature build rounds are not implemented yet")
+            from .feature_loop import Loop  # late: it loads the QA and sandbox code
+            return Loop(self, approved).run()
         except _Exit as e:
             return e.result
         except fc.CharterError as e:

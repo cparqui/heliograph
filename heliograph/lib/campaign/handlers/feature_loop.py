@@ -1,0 +1,331 @@
+"""Fix rounds, stop rules and final integration of a `kind:feature` epic (designs/qa-loop/qa-loop.md).
+
+All progress is in features/<id>/state.json under `loop`, saved after every step, so a re-run continues.
+Rounds are built by the `build` handler and tested by `campaign.qa.Round`; this module only strings them together.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import subprocess
+import tempfile
+from pathlib import Path
+
+from sandbox import SandboxError
+from sandbox.config import ConfigError
+from ledger import default_ledger
+from usage import UsageGate, UsageHalt
+
+from .. import charter as fc
+from .. import qa
+from ..types import Result
+from . import build
+from .build import GATE_LABEL, PR_RE, TERMINAL_OK, _one
+
+SERIOUS = ("blocker", "major")
+
+
+class Loop:
+    def __init__(self, feature, approved: dict):
+        self.f, self.ctx, self.id = feature, feature.ctx, feature.epic_id
+        self.meta = Path(self.ctx.meta_repo)
+        self.doc = fc.validate(feature.dir, self.meta)
+        self.approved = approved
+        self.branch = f"feature/{self.id}"
+        self.exhausted: str | None = None
+        self.st = self.read().get("loop") or {}
+        for key, empty in (("history", []), ("findings", []), ("choices", []), ("epics", {}), ("quiet", 0),
+                           ("extra", 0), ("step", "build")):
+            self.st.setdefault(key, empty)
+
+    # -- state -------------------------------------------------------------
+    def read(self) -> dict:
+        path = self.f.dir / "state.json"
+        return json.loads(path.read_text()) if path.is_file() else {}
+
+    def save(self) -> None:
+        state = {**self.read(), "loop": self.st}  # QA writes this file too
+        tmp = self.f.dir / "state.tmp"
+        tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+        tmp.replace(self.f.dir / "state.json")
+
+    def git(self, repo: str, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(self.meta / repo), *args], capture_output=True, text=True)
+
+    # -- stops -------------------------------------------------------------
+    def diffs(self) -> str:
+        return "; ".join(f"git -C {r} diff main...{self.branch}" for r in self.doc["repos"])
+
+    def stopped(self, why: str, kind: str = "review"):
+        report = self.st.get("report") or "no QA report yet"
+        return self.f.park(f"feature {self.id} parked: {why}. No PR opened. Report: {report}. "
+                           f"See the changes: {self.diffs()}", kind=kind)
+
+    def give_up(self, why: str):
+        self.st["halted"] = {"why": why, "approved": self.approved}
+        self.save()
+        return self.stopped(why)
+
+    def check_stop(self) -> None:
+        stop, history = self.doc["stop"], self.st["history"]
+        halted = self.st.get("halted")
+        if halted:
+            if halted["approved"] == self.approved:
+                raise self.stopped(halted["why"])
+            del self.st["halted"]  # re-chartered
+        if len(history) >= stop["max_rounds"] + self.st["extra"]:
+            raise self.give_up(f"max_rounds ({stop['max_rounds']}) reached")
+        best, flat = None, 0
+        for n in history[self.st.get("since", 0):]:
+            best, flat = (n, 0) if best is None or n < best else (best, flat + 1)
+        if history and history[-1] and flat >= stop["plateau_rounds"]:
+            raise self.give_up(f"plateau: {flat} rounds without fewer open serious findings")
+
+    # -- budget ------------------------------------------------------------
+    def budget_ctx(self):
+        """One budget for the whole feature: the charter's `usage`, on top of the campaign's own gate."""
+        if not self.doc.get("usage"):
+            return self.ctx
+        clock = {k: v for k, v in (("now", self.ctx.now), ("sleep", self.ctx.sleep)) if v}
+        gate = UsageGate(self.f.dir / "usage.json", self.doc["usage"], log=self.ctx.log, ledger=default_ledger(),
+                         **clock)
+
+        def checked(call):
+            def run(*args):
+                try:
+                    gate.wait_for_room()
+                    return call(*args) if call else None
+                except UsageHalt as exc:
+                    self.exhausted = str(exc)
+                    raise
+            return run
+
+        return dataclasses.replace(self.ctx, usage_gate=checked(self.ctx.usage_gate),
+                                   usage_lease=checked(self.ctx.usage_lease) if self.ctx.usage_lease else None)
+
+    # -- build -------------------------------------------------------------
+    def identity(self, role: str) -> str:
+        chosen = self.f.cfg.get(f"{role}_identity")
+        if chosen:
+            return chosen
+        for d in sorted((self.meta / ".claude" / "agents").glob("*")):
+            if role in build._roles_of(self.meta, d.name):
+                return d.name
+        raise self.f.park(f"no identity holds the {role} role (birth one, then resume)")
+
+    def create(self, title: str, kind: str, parent: str, labels: list[str], description: str,
+               assignee: str | None = None) -> str:
+        slug = next((l for l in self.f.epic.get("labels") or [] if l.startswith("initiative:")), None)
+        args = ["create", title, "--type", kind, "--priority", "1", "--parent", parent,
+                "--labels", ",".join(labels + ([slug] if slug else [])), "--description", description]
+        if assignee:
+            args += ["--assignee", assignee]
+        if self.f.pm:
+            args += ["--actor", self.f.pm]
+        return _one(self.f.br(*args))["id"]
+
+    def brief(self, repo: str) -> str:
+        """The engineer's instructions. Acceptance checks are never quoted: behaviour only."""
+        d = self.doc
+        lines = [f"Feature {self.id}, repo {repo}.", "", "## Goal", d["goal"].strip(), "", "## Behaviour required"]
+        lines += [f"- {c['id']}: {c['behaviour']}" for c in d["acceptance"] if c.get("repo") in (None, repo)]
+        lines += ["", f"Off limits: {d.get('off_limits', [])}", f"Already decided: {d.get('decisions', [])}",
+                  "Write tests. Pick minor choices yourself and record each in a comment."]
+        mine = [x for x in self.st["findings"] if x.get("repo") in (None, repo)]
+        if mine:
+            lines += ["", "## Open findings to fix (add a test for each)"]
+        for x in mine:
+            lines.append(f"- [{x['severity']}] {x['id']}: expected {x.get('expected', 'the behaviour above')}"
+                         + (f"; observed {x['observed']}" if x.get("observed") else ""))
+            script = self.f.dir / "protected" / "found" / str(x.get("script"))
+            if x.get("script") and script.is_file():  # found by QA: the engineer may see it
+                lines.append(f"  Reproduction:\n```\n{script.read_text(errors='replace')[:3000]}\n```")
+        return "\n".join(lines)
+
+    def build_round(self) -> None:
+        n = len(self.st["history"]) + 1
+        repos = list(self.doc["repos"])
+        if self.st["findings"]:  # fix rounds only touch repos with findings
+            named = {x.get("repo") for x in self.st["findings"]}
+            repos = repos if None in named else [r for r in repos if r in named]
+        ctx = self.budget_ctx()
+        for repo in repos:
+            ids = self.st["epics"].setdefault(repo, {})
+            if not ids.get("epic"):
+                block = f"```campaign\nbase: {self.branch}\nmode: feature\ncost: {{build_h: 1}}\n```"
+                ids["epic"] = self.create(f"{self.id} round {n}: {repo}", "epic", self.id,
+                                          ["kind:round", "phase:build", f"repo:{repo}"], block)
+                self.save()
+            for key, role, title, text in (
+                    ("eng", "engineer", "build", self.brief(repo)),
+                    ("int", "integrator", "integrate", f"Review and test epic/{ids['epic']}, then merge it into "
+                     f"{self.branch} in {repo}. Feature mode: open NO PR and file NO gate.")):
+                if not ids.get(key):
+                    ids[key] = self.create(f"{title} {self.id} round {n}: {repo}", "task", ids["epic"],
+                                           [f"role:{role}", f"repo:{repo}"], text, self.identity(role))
+                    if key == "int":
+                        self.f.br("dep", "add", ids["int"], ids["eng"], json=False)
+                    self.save()
+            if not ids.get("built"):
+                r = build.run(ids["epic"], ctx)
+                if self.exhausted:
+                    raise self.give_up(f"budget exhausted: {self.exhausted}")
+                if r.status != "done":
+                    if r.kind == "question":  # not remembered: an answer lets a resume continue
+                        raise self.stopped(f"unanswered question: {r.reason}", "question")
+                    raise build._Exit(r)
+                ids["built"] = True
+                self.save()
+        self.st["step"] = "qa"
+        self.save()
+
+    # -- QA ----------------------------------------------------------------
+    def qa_round(self) -> None:
+        ctx = self.budget_ctx()
+        try:
+            if ctx.usage_gate:
+                ctx.usage_gate()
+            round_ = qa.Round(self.meta, self.id)
+            r = round_.run()
+        except UsageHalt as exc:
+            raise self.give_up(f"budget exhausted: {exc}")
+        except (qa.RoundError, ConfigError, SandboxError) as e:
+            raise self.f.park(f"QA round could not run (not counted): {e}", retry=True, kind="transient")
+        serious = [x for x in r["open"] if x["severity"] in SERIOUS]
+        cases = {c["id"]: c for c in self.doc["acceptance"]}
+        findings = []
+        for x in serious:
+            if x["id"] in cases:  # case output could give the check away
+                x = {k: x[k] for k in ("id", "severity", "repo")} | {"expected": cases[x["id"]]["behaviour"]}
+            side = self.f.dir / "protected" / "found" / f"{x['id']}.json"
+            if side.is_file():  # carries the reproduction's file name, expected and observed
+                x = json.loads(side.read_text())
+            findings.append(x)
+        findings += [{"id": f"metric-{m['name']}-{m['input']}", "severity": "major",
+                      "expected": f"{m['name']} for input {m['input']} at most {m['max']}",
+                      "observed": str(m["value"])} for m in r["metrics"] if not m["ok"]]
+        new = any(x["severity"] in SERIOUS for x in r["new"])
+        self.st["commits"] = r["commits"]  # what `sandbox up <feature-id>` deploys
+        self.st.update(findings=findings, quiet=0 if new else self.st["quiet"] + 1, epics={},
+                       report=str(round_.dir / "report.md"),
+                       minor=[x["id"] for x in r["open"] if x["severity"] == "minor"])
+        self.st["history"].append(len(findings))
+        self.st["choices"] += r["explore"].get("notes", [])
+        if r["passed"] and self.st["quiet"] >= self.doc["stop"]["quiet_rounds"]:
+            self.st["step"] = "final"
+        else:  # passed but not yet quiet: explore again, nothing to build
+            self.st["step"] = "build" if findings else "qa"
+        self.save()
+
+    # -- final integration -------------------------------------------------
+    def merge_main(self) -> bool:
+        """Merge main into each feature branch; True if the code changed (or a conflict needs a round)."""
+        changed = False
+        for repo in self.doc["repos"]:
+            if self.git(repo, "merge-base", "--is-ancestor", "main", self.branch).returncode == 0:
+                continue
+            with tempfile.TemporaryDirectory() as tmp:
+                wt = str(Path(tmp) / "wt")
+                p = self.git(repo, "worktree", "add", "-q", wt, self.branch)
+                if p.returncode != 0:
+                    raise self.f.park(f"cannot check out {self.branch} in {repo}: {p.stderr.strip()}")
+                p = subprocess.run(["git", "-C", wt, "merge", "--no-edit", "main"], capture_output=True, text=True)
+                if p.returncode != 0:
+                    subprocess.run(["git", "-C", wt, "merge", "--abort"], capture_output=True)
+                self.git(repo, "worktree", "remove", "--force", wt)
+            if not changed:
+                self.st["extra"] += 1  # the re-test after a moved main is not one of max_rounds
+            changed = True
+            if p.returncode != 0:
+                self.st["findings"].append({"id": f"merge-conflict-{repo}", "severity": "blocker", "repo": repo,
+                                            "expected": f"main merged into {self.branch} (conflicts today)"})
+        return changed
+
+    def open_prs(self) -> dict[str, str]:
+        tid = self.st.get("final_task")
+        if not tid:
+            text = (f"Final integration of feature {self.id}. For each repo ({', '.join(self.doc['repos'])}): push "
+                    f"{self.branch} and open one PR to main (reuse an open one). Comment one line per repo, `PR <repo> <url>`. main is "
+                    "already merged in. File NO gate and do not merge. Then set ready_for_merge.")
+            tid = self.st["final_task"] = self.create(f"final integration {self.id}", "task", self.id,
+                                                      ["role:integrator"], text, self.identity("integrator"))
+            self.save()
+        task = self.f.reload_task(tid)
+        if task.get("status") not in TERMINAL_OK:
+            self.f.do_dispatch(task, self.f.pick_action(task))
+            self.f.wait_for(tid, TERMINAL_OK)
+        prs = {}
+        for c in self.f.comments(self.f.reload_task(tid)):
+            for line in (c.get("text") or "").splitlines():
+                words, url = line.split(), PR_RE.search(line)
+                if url and len(words) > 1 and words[0] == "PR" and words[1] in self.doc["repos"]:
+                    prs[words[1]] = url.group(0)
+        missing = [r for r in self.doc["repos"] if r not in prs]
+        if missing:
+            raise self.f.park(f"{tid} recorded no PR for: {', '.join(missing)}", kind="review")
+        return prs
+
+    def file_gate(self, prs: dict[str, str]) -> str:
+        report = Path(self.st["report"])
+        sandbox = [f"### {r}\n```diff\n{d}\n```" for r in self.doc["repos"] if (d := self.git(
+            r, "diff", f"main...{self.branch}", "--", ".heliograph/sandbox.yaml").stdout)]
+        order = "\n".join(f"{i}. {r}: {prs[r]}" for i, r in enumerate(self.doc["repos"], 1))
+        text = (f"## What's being approved\n\nMerge feature {self.id} into main, in this order (not atomic: stop at "
+                f"the first failure and tell the owner):\n{order}\n\n## QA report and metrics\n\n"
+                f"{report.read_text() if report.is_file() else report}\n"
+                f"Open minor findings: {self.st.get('minor') or 'none'}\n"
+                f"Choices recorded: {self.st['choices'] or 'none'}\n"
+                f"Sandbox config changes: {chr(10).join(sandbox) or 'none'}\n"
+                f"Try it: `sandbox up {self.id}`; remove it: `sandbox down {self.id}`\n\n"
+                "## How to respond\n\nClose with --reason \"approved: ...\" to merge, or \"revise: <findings>\" "
+                "for another round.")
+        slug_labels = [GATE_LABEL] + [f"repo:{r}" for r in self.doc["repos"]]
+        gid = self.create(f"Gate: build-to-deploy — {self.id}", "gate", self.id, slug_labels, text,
+                          self.f.cfg["gate_assignee"])
+        self.f.log("gate_filed", gate=gid, kind="build-to-deploy")
+        return gid
+
+    def final(self) -> Result | None:
+        """The finished Result, or None to go round again."""
+        gid = self.st.get("gate")
+        if not gid:
+            if self.merge_main():
+                self.st["step"] = "build" if self.st["findings"] else "qa"
+                self.st.pop("final_task", None)
+                self.save()
+                return None
+            prs = self.open_prs()
+            gid = self.st["gate"] = self.file_gate(prs)
+            self.st["prs"] = prs
+            self.save()
+        g = self.f.show(gid)
+        if g.get("status") != "closed":
+            raise self.f.park(f"awaiting {GATE_LABEL} {gid}", artifacts=[f"gate:{gid}"], retry=True)
+        why = (g.get("close_reason") or "").strip()
+        if why.lower().startswith("approved"):
+            arts = [f"pr:{u}" for u in self.st["prs"].values()] + [f"gate:{gid}", f"base:{self.branch}"]
+            return Result("done", f"feature {self.id} passed QA; {gid} approved", None, arts, self.f.cost())
+        if not why.lower().startswith("revise"):
+            raise self.f.park(f"{gid} closed without approved:/revise:")
+        text = why.partition(":")[2].strip()
+        self.st.update(step="build", quiet=0, extra=len(self.st["history"]), since=len(self.st["history"]),
+                       findings=[{"id": f"owner-{gid}", "severity": "major", "expected": text}])
+        del self.st["gate"]
+        self.st.pop("final_task", None)
+        self.save()
+        return None
+
+    def run(self) -> Result:
+        while True:
+            self.f.check_control()
+            if self.st["step"] == "final":
+                done = self.final()
+                if done:
+                    return done
+                continue
+            if not self.st["epics"]:  # a round already under way is finished before the rules apply
+                self.check_stop()
+            if self.st["step"] == "build":
+                self.build_round()
+            else:
+                self.qa_round()
