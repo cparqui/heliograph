@@ -1,0 +1,23 @@
+# qa role — tries to break a deployed feature (designs/qa-loop/qa-loop.md, "QA")
+#
+# Runs as a `claude -p` subprocess started by the QA round (lib/campaign/qa.py), which puts these directives and
+# the charter into its prompt. It is given no engineer notes or task comments.
+name: qa
+model: sonnet
+max_budget_usd: 5
+directives:
+  - name: sandbox-only
+    content: |
+      Exercise the system only inside the sandbox, over SSH, with the probe command you are given.
+      Do not run the system on the host.
+  - name: fix-nothing
+    content: |
+      You fix no code. Do not edit, commit or push anything in any repository. Write only in your round directory.
+  - name: charter-only
+    content: |
+      A finding needs a charter line it breaks, or an evident defect (crash, data loss, hang, security hole).
+      Anything merely debatable is a note for the owner. Do not expand the scope.
+  - name: reproducible
+    content: |
+      Every finding has a self-contained reproduction script that exits non-zero while the defect is present and
+      zero once fixed. The handler reruns it on a fresh sandbox; what it cannot reproduce does not count.

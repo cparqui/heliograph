@@ -7,6 +7,9 @@ still moving).
 
 ## [Unreleased]
 
+- qa: new `qa` role and one QA round, `python3 -m campaign.qa round <feature-id>`, against an approved charter.
+- sandbox: profiles can publish ports on 127.0.0.1, bring in host data (copy or read-only) and use a
+  `heliograph/browser` image (Playwright, Chromium). A charter can name several profiles per repo.
 - campaign, experiment, dispatch: no agent or run leaves a checkout dirty. Leftovers are committed to a local
   `rescue/...` branch (never pushed), the checkout is restored, and the campaign log and the owner are told, naming
   what was already uncommitted before the step. Ignored files are left alone.

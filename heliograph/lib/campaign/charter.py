@@ -56,15 +56,31 @@ def _read(feature: Path) -> dict:
     return doc
 
 
-def _repos(doc: dict, meta: Path) -> dict[str, str]:
+def profiles(spec: dict) -> list[str]:
+    """`sandbox:` is one profile name or a list of them."""
+    v = spec.get("sandbox")
+    return [v] if isinstance(v, str) else v
+
+
+def _repos(doc: dict, meta: Path) -> dict[str, list[str]]:
     repos = doc.get("repos")
     _need(isinstance(repos, dict) and repos, "repos must be a non-empty mapping")
     for name, spec in repos.items():
         _need(isinstance(name, str) and _REPO.match(name), f"repos: bad repo name {name!r}")
         _need((meta / name / ".git").exists(), f"repos: {meta / name} is not a git repo")
-        _need(isinstance(spec, dict) and set(spec) == {"sandbox"} and isinstance(spec["sandbox"], str),
-              f"repos.{name} must be {{sandbox: <profile>}}")
-    return {name: spec["sandbox"] for name, spec in repos.items()}
+        names = profiles(spec) if isinstance(spec, dict) and set(spec) == {"sandbox"} else None
+        _need(isinstance(names, list) and names and all(isinstance(n, str) and n for n in names),
+              f"repos.{name} must be {{sandbox: <profile> or [<profile>, ...]}}")
+    return {name: profiles(spec) for name, spec in repos.items()}
+
+
+def target(case: dict, repos: dict[str, list[str]]) -> tuple[str | None, str | None]:
+    """(repo, profile) a case runs in; None where it is missing, unknown or ambiguous."""
+    repo = case.get("repo") or (next(iter(repos)) if len(repos) == 1 else None)
+    if repo not in repos:
+        return None, None
+    profile = case.get("profile") or (repos[repo][0] if len(repos[repo]) == 1 else None)
+    return repo, profile if profile in repos[repo] else None
 
 
 def validate(feature: Path, meta: Path) -> dict:
@@ -74,21 +90,26 @@ def validate(feature: Path, meta: Path) -> dict:
     _need(not set(doc) - KEYS, f"unknown keys {sorted(map(str, set(doc) - KEYS))}")
     _need(not REQUIRED - set(doc), f"missing keys {sorted(REQUIRED - set(doc))}")
     _need(isinstance(doc["goal"], str) and doc["goal"].strip(), "goal must be text")
-    for name, profile in _repos(doc, meta).items():
-        try:
-            sandbox_config.parse(_sandbox_text(meta / name), profile)
-        except sandbox_config.ConfigError as e:
-            raise CharterError(f"repos.{name}: {e}") from e
+    repos = _repos(doc, meta)
+    for name, names in repos.items():
+        for profile in names:
+            try:
+                sandbox_config.parse(_sandbox_text(meta / name), profile)
+            except sandbox_config.ConfigError as e:
+                raise CharterError(f"repos.{name}: {e}") from e
 
     cases = doc["acceptance"]
     _need(isinstance(cases, list) and cases, "acceptance must be a non-empty list")
     seen: set[str] = set()
     for c in cases:
-        _need(isinstance(c, dict) and set(c) == {"id", "behaviour", "check"}
+        _need(isinstance(c, dict) and {"id", "behaviour", "check"} <= set(c) <= {"id", "behaviour", "check", "repo", "profile"}
               and all(isinstance(v, str) and v.strip() for v in c.values()),
               f"acceptance entries need text id, behaviour and check: {c!r}")
         _need(c["id"] not in seen, f"acceptance id {c['id']} is repeated")
         seen.add(c["id"])
+        repo, profile = target(c, repos)
+        _need(repo, f"acceptance {c['id']}: name its repo (one of {sorted(repos)})")
+        _need(profile, f"acceptance {c['id']}: name its profile (one of {repos[repo]})")
         p = PurePosixPath(c["check"])
         _need(p.parts[:1] == ("protected",) and ".." not in p.parts and (feature / p).is_file(),
               f"acceptance {c['id']}: check must be a file under protected/, got {c['check']!r}")
@@ -112,7 +133,8 @@ def validate(feature: Path, meta: Path) -> dict:
 
 def hashes(feature: Path, meta: Path) -> dict[str, str]:
     """sha256 of charter.yaml, each protected/ file and each repo's sandbox config on main."""
-    out = {p.relative_to(feature).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in _files(feature)}
+    out = {p.relative_to(feature).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in _files(feature)
+           if p.relative_to(feature).parts[:2] != ("protected", "found")}  # QA adds these; state.json pins them
     for name in _repos(_read(feature), meta):
         out[f"sandbox:{name}"] = hashlib.sha256(_sandbox_text(meta / name).encode()).hexdigest()
     return out
