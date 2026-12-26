@@ -1,0 +1,43 @@
+# Sandbox profiles for heliograph itself (format: designs/qa-loop/qa-loop.md, "Sandbox configuration").
+# `real` and `fake` run the dashboard (designs/dashboard/dashboard.md) with a browser beside it. The project it reads
+# sits in /work/project. Data paths are relative to this checkout and assume it sits inside its project directory.
+# No network: the dashboard is reached on the host through the SSH port forward.
+default: fake
+profiles:
+  base:
+    image: heliograph/browser
+    network: {allow: []}
+    limits: {cpus: 4, memory: 8G, minutes: 60}
+    ports: ["7340"]
+    env: {HELIOGRAPH_USAGE_DIR: /work/usage}
+    data:
+      - {from: "~/.cargo/bin/br", to: bin/br}
+    up:
+      - sh
+      - -c
+      - >-
+        PATH="/work/bin:$PATH" PYTHONPATH="heliograph/lib:$PYTHONPATH"
+        nohup python3 -m dashboard --project project serve > /results/dashboard.log 2>&1 < /dev/null &
+    ready: [curl, -sf, --retry, "30", --retry-delay, "1", --retry-connrefused, "http://127.0.0.1:7340/api/snapshot"]
+
+  # Invented data, read-write: every action may really run.
+  fake:
+    extends: base
+    build: [sh, -c, 'PATH="/work/bin:$PATH" PYTHONPATH=heliograph/lib python3 tests/dashboard/seed_project.py project']
+
+  # A copy of the real project, dashboard in dry-run: actions only show what they would run.
+  # Identities, roles and dispatch logs (under .claude/) are not brought in yet: the sandbox refuses that directory.
+  real:
+    extends: base
+    data:
+      - {from: "~/.cargo/bin/br", to: bin/br}
+      - {from: ../.beads, to: project/.beads}
+      - {from: ../campaigns, to: project/campaigns}
+      - {from: ../.heliograph/campaign.yaml, to: project/.heliograph/campaign.yaml}
+      - {from: "~/.heliograph/usage", to: usage}
+    up:
+      - sh
+      - -c
+      - >-
+        PATH="/work/bin:$PATH" PYTHONPATH="heliograph/lib:$PYTHONPATH"
+        nohup python3 -m dashboard --project project serve --dry-run > /results/dashboard.log 2>&1 < /dev/null &

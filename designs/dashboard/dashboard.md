@@ -233,6 +233,31 @@ never merges, pushes, deletes branches, dispatches a worker or drafts a campaign
 - **Front ends stay in sync.** When a gate is closed elsewhere, the bot edits its old message to "closed via
   dashboard: approved", using the message→task map in `channels-state.json`.
 
+### Dry-run mode
+
+`serve --dry-run` shows real data without being able to change it. Every action goes through `ops/`, so the switch
+lives there: the stale-hash and merge checks still run, then instead of calling `br`, writing a control file or
+starting a process, the action returns the commands and file writes it would have made, and the page shows them marked
+"dry run, nothing changed". Every page carries a visible dry-run banner. Tests run each verb in dry-run and assert that
+no `br` write is called and no project file changes.
+
+D0 puts the switch in `ops/`; D3's buttons display the result.
+
+### Sandbox contract
+
+`.heliograph/sandbox.yaml` runs the dashboard for QA and depends on these, so changing one means changing both:
+
+| What | Value |
+|---|---|
+| Start | `python3 -m dashboard --project <dir> serve [--dry-run]`, on `127.0.0.1:7340` |
+| Ready check | `GET /api/snapshot` answers 200 |
+| Fake project | `python3 tests/dashboard/seed_project.py <dir>` creates it: beads, campaigns, identities, dispatch files |
+
+| Profile | Data | Actions |
+|---|---|---|
+| `fake` | invented | run for real |
+| `real` | a copy of the owner's project | dry run |
+
 ## Changes outside the dashboard
 
 | # | Change | Where | Why |
