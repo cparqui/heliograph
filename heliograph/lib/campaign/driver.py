@@ -250,7 +250,7 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
 
         def put(nid: str, rec: dict) -> None:
             old = st["items"].get(nid, {})
-            for k in ("revisions", "attempts", "resumes", "hours"):
+            for k in ("revisions", "attempts", "resumes", "hours", "told"):
                 if old.get(k):
                     rec.setdefault(k, old[k])
             st["items"][nid] = rec
@@ -519,6 +519,15 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                 else:
                     hours = float(rec_of(nid).get("hours", 0.0)) + ran
                 st["items"].setdefault(nid, {})["hours"] = round(hours, 3)
+                if res.wait_s and not dry_run:
+                    put(nid, {"status": "retry_wait", "retry_at": now() + res.wait_s, "summary": res.summary,
+                              "reason": res.reason, "artifacts": res.artifacts, "cost": res.cost})
+                    if st["items"][nid].get("told") != res.summary:
+                        st["items"][nid]["told"] = res.summary
+                        store.save_state(cdir, st)
+                        log.decision("item_fixing", f"{nid}: {res.summary}; other work goes on", "")
+                        _comment(br, item["epic"], actor, f"campaign {camp['id']}: {res.summary} ({nid}).")
+                    continue
                 held = None
                 if res.status == "parked" and not dry_run:
                     held = next((a[5:] for a in res.artifacts if a.startswith("gate:")

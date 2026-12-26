@@ -280,3 +280,30 @@ checks the repos it could write to. Modified or untracked files are committed to
 (never pushed), the checkout is restored, and the report (which files the step left, which were already uncommitted
 before it) goes to the campaign log and an epic comment (a task comment for a worker). Ignored files are left alone,
 and the meta-repo itself is not checked. To get files back: `git checkout rescue/<name> -- <path>`.
+
+## Automatic fixes of failed runs
+
+When a series halts with "N failures in a row" or its preflight fails, the experiment files a `kind:fix` epic under
+itself, dispatches it, and runs the series again once fixed. The item shows as "a fix is under way" while other items
+go on.
+
+- **Lab scripts:** a `researcher` task on a branch cut from the series tip (identity: the experiment's researcher,
+  else the first holding the role). The result is read from git and fast-forwarded into the series branch, and the
+  failure count is reset. No PR.
+- **Product repos** (the traceback's innermost repo frame is outside the lab, or the researcher comments
+  `FIX-IN-REPO: <repo>`): `engineer` + `integrator` tasks through the build handler, ending in a PR and your merge gate.
+- **Your gate first** for any change to `protected/`, `goals.yaml`, data or settings files (a `spec.json` change of
+  `timeout_s` only is applied), tests, removed checks, changed conditions, comparisons or tolerances, new exception
+  handlers, or lines setting output limits, sampling, seeds or holdout. **Any** fix is gated when the failure was a
+  failed check (assertion, mismatch, exactness, validation). The gate is bound to the exact commit.
+- **Series branch:** commits the fix agent put there itself are held to the same rules, and any that did not come
+  through its task branch are gated. The series does not run while the branch holds a change that is not approved.
+- **What the diff rules cannot detect:** they match text, not meaning. For example, a changed constant that a check
+  reads from another line (`LIMIT = 5` to `LIMIT = 500`), changed input filtering or row selection, a different
+  computation of the measured value, a changed model or endpoint name, or a prompt change would be applied. Review
+  `git log` of the series branch if in doubt. Product-repo fixes rely on your PR merge gate.
+- **Bounds:** 2 fixes per experiment (`budget: {max_fixes: 2}` in `campaign.yaml`; 0 switches it off), and never a
+  second fix for the same error. After that the experiment parks with the reason.
+- A blocked task (missing prerequisite, open question) parks the experiment with the agent's question. A series with
+  no name or charter is handled as before. Waiting for a fix does not count against the experiment's time cap.
+- The record is `heliograph-fixes/<series>.json` in the lab's git dir; delete it to allow fresh attempts.
