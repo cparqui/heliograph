@@ -21,6 +21,7 @@ from .. import charter as fc  # noqa: E402
 from ..types import Ctx, Result  # noqa: E402
 from . import build  # noqa: E402,F401
 from .build import _Build, _Exit, _one  # noqa: E402
+from . import experiment  # noqa: E402
 from .experiment import CHARTER_GATE, _Charter  # noqa: E402
 
 _HASHES = re.compile(r"^Charter hashes: (\{.*\})$", re.M)
@@ -50,7 +51,7 @@ class _Feature(_Charter):
             doc = fc.validate(self.dir, self.ctx.meta_repo)
             hashes = fc.hashes(self.dir, self.ctx.meta_repo)
         except fc.CharterError as e:
-            raise self.park(f"invalid charter for {self.epic_id}: {e}", kind="review") from e
+            raise self.park(f"feature {self.epic_id} cannot start: invalid charter: {e}", kind="review") from e
         slug = next((l.split(":", 1)[1] for l in self.epic.get("labels") or [] if l.startswith("initiative:")), "unknown")
         cases = "\n".join(f"- {c['id']}: {c['behaviour']}" for c in doc["acceptance"])
         repos = ", ".join(f"{n} ({', '.join(fc.profiles(s))})" for n, s in doc["repos"].items())
@@ -127,6 +128,14 @@ class _Feature(_Charter):
             return e.result
         except fc.CharterError as e:
             return self.park(f"invalid charter for {self.epic_id}: {e}", kind="review").result
+
+
+def run_charter_stage(epic_id: str, ctx: Ctx) -> Result:
+    """`#charter` stage node. pull adds none for a feature epic, but campaigns drafted before that hold one:
+    it does nothing, and the epic node runs the charter step. Other epics are experiments."""
+    if "kind:feature" in (_one(ctx.br("show", epic_id)).get("labels") or []):
+        return Result("done", f"{epic_id} is a feature: its charter is drafted and approved in the epic step")
+    return experiment.run_charter(epic_id, ctx)
 
 
 def run(epic_id: str, ctx: Ctx) -> Result:
