@@ -231,7 +231,7 @@ profiles:
   unit:
     backend: container          # container | vm
     image: python:3.12
-    network: {allow: []}        # deny by default
+    network: {}                 # deny by default
     limits: {cpus: 4, memory: 8G, disk: 20G, minutes: 30}
     build: ["uv", "sync"]
     test: ["uv", "run", "pytest"]
@@ -256,8 +256,12 @@ The charter picks one or more profiles per repo, for example real data with the 
 read-write. Dry-run belongs to the app under test (the profile turns it on by env or command); heliograph does not
 implement it.
 
+**Network** is default deny. `network.hosts` (`name:port`, forwarded by a gateway container; `host.local` is this
+machine) apply except during `build`, `network.build_hosts` only during it, and `network.docker` joins existing
+Docker networks, exposing every port on them. Details and limits: `heliograph/lib/sandbox/README.md`.
+
 **Ports** are published only by `sandbox up`, so the owner can open the app on the host. They are forwarded over the
-same `docker exec` SSH channel, so `network.allow: []` stays in force.
+same `docker exec` SSH channel, so the network rules stay in force.
 
 **Data** and `env_files` can never be written back to the host. `copy` (the default) streams a private copy into the
 sandbox; `ro` is read-only there. A source holding secrets or channel config (`.env*`, `channels.yaml`, `gh`, `.ssh`, `.claude`, git or

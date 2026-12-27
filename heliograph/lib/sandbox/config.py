@@ -16,11 +16,15 @@ CONFIG_PATH = ".heliograph/sandbox.yaml"
 DEFAULT_REF = "refs/heads/main"  # fully qualified: a tag called "main" must not win
 BACKENDS = ("container", "vm")
 COMMANDS = ("build", "up", "ready", "seed", "test", "down", "logs")
-PROFILE_KEYS = {"extends", "backend", "image", "network", "limits", "env", "env_files", "ports", "data", *COMMANDS}
+PROFILE_KEYS = {"extends", "backend", "image", "network", "limits", "env", "env_files", "ports", "data", "gpus",
+                *COMMANDS}
 LIMIT_DEFAULTS = {"cpus": 4, "memory": "8G", "disk": None, "minutes": 30}
 _SIZE = re.compile(r"^[1-9]\d*[kKmMgG]$")
 _ENV_KEY = re.compile(r"^[A-Za-z_]\w*$")
 _IMAGE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-/:@]*$")
+_LABEL = r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?"
+_HOST_PORT = re.compile(rf"({_LABEL}(?:\.{_LABEL})*):(\d{{1,5}})")
+_NETWORK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
 class ConfigError(ValueError):
@@ -39,6 +43,10 @@ class Profile:
     commands: dict = field(default_factory=dict)  # step -> argv
     ports: tuple[tuple[int, int], ...] = ()  # (host, sandbox), on 127.0.0.1 only
     data: tuple[dict, ...] = ()  # {from, to, mode: copy|ro}
+    gpus: str = ""  # `docker run --gpus` value ("all" or a count); "" means no GPU
+    docker: tuple[str, ...] = ()  # existing Docker networks to join
+    hosts: tuple[tuple[str, int], ...] = ()  # (name, port) reachable except during build
+    build_hosts: tuple[tuple[str, int], ...] = ()  # (name, port) reachable during build only
 
 
 def _mapping(value, where: str, keys: set | None = None) -> dict:
@@ -102,6 +110,39 @@ def _data(value, where: str) -> tuple:
     return tuple(out)
 
 
+def _gpus(value, where: str) -> str:
+    if value == "all":
+        return value
+    if type(value) is int and value >= 0:  # not bool: `gpus: yes` must not mean one GPU
+        return str(value) if value else ""
+    raise ConfigError(f"{where} must be 'all' or a number of GPUs (0 for none)")
+
+
+def _hosts(value, where: str) -> tuple:
+    out = []
+    for v in _strings(value, where):
+        m = _HOST_PORT.fullmatch(v.lower())
+        # An address cannot be redirected to the gateway, only a name can; all-digit endings are addresses.
+        if not m or not 0 < int(m[2]) < 65536 or m[1].rsplit(".", 1)[-1].isdigit() or m[1] == "localhost":
+            raise ConfigError(f"{where}: {v!r} must be NAME:PORT (no wildcards, IP addresses or localhost)")
+        out.append((m[1], int(m[2])))
+    return tuple(dict.fromkeys(out))
+
+
+def _network(value, where: str) -> dict:
+    net = _mapping(value, where, {"allow", "docker", "hosts", "build_hosts"})
+    allow = tuple(_strings(net.get("allow", []), f"{where}.allow"))
+    docker = tuple(dict.fromkeys(_strings(net.get("docker", []), f"{where}.docker")))
+    for n in docker:
+        if not _NETWORK.match(n) or n in ("host", "none", "bridge", "default"):
+            raise ConfigError(f"{where}.docker: {n!r} must be the name of a user-defined Docker network")
+    hosts = _hosts(net.get("hosts", []), f"{where}.hosts")
+    build_hosts = _hosts(net.get("build_hosts", []), f"{where}.build_hosts")
+    if "*" in allow and (docker or hosts or build_hosts):
+        raise ConfigError(f"{where}: allow ['*'] is unrestricted and cannot be combined with docker or host lists")
+    return {"allow": allow, "docker": docker, "hosts": hosts, "build_hosts": build_hosts}
+
+
 def _profile(name: str, raw: dict) -> Profile:
     backend = raw.get("backend", "container")
     if backend not in BACKENDS:
@@ -109,7 +150,7 @@ def _profile(name: str, raw: dict) -> Profile:
     image = raw.get("image")
     if not isinstance(image, str) or not _IMAGE.match(image):
         raise ConfigError(f"{name}.image is required and must be an image reference")
-    network = _mapping(raw.get("network", {}), f"{name}.network", {"allow"})
+    network = _network(raw.get("network", {}), f"{name}.network")
     limits = {**LIMIT_DEFAULTS, **raw.get("limits", {})}
     for key in ("cpus", "minutes"):
         v = limits[key]
@@ -129,8 +170,9 @@ def _profile(name: str, raw: dict) -> Profile:
             raise ConfigError(f"{name}.env_files: {f!r} must be a path inside the repo, without commas")
     ports = _ports(raw.get("ports", []), f"{name}.ports")
     data = _data(raw.get("data", []), f"{name}.data")
-    return Profile(ports=ports, data=data, name=name, backend=backend, image=image,
-                   allow=tuple(_strings(network.get("allow", []), f"{name}.network.allow")),
+    gpus = _gpus(raw.get("gpus", 0), f"{name}.gpus")
+    return Profile(ports=ports, data=data, gpus=gpus, name=name, backend=backend, image=image,
+                   **network,
                    limits=limits, env={k: str(v) for k, v in env.items()}, env_files=tuple(env_files),
                    commands={s: _strings(raw[s], f"{name}.{s}") for s in COMMANDS if s in raw})
 
