@@ -128,6 +128,37 @@ def test_sources_container_root_cannot_read(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not docker_available(), reason="Docker is unavailable")
+def test_results_under_root_squash(tmp_path, monkeypatch):
+    """HG_SQUASHED_DIR names a directory on a root-squashed filesystem."""
+    base = os.environ.get("HG_SQUASHED_DIR") or str(Path(__file__).parent)
+    with tempfile.TemporaryDirectory(dir=base, prefix=".hg-squash-") as top:
+        results, repo = Path(top) / "results", Path(top) / "repo"
+        Path(top).chmod(0o755)  # Docker itself must be able to reach the mount
+        results.mkdir()
+        results.chmod(0o755)
+        if subprocess.run(["docker", "run", "--rm", "--network", "none", "--mount",
+                           f"type=bind,src={results},dst=/p", "python:3.12-slim", "touch", "/p/probe"],
+                          capture_output=True).returncode == 0:
+            pytest.skip("container root can write here; set HG_SQUASHED_DIR")
+        write = ("mkdir -p /results/a/b && echo deep > /results/a/b/f && echo top > /results/top && "
+                 "(umask 077; mkdir /results/private && echo p > /results/private/f)")
+        profile = {"image": "python:3.12-slim", "test": ["sh", "-c", write]}
+        (repo / ".heliograph").mkdir(parents=True)
+        (repo / ".heliograph/sandbox.yaml").write_text(json.dumps({"default": "a", "profiles": {"a": profile}}))
+        for args in (["init", "-b", "main"], ["add", "."], ["commit", "-m", "init"]):
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True,
+                           capture_output=True)
+        monkeypatch.setenv("HELIOGRAPH_SANDBOX_DIR", str(tmp_path / "state"))
+        with Sandbox(repo, config_ref="main", results_dir=results) as sb:
+            p = sb.test()
+            assert p.returncode == 0, p.stderr
+            assert (results / "a/b/f").read_text() == "deep\n" and (results / "top").read_text() == "top\n"
+        assert (results / "private/f").read_text() == "p\n"
+        shutil.rmtree(results)  # the host user can delete everything
+        assert Path(top).stat().st_mode & 0o777 == 0o755
+
+
+@pytest.mark.skipif(not docker_available(), reason="Docker is unavailable")
 def test_browser_image_runs_the_tests_offline():
     """The committed tree, as a sandbox gets it (no .git), passes tests/channels in the browser image."""
     root = Path(__file__).parents[2]

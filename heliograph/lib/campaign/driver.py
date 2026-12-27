@@ -235,6 +235,11 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
         st.setdefault("started", iso(now()))
         st.pop("halted", None)      # a resumed run starts clean: blocked and halted-awaiting nodes are re-evaluated
         st.pop("wait_since", None)
+        for n in nodes:  # feature '#charter' nodes parked by the experiment handler run again
+            rec = st["items"].get(store.nid(n)) or {}
+            if n.get("stage") == "charter" and str(rec.get("reason")).startswith("budget['series'] missing") \
+                    and "kind:feature" in (_one(_safe_show(br, n["epic"])).get("labels") or []):
+                del st["items"][store.nid(n)]
         store.save_state(cdir, st)
         t0, fails = now(), 0
         usage_gate, usage_lease = (None, None) if dry_run else make_gate(cdir, cfg, probe, now, sleep_fn, log.event)

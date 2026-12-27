@@ -139,3 +139,49 @@ def test_charter_usage_adds_a_gate(loop, monkeypatch):
     with pytest.raises(UsageHalt):
         lp.budget_ctx().usage_gate()
     assert seen == [{"weekly_share": 0.1}] and lp.exhausted == "spent"
+
+
+def test_engineer_sees_output_of_visible_cases_only(loop, monkeypatch):
+    """One behaviour failing in a visible and a hidden check at once; also after the round is resumed."""
+    cases = [{"id": i, "behaviour": f"behaviour of {i}", "check": c, "repo": "service-a"}
+             for i, c in (("seen", "protected/seen.sh"), ("secret", "protected/hidden/secret-check.sh"))]
+    failed = [{"id": c["id"], "severity": "blocker", "repo": "service-a", "observed": f"assert {c['id']}-output"}
+              for c in cases]
+    init = feature_loop.Loop.__init__
+
+    def with_cases(self, *args):
+        init(self, *args)
+        self.doc["acceptance"] = cases
+
+    monkeypatch.setattr(feature_loop.Loop, "__init__", with_cases)
+    briefs = []
+    create = feature_loop.Loop.create
+    monkeypatch.setattr(feature_loop.Loop, "create",
+                        lambda self, *a, **k: (briefs.append(a[4]), create(self, *a, **k))[1])
+    loop.rounds = [(False, failed), GOOD]
+    build_run = build.run
+
+    def stop_in_fix_round(epic, ctx):
+        if loop.built:
+            loop.build_result = Result("parked", "which?", "question", [], 0)
+        return build_run(epic, ctx)
+
+    monkeypatch.setattr(build, "run", stop_in_fix_round)
+    run(loop)
+    state = (loop.dir / "state.json").read_text()
+    fix = next(b for b in briefs if "Open findings" in b)
+    assert "behaviour of seen" in fix and "assert seen-output" in fix and "protected/seen.sh" in fix
+    assert "behaviour of secret" in fix
+    for text in (*briefs, state):
+        assert not any(s in text for s in ("secret-output", "secret-check", "protected/hidden"))
+    # resumed round: the brief rebuilt from saved state follows the same rule
+    resumed = []
+    brief = feature_loop.Loop.brief
+
+    def rebuild(self):
+        resumed.append(brief(self, "service-a"))
+        raise self.stopped("seen enough")
+
+    monkeypatch.setattr(feature_loop.Loop, "build_round", rebuild)
+    run(loop)
+    assert "assert seen-output" in resumed[0] and "secret-" not in resumed[0]
