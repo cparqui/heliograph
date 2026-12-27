@@ -38,7 +38,6 @@ class Mirror:
         sig = [(f.name, s.st_mtime_ns, s.st_size) for f in files for s in [f.stat()]]
         if self.dir is None:
             self.dir = Path(tempfile.mkdtemp(prefix="heliograph-dashboard-"))
-            atexit.register(shutil.rmtree, self.dir, True)
         if sig != self.seen:
             shutil.rmtree(self.dir / ".beads", ignore_errors=True)
             (self.dir / ".beads").mkdir()
@@ -47,8 +46,20 @@ class Mirror:
             self.seen = sig
         return self.dir
 
+    def close(self) -> None:
+        with self.lock:
+            if self.dir is not None:
+                shutil.rmtree(self.dir, ignore_errors=True)
+                self.dir = self.seen = None
+
 
 _mirrors: dict[str, Mirror] = {}
+
+
+@atexit.register
+def close_mirrors() -> None:
+    for m in list(_mirrors.values()):
+        m.close()
 
 
 def make_br(meta: Path):

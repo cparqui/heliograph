@@ -9,6 +9,7 @@ import re
 import threading
 import time
 from bisect import bisect_right
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote
 
@@ -19,7 +20,7 @@ from markupsafe import Markup, escape
 
 from ops import dry_run
 
-from .model import Project
+from .model import Project, close_mirrors
 
 TOKEN = re.compile(r"[A-Za-z0-9._#-]+")
 CHILD = re.compile(r"\.\d")
@@ -99,7 +100,13 @@ def decision(line: str) -> str:
 
 
 def create_app(meta) -> FastAPI:
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    # on SIGTERM uvicorn runs this but not atexit, so the copy of .beads is removed here too
+    @asynccontextmanager
+    async def lifespan(_app):
+        yield
+        close_mirrors()
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
     # build_todo takes seconds on a large project, so the badge and campaign counts use a copy at most about
     # REFRESH_S old, refreshed in the background (minor choice). /todo and /api/todo are always computed fresh.
