@@ -46,7 +46,7 @@ from gitsync import default_branch  # noqa: E402
 from ledger import default_ledger  # noqa: E402
 from usage import DEFAULTS as USAGE_DEFAULTS  # noqa: E402
 from usage import (WINDOW_S, BUDGET_WORDS, BudgetStop, step_floor_usd, UsageGate, UsageHalt, UsageInterrupted,  # noqa: E402,F401
-                   five_hour_ceiling, resume_at)
+                   five_hour_ceiling, resume_at, window_states, window_line, ignored_keys)
 
 HERE = Path(__file__).resolve().parent
 PROMPTS = HERE / "prompts"
@@ -227,7 +227,7 @@ class Series:
         if self.state.exists():
             return json.loads(self.state.read_text())
         return {"round": 0 if self.first_step() == "baseline" else 1, "step": self.first_step(), "failures": 0,
-                "usage": {}, "baseline_weekly": None, "shortfalls": [], "calls": [], "halted": None, "protected": {}}
+                "usage": {}, "shortfalls": [], "calls": [], "halted": None, "protected": {}}
 
     def save_state(self, st: dict) -> None:
         self.state.parent.mkdir(parents=True, exist_ok=True)
@@ -584,20 +584,18 @@ class Driver:
 
     def _gate_log(self, event: str, d: dict, st: dict | None = None) -> None:
         if st is not None and "until" in d:  # every usage wait event carries its end time
-            what = {"usage_wait_weekly": "the weekly reset", "usage_wait_5h": "5-hour usage to drop",
+            what = {"usage_wait": "room in the usage limits",
                     "usage_wait_grant": "a budget grant"}.get(event, "a usage probe")
             self.set_waiting(st, f"waiting for {what} until {fmt_when(d['until'])}")
         if event == "usage_probe_failed":
             self.out(f"usage probe failed, retrying in 10 min: {d['error']}", flush=True)
-        elif event == "usage_wait_weekly":
-            u = self.goals()["usage"]
-            self.out(f"workflow has used {d['used']:.0%} of the weekly limit (share {u['weekly_share']:.0%}); "
-                     f"waiting for the weekly reset {fmt_when(d['until'])} (raise weekly_share in goals.yaml to go on sooner)",
-                     flush=True)
-        elif event == "usage_wait_5h":
+        elif event == "usage_config_ignored":
+            self.out(f"usage settings no longer used, ignored: {', '.join(d['keys'])}", flush=True)
+        elif event == "usage_wait":
             reset = d["window_resets"]
-            self.out(f"5-hour usage {d['five_hour']:.0%} >= {d['ceiling']:.0%}; sleeping until {fmt_clock(d['until'])}"
-                     + (f" (window resets {fmt_clock(reset)})" if reset else ""), flush=True)
+            self.out(f"{d['window']}: campaigns at {d['used']:.0%} of {d['allowance']:.0%} allowed, total "
+                     f"{d['total']:.0%}; sleeping until {fmt_when(d['until'])}"
+                     + (f" (window resets {fmt_when(reset)})" if reset else ""), flush=True)
 
     def check_pause_or_stop(self, st: dict) -> None:
         if self.s.stop.exists():
@@ -606,7 +604,7 @@ class Driver:
             raise Halt("paused (PAUSE file present; `run` removes it and resumes)")
 
     def check_budget(self, st: dict) -> None:
-        """Block until there is room under the ceilings, or halt if there never will be."""
+        """Block until there is room in every usage window; halt only if the probe never works."""
         def control() -> None:
             self.check_pause_or_stop(st)  # raises Halt
         try:
@@ -852,23 +850,12 @@ class Driver:
         u = st["usage"]
         steps, calls = st.get("steps", []), [c for c in st["calls"] if c["step"] != "probe"]
         self.out(f"round {st['round']}, next step: {st['step']}, failures: {st['failures']}")
-        self.out(f"usage: 5h {(u.get('five_hour') or 0):.0%}, week {(u.get('seven_day') or 0):.0%} "
-                 f"(week at start {(st['baseline_weekly'] or 0):.0%})")
-        reset = (u.get("resets") or {}).get("five_hour")
-        if reset and reset > self.clock():
-            g, five = self.goals()["usage"], u.get("five_hour") or 0
-            ceiling = five_hour_ceiling(g, reset, self.clock())
-            line = f"5h window resets {fmt_clock(reset)}; ceiling now {ceiling:.0%}"
-            if st["step"] in CLAUDE_STEPS and five >= ceiling:
-                line += f"; Claude steps resume about {fmt_clock(resume_at(g, five, reset))}"
-            self.out(line)
-        elif reset:
-            self.out(f"5h window reset at {fmt_clock(reset)} (usage above is from before that)")
-        wk_reset = (u.get("resets") or {}).get("seven_day")
-        if wk_reset:
-            share = self.goals()["usage"]["weekly_share"]
-            self.out(f"week resets {fmt_when(wk_reset)}; workflow has used {max(0.0, (u.get('seven_day') or 0) - (st['baseline_weekly'] or 0)):.0%}"
-                     f" of its {share:.0%} weekly share")
+        self.out(f"usage: 5h {(u.get('five_hour') or 0):.0%}, week {(u.get('seven_day') or 0):.0%}")
+        g, ledger = self.gate(st).u, default_ledger()
+        for w in window_states(g, u, ledger.read() if ledger else None, self.clock()):
+            self.out(window_line(w))
+        if ignored_keys(g):
+            self.out(f"ignored settings (removed): {', '.join(ignored_keys(g))}")
         self.out(f"shortfall by round: {st['shortfalls']}")
         self.out(f"PAUSE: {self.s.pause.exists()}  STOP: {self.s.stop.exists()}  halted: {st['halted']}")
         n_ok = sum(x["outcome"] == "ok" for x in steps)

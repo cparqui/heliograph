@@ -47,7 +47,7 @@ with a `max` fails the step (for `min` only, a missing metric counts as 0).
 ## Halts
 
 `SUCCESS` (tune thresholds met, then the held-out check once), `plateau`, `max_rounds`, consecutive step failures,
-a usage ceiling (5-hour ceilings wait; weekly ones halt), PAUSE/STOP. The reason is in `state.json` -> `halted`.
+a usage probe that keeps failing (usage limits are waited out), PAUSE/STOP. The reason is in `state.json` -> `halted`.
 `experiment.halt_kind(reason)` classifies it: success / plateau / max_rounds / failures / usage / pause / stop / other.
 
 ## Campaign handler
