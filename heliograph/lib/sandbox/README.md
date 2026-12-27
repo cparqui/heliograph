@@ -16,7 +16,9 @@ From Python: `with Sandbox(repo, commit=...) as sb: sb.deploy(); sb.test()`.
 
 - `sandbox.yaml` is read from the local `main` branch. Only committed files are copied to `/work` (no `.git`).
 - `env_files` are read-only under `/sandbox/env` and linked into `/work`. Results go to `/results`, kept
-  under `~/.heliograph/sandbox/results/` after teardown.
+  under `~/.heliograph/sandbox/results/` after teardown. Where container root is squashed (NFS), the results directory gets group
+  write and setgid, and what the sandbox wrote stays owned by `nobody` with your group. A file it creates with
+  a private mode (600) is readable to you only after teardown.
 - SSH runs over `docker exec`; no port is opened unless the profile lists `ports`,
   which `up` forwards from 127.0.0.1. The image is extended with `openssh-server` (needs apt or apk).
 - `limits.minutes` bounds `up` as a whole. A sandbox you start with `up` then stays until `down`; one used through
