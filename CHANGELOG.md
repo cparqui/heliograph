@@ -7,9 +7,12 @@ still moving).
 
 ## [Unreleased]
 
-- usage: the 5-hour ceiling is now flat at 50% for the first half of the window, then ramps to 100% at the reset
-  (new `five_hour_ramp_start`, default 0.5). By default campaigns no longer hold back while the owner is active
-  (`owner_active.reserve` 0, `run_share` 0.5), `min_run_usd` is 1.5, and a grant never exceeds the headroom.
+- usage: one rule for every limit window (5-hour, weekly, any other the probe reports): campaigns may themselves use
+  half of it until its midpoint, then the allowance rises to all of it at reset. The owner's usage no longer counts
+  against it (total utilization only bounds at 100%); our usage is estimated from the ledger's spend and learned
+  $ per window. `weekly_share`, `weekly_ceiling` and `owner_active.reserve` are removed (ignored and reported when
+  set), a limit is always waited out, `five_hour_ramp_start` defaults to 0.5, `min_run_usd` is 1.5, and a grant
+  never exceeds the headroom.
 - campaign: fix rounds now give the engineer the check path and output tail of failing visible acceptance cases; cases
   under `protected/hidden/` still give only the behaviour.
 - sandbox: `/results` is writable when the results directory is on NFS with root squash (that directory alone gets
