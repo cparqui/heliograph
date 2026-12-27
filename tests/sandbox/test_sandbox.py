@@ -178,7 +178,7 @@ def test_lifecycle_and_container_options(repo, fake):
 def test_network_allowed_and_disk_unsupported(repo, fake):
     fake.fail["--storage-opt"] = ("--storage-opt is supported only for ...", 1)
     with sandbox(repo, fake, profile="net") as sb:
-        assert sb.instance.unenforced == ["disk"]
+        assert sb.instance.unenforced == ["network", "disk"]
     assert all("--network bridge" in c for c in fake.having("docker run -d"))
 
 
@@ -363,3 +363,32 @@ def test_not_ready_when_the_ready_command_times_out(repo, fake, tmp_path):
     fake.raise_on["make ready"] = SandboxError("timed out after 1s")
     with box(repo, fake, tmp_path) as sb, pytest.raises(SandboxError, match="(?s)not ready.*timed out.*no \\*.log"):
         sb.deploy()
+
+
+@pytest.mark.parametrize("network", [
+    "{hosts: ['pypi.org']}",
+    "{hosts: ['*.pypi.org:443']}",
+    "{hosts: ['10.0.0.1:443']}",
+    "{hosts: ['localhost:443']}",
+    "{build_hosts: ['pypi.org:0']}",
+    "{build_hosts: ['pypi.org:70000']}",
+    "{docker: [host]}",
+    "{docker: [bridge]}",
+    "{allow: ['*'], hosts: ['pypi.org:443']}",
+    "{allow: ['*'], docker: [db]}",
+])
+def test_bad_network_lists(network):
+    with pytest.raises(ConfigError):
+        parse(f"profiles: {{a: {{image: x, network: {network}}}}}", "a")
+
+
+def test_network_lists():
+    p = parse("profiles: {a: {image: x, network: {docker: [db], hosts: ['Host.Local:11434'], "
+              "build_hosts: ['pypi.org:443']}}}", "a")
+    assert (p.docker, p.hosts, p.build_hosts) == (("db",), (("host.local", 11434),), (("pypi.org", 443),))
+
+
+def test_unrestricted_is_reported(repo, fake, capsys):
+    with sandbox(repo, fake, profile="net"):
+        pass
+    assert "UNRESTRICTED" in capsys.readouterr().err

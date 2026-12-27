@@ -7,6 +7,7 @@ still moving).
 
 ## [Unreleased]
 
+- sandbox: default-deny network allow list: `network.docker`, `network.hosts` and `network.build_hosts`. `allow: ['*']` still works and is now reported as unrestricted.
 - sandbox: a profile can opt in to NVIDIA GPUs with `gpus: all` or a count; off by default.
 - usage: one rule for every limit window (5-hour, weekly, any other the probe reports): campaigns may themselves use
   half of it until its midpoint, then the allowance rises to all of it at reset. The owner's usage no longer counts

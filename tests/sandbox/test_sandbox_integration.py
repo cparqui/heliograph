@@ -5,7 +5,9 @@ import json
 import shutil
 import socket
 import subprocess
+import threading
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from pathlib import Path
 
@@ -169,3 +171,91 @@ def test_browser_image_runs_the_tests_offline():
                         "mkdir /work && tar -xf - -C /work && cd /work && python3 -m pytest tests/channels -q"],
                        input=tree, capture_output=True, timeout=600)
     assert p.returncode == 0, (p.stdout + p.stderr).decode(errors="replace")[-4000:]
+
+
+_PROBE = """
+import json, socket, sys
+def reach(host, port):
+    try:
+        socket.create_connection((host, port), 5).close()
+        return True
+    except OSError:
+        return False
+print(json.dumps([reach(h, p) for h, p in json.loads(sys.argv[1])]))
+"""
+
+
+def _docker(*args) -> str:
+    return subprocess.run(["docker", *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _gateway_of(network: str) -> str:
+    return _docker("network", "inspect", "-f", "{{(index .IPAM.Config 0).Gateway}}", network)
+
+
+def _host_address() -> str:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect(("192.0.2.1", 9))  # picks the outgoing address; nothing is sent
+        return s.getsockname()[0]
+
+
+@pytest.mark.skipif(not docker_available(), reason="Docker is unavailable")
+def test_allow_list(tmp_path, monkeypatch):
+    """Needs the internet (pypi.org), from the host and the gateways."""
+    monkeypatch.setenv("HELIOGRAPH_SANDBOX_DIR", str(tmp_path / "state"))
+    tag = f"hg-it-{os.getpid()}"
+    net, db, name = f"{tag}-net", f"{tag}-db", f"{tag}-sb"
+    servers = []
+    for _ in range(2):  # services on this host: one listed, one not
+        server = ThreadingHTTPServer(("0.0.0.0", 0), BaseHTTPRequestHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+    listed, unlisted = (s.server_address[1] for s in servers)
+    try:
+        _docker("network", "create", net)
+        _docker("run", "-d", "--name", db, "--network", net, "python:3.12-slim", "python3", "-m", "http.server", "5432")
+        build = ["sh", "-ec", "pip install --no-cache-dir six==1.17.0; "
+                 f"python3 /work/probe.py '{json.dumps([['pypi.org', 443], ['host.local', listed]])}' > /results/build"]
+        profile = {"image": "python:3.12-slim", "limits": {"cpus": 1, "memory": "512M", "minutes": 10},
+                   "network": {"docker": [net], "hosts": [f"host.local:{listed}"],
+                               "build_hosts": ["pypi.org:443", "files.pythonhosted.org:443"]},
+                   "build": build}
+        repo = tmp_path / "repo"
+        (repo / ".heliograph").mkdir(parents=True)
+        (repo / ".heliograph" / "sandbox.yaml").write_text(json.dumps({"default": "a", "profiles": {"a": profile}}))
+        (repo / "probe.py").write_text(_PROBE)
+        for args in (["init", "-b", "main"], ["add", "."], ["commit", "-m", "init"]):
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True,
+                           capture_output=True)
+
+        with Sandbox(repo, name=name) as sb:
+            def probe(targets):
+                p = sb.run(["python3", "probe.py", json.dumps(targets)])
+                assert p.returncode == 0, p.stderr
+                return dict(zip((f"{h}:{port}" for h, port in targets), json.loads(p.stdout)))
+
+            addresses = [_gateway_of(f"hg-sandbox-{name}-net"), _gateway_of(net), _gateway_of("bridge"),
+                         _host_address()]
+            closed = [["1.1.1.1", 443], ["pypi.org", 443], ["example.com", 443], ["host.local", unlisted],
+                      *([a, p] for a in addresses for p in (listed, unlisted))]
+
+            def check():
+                assert probe([["host.local", listed], [db, 5432]]) == {f"host.local:{listed}": True,
+                                                                       f"{db}:5432": True}
+                assert not any(probe(closed).values()), probe(closed)
+
+            check()  # before the build
+            sb.build()
+            assert Path(sb.instance.results_dir, "build").read_text().strip() == "[true, false]"
+            assert sb.run(["python3", "-c", "import six"]).returncode == 0
+            check()  # and after it
+            caps = int(sb.run(["sh", "-c", "grep CapEff /proc/self/status"]).stdout.split()[1], 16)
+            assert not caps & (1 << 12 | 1 << 13)  # NET_ADMIN, NET_RAW: the routes cannot be undone
+    finally:
+        for s in servers:
+            s.shutdown()
+        subprocess.run(["docker", "rm", "-f", db], capture_output=True)
+        subprocess.run(["docker", "network", "rm", net], capture_output=True)
+    assert not _docker("ps", "-aq", "-f", f"label=heliograph.sandbox={name}")
+    assert not _docker("ps", "-aq", "-f", f"label=heliograph.gateway={name}")
+    assert not _docker("network", "ls", "-q", "-f", f"label=heliograph.sandbox={name}")
