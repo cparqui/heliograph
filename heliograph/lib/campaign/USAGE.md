@@ -213,8 +213,10 @@ files `gate:charter` and pauses the item. Resume the campaign after closing the 
 `feature/<epic>` in each repo and parks, since rounds are not implemented. A change to any approved file parks it.
 
 After approval the handler files one `kind:round` build epic per repo per round (one engineer and one integrator
-task, feature mode, no `gate:plan`), runs it with the build handler, then runs a QA round. Open blocker and major
-findings, and failed metric limits, become the next engineer task. Acceptance check scripts are never put in that
+task, feature mode, no `gate:plan`), runs it with the build handler, then runs a QA round. Open findings, minor ones
+included, and failed metric limits, become the next engineer task. Minor findings alone get at most
+`stop.minor_rounds` (default 2) rounds. The engineer may defer a minor finding that takes 1 h or more
+(`DEFER <id> <hours>h: <reason>`); the merge gate lists it. Acceptance check scripts are never put in that
 task. Progress is in `features/<id>/state.json` (`loop`), so a resume continues where it stopped.
 
 - Parked with no PR (the reason gives the report and `git diff main...feature/<id>`): `max_rounds`, plateau, budget
