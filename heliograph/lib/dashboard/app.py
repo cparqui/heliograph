@@ -1,4 +1,7 @@
-"""GET-only web app. htmx is vendored (static/htmx.min.js, 2.0.4) and only boosts navigation in D1.
+"""GET-only web app. htmx is vendored (static/htmx.min.js, 2.0.4) and loaded, but unused until D2.
+
+Minor choice: no hx-boost. A boosted click is a background request: leaving while a slow page (/todo) is still
+loading aborts it and shows as a failed request, and the browser never sees a page load. Plain links do neither.
 
 Minor choices: no initiative filter yet (not in the D1 list of the design); pages are rebuilt per request, no cache.
 """
@@ -18,6 +21,7 @@ from fastapi.responses import HTMLResponse, Response
 from jinja2 import Environment
 from markupsafe import Markup, escape
 
+from campaign import guide
 from ops import dry_run
 
 from .model import Project, close_mirrors
@@ -30,9 +34,9 @@ HTMX = Path(__file__).with_name("static") / "htmx.min.js"
 
 PAGE = Environment(autoescape=True).from_string("""<!doctype html><meta charset=utf-8><title>{{name}}</title>
 <meta name=viewport content="width=device-width,initial-scale=1">
-<meta name=htmx-config content='{"includeIndicatorStyles":false,"historyCacheSize":0}'>
+<meta name=htmx-config content='{"includeIndicatorStyles":false}'>
 <link rel=icon href="data:,"><link rel=stylesheet href=/style.css><script src=/htmx.min.js></script>
-<body hx-boost=true>
+<body>
 <nav><a href=/todo>Todo <b>{{waiting}}</b></a> <a href=/campaigns>Campaigns</a> <a href=/epics>Epics</a>
 <a href=/issues>Issues</a> <a href=/search>Search</a>
 <form action=/search><input name=q placeholder="id or title"></form> <small>{{usage}}</small></nav>
@@ -142,6 +146,8 @@ def create_app(meta) -> FastAPI:
             for d in self.runs.values():     # a worker named by a dispatch has a page even without identity.md
                 if isinstance(d.get("worker"), str) and d["worker"]:
                     self.agents.setdefault(d["worker"], "no identity.md")
+            for did, where in self.p.mentions().items():
+                self.runs.setdefault(did, {"dispatch_id": did, "log files": "none", "mentioned in": where})
             self.urls = {}
             for kind, ids in (("agents", self.agents), ("dispatches", self.runs), ("campaigns", self.camps), ("beads", self.issues)):
                 self.urls.update({i: f"/{kind}/{quote(i, safe='')}" for i in ids})
@@ -178,12 +184,27 @@ def create_app(meta) -> FastAPI:
                      *map(str, t.get("steps") or [])]
             return "\n".join(x for x in lines if x)
 
+        def epics_of(self, camp: dict) -> list[str]:
+            # several nodes (charter, gate, experiment) share an epic: list and count it once
+            items = camp["campaign"].get("items") or []
+            return list(dict.fromkeys(str(i["epic"]) for i in items if isinstance(i, dict) and i.get("epic")))
+
+        def belongs(self, t: dict, cid: str, epics: list[str]) -> bool:
+            """A todo item of this campaign: its own, or a gate, task or worker under one of its epics."""
+            ref = str(t["ref"])
+            if ref == cid or t.get("campaign") == cid:
+                return True
+            run = self.runs.get(ref, {})
+            issue = self.issues.get(ref, {})
+            of = [ref, t.get("epic"), run.get("epic_id"), run.get("task_id"), issue.get("parent"),
+                  guide._epic_of(issue) if issue else None]
+            return any(str(x) == e or str(x).startswith(e + ".") for x in of if x for e in epics)
+
         def camp_row(self, cid: str, todo: list) -> str:
             d = self.camps[cid]
-            items = [i for i in d["campaign"].get("items") or [] if isinstance(i, dict)]
-            epics = [str(i.get("epic")) for i in items]
+            epics = self.epics_of(d)
             done = sum(self.issues.get(e, {}).get("status") == "closed" for e in epics)
-            waiting = sum(t["ref"] == cid or t["ref"] in epics for t in todo)
+            waiting = sum(t["section"] != "earlier" and self.belongs(t, cid, epics) for t in todo)
             return (f"{cid} [{d['state'].get('status', 'draft')}] epics {done}/{len(epics)} done, "
                     f"waiting on you: {waiting}")
 
@@ -231,7 +252,7 @@ def create_app(meta) -> FastAPI:
         d = v.camps.get(cid)
         if d is None:
             return v.missing("campaign")
-        epics = [v.row(str(i.get("epic"))) for i in d["campaign"].get("items") or [] if isinstance(i, dict)]
+        epics = [v.row(e) for e in v.epics_of(d)]
         return v.page(cid, [("Epics", epics), ("Campaign", fields(d["campaign"])), ("State", fields(d["state"])),
                             ("Decisions", list(map(decision, d["decisions"])))])
 
@@ -248,7 +269,8 @@ def create_app(meta) -> FastAPI:
     @app.get("/search")
     def search(q: str = ""):
         v, n = View(), q.strip().lower()
-        hits = [v.row(i) for i, x in v.issues.items() if n and (n in i.lower() or n in str(x.get("title", "")).lower())]
+        hits = [v.row(i) for i, x in v.issues.items()
+                if n and any(n in str(s).lower() for s in (i, x.get("title", ""), x.get("description") or ""))]
         return v.page(f"Search: {q}", [("Results", hits)])
 
     # /i/<id> is the design's name for the issue page, /beads/<id> the one links use
