@@ -317,6 +317,8 @@ class ContainerBackend(Backend):
                 "--cpus", str(lim["cpus"]), "--memory", lim["memory"], "--memory-swap", lim["memory"],
                 "--pids-limit", "4096", "--mount", f"type=bind,src={results},dst={RESULTS}", *mounts,
                 "--entrypoint", "sleep"]
+        if profile.gpus:  # only this container: the image builds and volume helpers never get a GPU
+            argv[2:2] = ["--gpus", profile.gpus]
         tail = [image, str(lifetime)]
         disk = ["--storage-opt", f"size={lim['disk']}"] if lim["disk"] else []
         p = self.runner([*argv, *disk, *tail])
