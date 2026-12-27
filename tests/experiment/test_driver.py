@@ -36,7 +36,7 @@ def test_amoeba_state_loads_and_saves_unchanged(lab, vote_state):
 
 def test_default_state_shape(lab):
     st = series(lab).load_state()
-    assert st == {"round": 1, "step": "plan", "failures": 0, "usage": {}, "baseline_weekly": None,
+    assert st == {"round": 1, "step": "plan", "failures": 0, "usage": {},
                   "shortfalls": [], "calls": [], "halted": None, "protected": {}}
     (series(lab).dir / "prompts").mkdir()
     (series(lab).dir / "prompts" / "baseline.md").write_text("x")
@@ -246,7 +246,7 @@ def test_cli_subprocess_entrypoint(lab, tools, monkeypatch):
 
 # --- budget wait logic ---------------------------------------------------------------------------------------
 
-U = {"five_hour_ceiling": 0.6, "five_hour_ceiling_at_reset": 0.9}
+U = {"five_hour_ceiling": 0.6, "five_hour_ceiling_at_reset": 0.9, "five_hour_ramp_start": 0.0}
 
 
 def test_ceiling_rises_linearly():
@@ -283,9 +283,18 @@ class Clock:
         self.t += s
 
 
-def test_budget_waits_until_ceiling_rises(lab, monkeypatch):
+def spent(monkeypatch, tmp_path, t, usd):
+    """Switch the shared ledger on with `usd` of finished runs at `t`."""
+    from ledger import Ledger
+    monkeypatch.setenv("HELIOGRAPH_USAGE_DIR", str(tmp_path / "usage"))
+    with Ledger(tmp_path / "usage" / "ledger.json").locked() as L:
+        L["spend"].append([t, usd, "earlier", t])
+
+
+def test_budget_waits_until_ceiling_rises(lab, monkeypatch, tmp_path):
     s = series(lab)
     clk = Clock(1_000_000.0)
+    spent(monkeypatch, tmp_path, clk.t, 80)
     reset = clk.t + xd.WINDOW_S / 2  # halfway: ceiling 0.75
     st = s.load_state()
     st["usage"] = {"five_hour": 0.80, "seven_day": 0.05, "resets": {"five_hour": reset, "seven_day": reset + 10**6},
@@ -327,41 +336,10 @@ def test_budget_run_step_ignores_five_hour(lab):
     assert clk.sleeps == []
 
 
-def test_weekly_ceiling_halts(lab):
+def test_budget_wait_interrupted_by_pause(lab, monkeypatch, tmp_path):
     s = series(lab)
     clk = Clock(1_000_000.0)
-    st = s.load_state()
-    st["usage"] = {"five_hour": 0.1, "seven_day": 0.75, "resets": {}, "read_at": clk.t}
-    with pytest.raises(xd.Halt, match="weekly usage"):
-        xd.Driver(s, sleep=clk.sleep, clock=clk, out=lambda *a, **k: None).check_budget(st)
-
-
-def test_weekly_share_waits_for_reset_else_halts(lab):
-    s = series(lab)
-    clk = Clock(1_000_000.0)
-    st = s.load_state()
-    st["baseline_weekly"] = 0.05
-    wk = clk.t + 500
-    st["usage"] = {"five_hour": 0.1, "seven_day": 0.40, "resets": {"seven_day": wk}, "read_at": clk.t}
-    d = xd.Driver(s, sleep=clk.sleep, clock=clk, out=lambda *a, **k: None)
-
-    def probe():  # new week: low usage and a later reset
-        return fake_win(0.1, 0.02, None, wk + 7 * 86400)
-    d._probe = probe
-    d.check_budget(st)
-    assert clk.t > wk  # waited for the weekly reset
-    assert st["baseline_weekly"] == 0.02  # the share renewed
-    # no known reset to wait for -> halt
-    st["usage"] = {"five_hour": 0.1, "seven_day": 0.50, "resets": {}, "read_at": clk.t}
-    st["baseline_weekly"] = 0.05
-    st.pop("week_reset", None)
-    with pytest.raises(xd.Halt, match="weekly limit"):
-        d.check_budget(st)
-
-
-def test_budget_wait_interrupted_by_pause(lab):
-    s = series(lab)
-    clk = Clock(1_000_000.0)
+    spent(monkeypatch, tmp_path, clk.t, 88)
     reset = clk.t + xd.WINDOW_S / 2
     st = s.load_state()
     st["baseline_weekly"] = 0.05
@@ -371,35 +349,19 @@ def test_budget_wait_interrupted_by_pause(lab):
         d.check_budget(st)
 
 
-def test_old_state_json_usage_fields_load_and_migrate(lab):
-    """A state.json from before the shared gate (no week_reset) still loads and gates correctly."""
+def test_old_state_and_goals_usage_fields_still_load(lab):
+    """state.json and goals.yaml from before the single window rule load; the removed keys are reported."""
     s = series(lab)
+    s.goals_file.write_text(s.goals_file.read_text().replace("usage:\n", "usage:\n  weekly_share: 0.01\n"))
     clk = Clock(1_000_000.0)
     st = s.load_state()
-    st.pop("week_reset", None)
-    st["usage"] = {"five_hour": 0.2, "seven_day": 0.1, "resets": {"seven_day": clk.t + 5000}, "read_at": clk.t}
-    st["baseline_weekly"] = 0.05
+    st.update(usage={"five_hour": 0.2, "seven_day": 0.9, "resets": {}, "read_at": clk.t},
+              baseline_weekly=0.05, week_reset=None)
     s.save_state(st)
-    st = s.load_state()
-    d = xd.Driver(s, sleep=clk.sleep, clock=clk, out=lambda *a, **k: None)
-    d.check_budget(st)
-    assert st["week_reset"] == clk.t + 5000 and st["baseline_weekly"] == 0.05 and clk.sleeps == []
-    assert s.load_state()["week_reset"] == clk.t + 5000  # persisted into state.json
-
-
-def test_goals_usage_keys_are_reread_while_waiting(lab):
-    """goals.yaml `usage:` edits (here weekly_share) apply on the next pass of a weekly-share wait."""
-    s = series(lab)
-    clk = Clock(1_000_000.0)
-    st = s.load_state()
-    st["baseline_weekly"] = 0.05
-    wk = clk.t + 5000
-    st["usage"] = {"five_hour": 0.1, "seven_day": 0.40, "resets": {"seven_day": wk}, "read_at": clk.t}
-    d = xd.Driver(s, sleep=lambda x: (clk.sleep(x), s.goals_file.write_text(
-        s.goals_file.read_text().replace("weekly_share:", "weekly_share: 0.9 #"))), clock=clk,
-        out=lambda *a, **k: None)
-    d.check_budget(st)  # raises the share, so the wait ends long before the weekly reset
-    assert clk.t < wk
+    out = []
+    d = xd.Driver(s, sleep=clk.sleep, clock=clk, out=lambda *a, **k: out.append(a[0]))
+    d.check_budget(s.load_state())
+    assert clk.sleeps == [] and any("ignored: weekly_share" in ln for ln in out)
 
 
 def test_series_calls_are_leased_from_the_shared_ledger(lab, tools, monkeypatch, tmp_path):
