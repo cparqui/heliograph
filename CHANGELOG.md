@@ -7,6 +7,8 @@ still moving).
 
 ## [Unreleased]
 
+- campaign: fix rounds now give the engineer the check path and output tail of failing visible acceptance cases; cases
+  under `protected/hidden/` still give only the behaviour.
 - sandbox: `/results` is writable when the results directory is on NFS with root squash (that directory alone gets
   group write and setgid). A service that never becomes ready now reports what `up` printed and the end of each
   `*.log` in the results directory.

@@ -9,7 +9,7 @@ import dataclasses
 import json
 import subprocess
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from sandbox import SandboxError
 from sandbox.config import ConfigError
@@ -125,7 +125,7 @@ class Loop:
         return _one(self.f.br(*args))["id"]
 
     def brief(self, repo: str) -> str:
-        """The engineer's instructions. Acceptance checks are never quoted: behaviour only."""
+        """The engineer's instructions. Hidden acceptance cases (protected/hidden/) are behaviour only."""
         d = self.doc
         lines = [f"Feature {self.id}, repo {repo}.", "", "## Goal", d["goal"].strip(), "", "## Behaviour required"]
         lines += [f"- {c['id']}: {c['behaviour']}" for c in d["acceptance"] if c.get("repo") in (None, repo)]
@@ -137,6 +137,8 @@ class Loop:
         for x in mine:
             lines.append(f"- [{x['severity']}] {x['id']}: expected {x.get('expected', 'the behaviour above')}"
                          + (f"; observed {x['observed']}" if x.get("observed") else ""))
+            if x.get("check"):  # a visible acceptance case
+                lines.append(f"  Check: {self.f.dir / x['check']}\n  Output (tail):\n```\n{x.get('output', '')}\n```")
             script = self.f.dir / "protected" / "found" / str(x.get("script"))
             if x.get("script") and script.is_file():  # found by QA: the engineer may see it
                 lines.append(f"  Reproduction:\n```\n{script.read_text(errors='replace')[:3000]}\n```")
@@ -195,8 +197,11 @@ class Loop:
         cases = {c["id"]: c for c in self.doc["acceptance"]}
         findings = []
         for x in serious:
-            if x["id"] in cases:  # case output could give the check away
-                x = {k: x[k] for k in ("id", "severity", "repo")} | {"expected": cases[x["id"]]["behaviour"]}
+            if x["id"] in cases:
+                case, output = cases[x["id"]], x.get("observed", "")
+                x = {k: x[k] for k in ("id", "severity", "repo")} | {"expected": case["behaviour"]}
+                if PurePosixPath(case["check"]).parts[:2] != ("protected", "hidden"):  # else it gives the check away
+                    x |= {"check": case["check"], "output": output}
             side = self.f.dir / "protected" / "found" / f"{x['id']}.json"
             if side.is_file():  # carries the reproduction's file name, expected and observed
                 x = json.loads(side.read_text())
