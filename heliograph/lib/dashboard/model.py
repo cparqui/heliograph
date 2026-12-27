@@ -131,7 +131,10 @@ class Project:
         out = {}
         # `run-epic` records under epic-<id>/ are campaigns too (the driver uses that name as the campaign id)
         runs = self._try("fix runs", lambda: sorted(p.name for p in root.glob("epic-*") if p.is_dir()), [])
-        for cid in self._try("campaigns", lambda: store.list_ids(root), []) + runs:
+        # a campaign that lost its campaign.yaml is still listed and has a page (store.list_ids skips it)
+        lost = self._try("damaged campaigns", lambda: [p.name for p in root.glob("c-*") if not (p / "campaign.yaml").exists()
+                         and ((p / "state.json").exists() or (p / "decisions.jsonl").exists())], [])
+        for cid in sorted(self._try("campaigns", lambda: store.list_ids(root), []) + lost) + runs:
             run = cid in runs
             # a run has no campaign.yaml: its one epic is in the directory name
             camp = ({"items": [{"epic": cid[len("epic-"):]}]} if run else
