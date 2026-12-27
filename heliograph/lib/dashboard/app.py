@@ -34,14 +34,14 @@ SEP = "-._#"
 REFRESH_S = 10
 HTMX = Path(__file__).with_name("static") / "htmx.min.js"
 
-PAGE = Environment(autoescape=True).from_string("""<!doctype html><meta charset=utf-8><title>{{name}}</title>
-<meta name=viewport content="width=device-width,initial-scale=1">
-<meta name=htmx-config content='{"includeIndicatorStyles":false}'>
-<link rel=icon href="data:,"><link rel=stylesheet href=/style.css><script src=/htmx.min.js></script>
+PAGE = Environment(autoescape=True).from_string("""<!doctype html><meta charset="utf-8"><title>{{name}}</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="htmx-config" content='{"includeIndicatorStyles":false}'>
+<link rel="icon" href="data:,"><link rel="stylesheet" href="/style.css"><script src="/htmx.min.js"></script>
 <body>
-<nav><a href=/todo>Todo <b>{{waiting}}</b></a> <a href=/campaigns>Campaigns</a> <a href=/epics>Epics</a>
-<a href=/issues>Issues</a> <a href=/search>Search</a>
-<form action=/search><input name=q placeholder="id or title"></form> <small>{{usage}}</small></nav>
+<nav><a href="/todo">Todo <b>{{waiting}}</b></a> <a href="/campaigns">Campaigns</a> <a href="/epics">Epics</a>
+<a href="/issues">Issues</a> <a href="/search">Search</a>
+<form action="/search"><input name="q" placeholder="id or title"></form> <small>{{usage}}</small></nav>
 {% if dry %}<p class=banner>DRY RUN: nothing will be changed</p>{% endif %}
 {% for e in errors %}<p class=error>{{e}}</p>{% endfor %}
 <h1>{{title}}</h1>{% for head, rows in sections %}
@@ -164,7 +164,7 @@ def create_app(meta) -> FastAPI:
                 self.runs.setdefault(did, {"dispatch_id": did, "log files": "none", "mentioned in": where})
             self.urls = {}
             for kind, ids in (("agents", self.agents), ("dispatches", self.runs), ("campaigns", self.camps),
-                              ("beads", self.deleted), ("beads", self.issues)):
+                              ("i", self.deleted), ("i", self.issues)):
                 self.urls.update({i: f"/{kind}/{quote(i, safe='')}" for i in ids})
             self.longest = max(map(len, self.urls), default=0)
 
@@ -290,7 +290,7 @@ def create_app(meta) -> FastAPI:
                 if n and any(n in fold(str(s)) for s in (i, x.get("title", ""), x.get("description") or ""))]
         return v.page(f"Search: {q}", [("Results", hits)])
 
-    # /i/<id> is the design's name for the issue page, /beads/<id> the one links use
+    # /i/<id> is the issue page every link uses (the design's name); /beads/<id> is kept as an alias
     @app.get("/i/{iid}.json")
     @app.get("/beads/{iid}.json")
     def bead_json(iid: str):

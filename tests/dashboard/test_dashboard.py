@@ -37,7 +37,7 @@ def test_pages_links_readonly(proj):
                 "/campaigns/c-demo-1", "/agents/brave-otter", f"/dispatches/{ids['dispatch']}"):
         assert c.get(url).status_code == 200, url
     assert "Demo &lt;epic&gt;" in c.get("/epics").text
-    assert f'href="/beads/{ids["epic"]}"' in c.get("/campaigns/c-demo-1").text
+    assert f'href="/i/{ids["epic"]}"' in c.get("/campaigns/c-demo-1").text
     assert c.get("/beads/nope").status_code == 404
     assert c.post("/todo").status_code == 405
     assert files(root) == before
@@ -104,7 +104,7 @@ def br(root, *args):
 
 def test_a5_ids_after_escapes_and_in_nested_data_are_linked(fresh_proj):
     root, ids, c = fresh_proj
-    task, link = ids["task"], f'href="/beads/{ids["task"]}"'
+    task, link = ids["task"], f'href="/i/{ids["task"]}"'
     br(root, "comments", "add", task, "--actor", "w", "--message", f"first\\n{task} literal")
     camp = root / "campaigns" / "c-demo-1"
     with (camp / "campaign.yaml").open("a") as f:
@@ -135,8 +135,8 @@ def test_a3_a6_pulled_issues_show_up_without_writing_the_project(fresh_proj, tmp
     shutil.copy(other / ".beads" / "issues.jsonl", root / ".beads" / "issues.jsonl")   # what a pull does
     before = files(root / ".beads"), (root / ".beads" / "beads.db").read_bytes()
     assert any(t["ref"] == gate for t in c.get("/api/todo").json())
-    assert f'href="/beads/{epic}"' in c.get("/epics").text
-    assert f'href="/beads/{epic}"' in c.get("/search?q=pulled+epic").text
+    assert f'href="/i/{epic}"' in c.get("/epics").text
+    assert f'href="/i/{epic}"' in c.get("/search?q=pulled+epic").text
     assert (files(root / ".beads"), (root / ".beads" / "beads.db").read_bytes()) == before
 
 
@@ -167,7 +167,7 @@ def test_a5_dispatch_id_quoted_in_a_comment_is_linked(fresh_proj):
     br(root, "comments", "add", ids["task"], "--actor", "w", "--message", f"dispatch_id={did}.")
     assert f'href="/dispatches/{did}"' in c.get(f"/beads/{ids['task']}").text
     page = c.get(f"/dispatches/{did}")
-    assert page.status_code == 200 and f'href="/beads/{ids["task"]}"' in page.text
+    assert page.status_code == 200 and f'href="/i/{ids["task"]}"' in page.text
     assert c.get("/dispatches/2026-03-03T000000Z-0000").status_code == 404
 
 
@@ -190,7 +190,7 @@ def test_r03_campaign_counts_gates_under_its_epics_once(fresh_proj):
 def test_a6_search_matches_descriptions(fresh_proj):
     root, ids, c = fresh_proj
     br(root, "update", ids["task"], "--description", "mentions a zebrafish")
-    assert f'href="/beads/{ids["task"]}"' in c.get("/search?q=zebrafish").text
+    assert f'href="/i/{ids["task"]}"' in c.get("/search?q=zebrafish").text
 
 
 def test_a5_a6_run_epic_records_are_campaigns_with_pages(fresh_proj):
@@ -203,7 +203,7 @@ def test_a5_a6_run_epic_records_are_campaigns_with_pages(fresh_proj):
     assert f'href="/campaigns/{cid}"' in c.get(f"/beads/{ids['task']}").text
     page = c.get(f"/campaigns/{cid}")
     assert page.status_code == 200 and "ran in the foreground" in page.text
-    assert f'href="/beads/{ids["epic"]}"' in page.text
+    assert f'href="/i/{ids["epic"]}"' in page.text
 
 
 def test_a5_deleted_issue_ids_are_linked_and_have_a_page(fresh_proj):
@@ -211,9 +211,9 @@ def test_a5_deleted_issue_ids_are_linked_and_have_a_page(fresh_proj):
     gone = json.loads(br(root, "create", "Gone", "--json"))["id"]
     br(root, "delete", gone, "--force")
     br(root, "comments", "add", ids["task"], "--actor", "w", "--message", f"replaces {gone}")
-    assert f'href="/beads/{gone}"' in c.get(f"/beads/{ids['task']}").text
+    assert f'href="/i/{gone}"' in c.get(f"/beads/{ids['task']}").text
     assert c.get(f"/beads/{gone}").status_code == 200
-    assert f'href="/beads/{gone}"' not in c.get("/issues").text
+    assert f'href="/i/{gone}"' not in c.get("/issues").text
 
 
 def test_a5_identity_without_identity_md_is_linked(fresh_proj):
@@ -238,7 +238,7 @@ def test_a9_run_record_and_deleted_issue_links_all_answer(fresh_proj):
         new = set(re.findall(r'(?:href|src)="?(/[^" >]*)', r.text)) - seen
         seen |= new
         queue += new
-    assert {f"/beads/{gone}", f"/campaigns/epic-{ids['epic']}"} <= seen
+    assert {f"/i/{gone}", f"/campaigns/epic-{ids['epic']}"} <= seen
 
 
 def test_names_beyond_ascii_are_linked():
@@ -258,3 +258,17 @@ def test_damaged_campaign_is_listed_and_search_ignores_case(tmp_path):
     assert c.get("/campaigns/c-20200101-1").status_code == 200
     subprocess.run(["br", "create", "Straße check"], cwd=tmp_path, check=True, capture_output=True)
     assert "Straße check" in c.get("/search", params={"q": "STRASSE"}).text
+
+
+def test_a5_a6_a9_issue_links_use_i_and_top_bar_is_quoted(proj):
+    root, ids, c = proj
+    top = c.get("/").text
+    # A9: the browser check reads the top bar from quoted href attributes
+    for name, url in (("Todo", "/todo"), ("Campaigns", "/campaigns"), ("Epics", "/epics")):
+        assert re.search(rf'<a href="{url}">{name}', top)
+    # A6: every epic is reachable at its /i/ page
+    assert f'href="/i/{ids["epic"]}"' in c.get("/epics").text
+    # A5: ids link to /i/<id>, on the issue's own page and on a dispatch page
+    for url in (f"/i/{ids['task']}", f"/dispatches/{ids['dispatch']}", "/agents/brave-otter"):
+        text = c.get(url).text
+        assert f'href="/i/{ids["task"]}"' in text and 'href="/beads/' not in text
