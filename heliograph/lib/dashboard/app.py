@@ -11,6 +11,7 @@ import json
 import re
 import threading
 import time
+import unicodedata
 from bisect import bisect_right
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -26,7 +27,8 @@ from ops import dry_run
 
 from .model import Project, close_mirrors
 
-TOKEN = re.compile(r"[A-Za-z0-9._#-]+")
+# any letter, not only ASCII: identity names are multilingual, and a project prefix may hold "_"
+TOKEN = re.compile(r"[\w.#-]+")
 CHILD = re.compile(r"\.\d")
 SEP = "-._#"
 REFRESH_S = 10
@@ -60,6 +62,11 @@ def clean(text) -> str:
     return str(text).encode("utf-8", "replace").decode()
 
 
+def fold(text: str) -> str:
+    """For search: ignores case and how accented letters are encoded."""
+    return unicodedata.normalize("NFC", text.casefold())
+
+
 def find_ids(token: str, known, longest: int | None = None, escaped: bool = False) -> list[tuple[int, int]]:
     """Spans of known ids in a token, also inside names such as agent-<name> or <dispatch>-<worker>-<task>.
 
@@ -71,7 +78,12 @@ def find_ids(token: str, known, longest: int | None = None, escaped: bool = Fals
     starts = [0] + [i + 1 for i, c in enumerate(token) if c in SEP]
     if escaped and token[:1] in ("n", "r", "t"):
         starts.insert(1, 1)
-    ends = [i for i, c in enumerate(token) if c in SEP] + [len(token)]
+    ends = [i for i, c in enumerate(token) if c in SEP]
+    if not token.isascii():     # text written without spaces (e.g. Japanese) against an ASCII id
+        edges = [i for i in range(1, len(token)) if token[i].isascii() != token[i - 1].isascii()]
+        starts = sorted({*starts, *edges})
+        ends = sorted({*ends, *edges})
+    ends.append(len(token))
     out, last = [], 0
     for a in starts:
         if a < last or a >= len(token) or token[a] in SEP:
@@ -273,9 +285,9 @@ def create_app(meta) -> FastAPI:
 
     @app.get("/search")
     def search(q: str = ""):
-        v, n = View(), q.strip().lower()
+        v, n = View(), fold(q.strip())
         hits = [v.row(i) for i, x in v.issues.items()
-                if n and any(n in str(s).lower() for s in (i, x.get("title", ""), x.get("description") or ""))]
+                if n and any(n in fold(str(s)) for s in (i, x.get("title", ""), x.get("description") or ""))]
         return v.page(f"Search: {q}", [("Results", hits)])
 
     # /i/<id> is the design's name for the issue page, /beads/<id> the one links use

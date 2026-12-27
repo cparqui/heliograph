@@ -239,3 +239,22 @@ def test_a9_run_record_and_deleted_issue_links_all_answer(fresh_proj):
         seen |= new
         queue += new
     assert {f"/beads/{gone}", f"/campaigns/epic-{ids['epic']}"} <= seen
+
+
+def test_names_beyond_ascii_are_linked():
+    known = {"sérieux-loup", "my_proj-ab1", "pl-x"}
+    for text in ("sérieux-loup", "my_proj-ab1", "担当pl-x です", "担当pl-xです", "old_pl-x"):
+        spans = [s for t in text.split() for s in [t[a:b] for a, b in find_ids(t, known)]]
+        assert len(spans) == 1 and spans[0] in known, text
+
+
+def test_damaged_campaign_is_listed_and_search_ignores_case(tmp_path):
+    seed(tmp_path)
+    d = tmp_path / "campaigns" / "c-20200101-1"
+    d.mkdir(parents=True)
+    (d / "state.json").write_text("{}")
+    c = TestClient(create_app(tmp_path))
+    assert '<a href="/campaigns/c-20200101-1">' in c.get("/campaigns").text
+    assert c.get("/campaigns/c-20200101-1").status_code == 200
+    subprocess.run(["br", "create", "Straße check"], cwd=tmp_path, check=True, capture_output=True)
+    assert "Straße check" in c.get("/search", params={"q": "STRASSE"}).text
