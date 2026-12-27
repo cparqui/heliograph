@@ -15,6 +15,7 @@ from typing import Any, Callable
 from campaign import outcome
 from campaign import guide, store as cstore
 from campaign import config as cconfig
+from ops import campaigns as opcamp, gates as opgates, parks as opparks
 from . import describe, view
 from .base import Action, Channel, Reply, clip
 
@@ -62,9 +63,7 @@ def default_run(project: Path) -> Callable[[list[str]], str]:
     return run
 
 
-def gate_hash(g: dict) -> str:
-    s = "\n".join(str(g.get(k) or "") for k in ("id", "title", "description", "updated_at"))
-    return hashlib.sha256(s.encode()).hexdigest()[:8]
+gate_hash = opgates.gate_hash
 
 
 gate_initiatives = guide.gate_initiatives
@@ -296,7 +295,7 @@ class Bridge:
             self.ch.ack(r, "not a campaign gate")
             self.ch.send("not a campaign gate", ref=r.ref)
             return
-        if not g or g.get("status") != "open" or gate_hash(g) != h:
+        if opgates.is_stale(g, h):
             return self._stale(r)
         self.ch.ack(r, "sending")
         self._send_view(g, r.ref)
@@ -334,7 +333,7 @@ class Bridge:
             self.ch.ack(r, "not a campaign gate")
             self.ch.send("not a campaign gate", ref=r.ref)
             return
-        if not g or g.get("status") != "open" or gate_hash(g) != h:
+        if opgates.is_stale(g, h):
             return self._stale(r)
         it = self._gate_item(g)
         ex = it.extra
@@ -366,7 +365,7 @@ class Bridge:
             self.ch.edit(r.ref, text + f"\n\nPR #{ex['pr']} is merged. Next: git -C {ex['local_repo']} pull --ff-only, then press Approve.", acts)
             return
         try:
-            self.br("close", gid, "--reason", "approved: via telegram", json=False)
+            opgates.close(self.br, gid, "approved: via telegram")
         except Exception:  # noqa: BLE001
             if not outcome.open_blockers(self.br, g):
                 raise          # not a refusal we can explain: reported as any br failure
@@ -429,25 +428,14 @@ class Bridge:
         return out
 
     def _item_hash(self, root: Path, ref: str, verb: str) -> str | None:
-        if verb in ("t", "R", "D", "W", "K"):
-            sig = guide.park_sig(root, ref)
-        elif (root / ref).is_dir() and (root / ref / "campaign.yaml").exists():
-            sig = guide.camp_sig(root / ref, verb)
-        else:
-            sig = None
-        return hashlib.sha256(f"{ref}|{verb}|{sig}".encode()).hexdigest()[:8] if sig else None
+        return opcamp.item_hash(root, ref, verb)
 
     def _cfg_retry_parked(self) -> bool:
         from campaign import config
         return bool(config.load(self.meta).get("retry_parked"))
 
     def _default_launch(self, cid: str) -> None:
-        cdir = self._root() / cid
-        env = {**os.environ, "HELIOGRAPH_META_REPO": str(self.meta),
-               "PYTHONPATH": str(Path(__file__).resolve().parents[1]) + os.pathsep + os.environ.get("PYTHONPATH", "")}
-        with open(cdir / "run.log", "a") as lf:
-            subprocess.Popen([sys.executable, "-m", "campaign", "run", cid], cwd=self.meta, env=env, stdout=lf, stderr=lf,
-                             stdin=subprocess.DEVNULL, start_new_session=True)
+        opcamp.launch(self.meta, self._root() / cid, cid)
 
     def _item_action(self, r: Reply, ref: str, verb: str, h: str) -> None:
         root = self._root()
@@ -464,7 +452,7 @@ class Bridge:
             for chunk in view.split_text(self._draft_words(ref)):
                 self.ch.send(chunk, ref=r.ref)
         elif verb == "A":
-            self.run(["campaign", "approve", ref, "--by", self.owner])
+            opcamp.approve(self.run, ref, self.owner)
             self.ch.ack(r, "approved")
             self._edit_with(r, f"Approved {ref}. Next: start it.", ref, "S")
         elif verb == "S":
@@ -475,11 +463,11 @@ class Bridge:
             self.ch.ack(r, "status")
             self.ch.send(self._status(ref), ref=r.ref)
         elif verb == "p":
-            (root / ref / "PAUSE").write_text("paused via telegram\n")
+            opcamp.pause(root / ref, "paused via telegram\n")
             self.ch.ack(r, "paused")
             self._edit_with(r, f"Paused {ref}. It stops between steps. Next: press Resume when ready.", ref, "u")
         elif verb == "u":
-            self.run(["campaign", "resume", ref])
+            opcamp.resume(self.run, ref)
             self.ch.ack(r, "resumed")
             self._edit_with(r, f"Resumed {ref}. The next tick continues it (or: campaign run {ref}).", ref, "s", "p")
         elif verb == "t":
@@ -502,14 +490,7 @@ class Bridge:
 
     def _stopped(self, ref: str) -> tuple[str, str, str] | None:
         """(epic, task, kind) of a stopped campaign item, from the campaign's state."""
-        found = guide.resolve_ref(self._root(), ref)
-        if found:
-            cdir, rec = self._root() / found[0], found[1]
-            if rec.get("status") in ("parked", "failed"):
-                it = next((i for i in cstore.load_campaign(cdir)["items"] if cstore.nid(i) == ref), None)
-                task = next((a[5:] for a in rec.get("artifacts") or [] if a.startswith("task:")), "")
-                return (it["epic"] if it else ref), task, rec.get("kind") or "other"
-        return None
+        return opparks.stopped(self._root(), ref)
 
     def _park_action(self, r: Reply, ref: str, verb: str) -> None:
         """Retry / Drop / Answer on a stopped item: the running campaign sees the owner's marker and resumes it."""
@@ -519,7 +500,7 @@ class Bridge:
         epic, task, kind = found
         if verb in "RD":
             word = "retry" if verb == "R" else "drop"
-            self.br("comments", "add", epic, "--actor", self.owner, "--message", word, json=False)
+            opparks.mark(self.br, epic, self.owner, word)
             self.ch.ack(r, word)
             self.ch.edit(r.ref, f"{self._epic_name(epic)}: {word} recorded. The campaign picks it up within a minute.")
             self._wake(ref=ref)
@@ -536,15 +517,14 @@ class Bridge:
     def _answer(self, r: Reply, p: dict, text: str) -> None:
         self.state["prompts"].pop(r.ref, None)
         task = p["answer"]
-        self.br("comments", "add", task, "--actor", self.owner, "--message", text, json=False)
+        opgates.comment(self.br, task, self.owner, text)
         self._wake(ref=p["item"])
         run = self.run
         if run is None:
             self.ch.send("Answer posted; no runner configured to re-dispatch the worker.", ref=r.ref)
             return
-        script = Path(__file__).resolve().parents[2] / "skills" / "dispatch" / "dispatch.sh"
         try:
-            run(["bash", str(script), "--action", "revise", task])
+            opparks.redispatch(run, task)
             self.ch.send("Answer posted and the worker started again. The campaign resumes this item.", ref=r.ref)
         except Exception as e:  # noqa: BLE001
             self.ch.send(f"Answer posted, but starting the worker again failed: {str(e)[:200]}. The campaign still resumes this item.", ref=r.ref)
@@ -659,9 +639,9 @@ class Bridge:
                 self.ch.send("This gate changed, see the new message. Nothing was recorded.", ref=r.ref)
                 return
             try:
-                self.br("close", p["gate"], "--reason", f"revise: {t}", json=False)
+                opgates.close(self.br, p["gate"], f"revise: {t}")
             except Exception:  # noqa: BLE001 - blocked gates cannot be closed: a revise: comment is read too
-                self.br("comments", "add", p["gate"], "--actor", self.owner, "--message", f"revise: {t}", json=False)
+                opgates.comment(self.br, p["gate"], self.owner, f"revise: {t}")
             del self.state["prompts"][r.ref]
             self.state["gates"].pop(p["gate"], None)
             self._wake(p["gate"])
@@ -669,7 +649,7 @@ class Bridge:
             return
         tid = self.state["refs"].get(r.ref or "")
         if tid:
-            self.br("comments", "add", tid, "--actor", self.actor, "--message", f"[via telegram] {t}", json=False)
+            opgates.comment(self.br, tid, self.actor, f"[via telegram] {t}")
             self.ch.send(f"Comment added to {self._epic_name(tid)}.", ref=r.ref)
             return
         self.ch.send("Reply to a gate message to comment on it, or /help.")
@@ -753,7 +733,7 @@ class Bridge:
             return "usage: /pause <campaign-id>"
         if not self.campaigns_dir or not (self.campaigns_dir / cid).is_dir():
             return f"no such campaign: {cid}"
-        (self.campaigns_dir / cid / "PAUSE").write_text("paused via telegram\n")
+        opcamp.pause(self.campaigns_dir / cid, "paused via telegram\n")
         return f"Paused {cid}."
 
     def step(self) -> int:
