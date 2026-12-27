@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 from campaign import config, guide, store
+from ledger import default_dir
 
 
 def make_br(meta: Path):
@@ -57,8 +58,13 @@ class Project:
         root = self.campaigns_root()
         out = {}
         for cid in self._try("campaigns", lambda: store.list_ids(root), []):
-            out[cid] = {"campaign": self._try(f"{cid}/campaign", lambda: store.load_campaign(root / cid), {}) or {},
-                        "state": self._try(f"{cid}/state", lambda: store.load_state(root / cid), {}) or {}}
+            camp = self._try(f"{cid}/campaign", lambda: store.load_campaign(root / cid), {})
+            state = self._try(f"{cid}/state", lambda: store.load_state(root / cid), {})
+            log = root / cid / "decisions.jsonl"
+            out[cid] = {"campaign": camp if isinstance(camp, dict) else {}, "state": state if isinstance(state, dict) else {},
+                        # last 50 lines only, so a long campaign stays readable (minor choice)
+                        "decisions": self._try(f"{cid}/decisions", lambda: log.read_text(errors="replace").splitlines()[-50:]
+                                               if log.exists() else [], [])}
         return out
 
     def identities(self) -> dict[str, str]:
@@ -85,7 +91,29 @@ class Project:
                                  guide.scope_initiatives(self.meta, cfg), cfg["retry_parked"])
             return [{**i.to_dict(), "section": sec} for sec, its in
                     (("needs", t.needs), ("stopped", t.stopped), ("earlier", t.old)) for i in its]
-        return self._try("todo", load, [])
+        return self._try("todo", load, []) + self.waiting()
+
+    def waiting(self) -> list[dict]:
+        """Workers stopped out of budget: run_worker.sh leaves <log>.result.waiting until the owner deletes it."""
+        out = []
+        for f in sorted((self.meta / ".claude" / "dispatch-logs").glob("*.waiting")):
+            did = "-".join(f.name.split("-")[:4])
+            out.append({"section": "needs", "kind": "waiting", "ref": did, "title": f"worker out of budget: {f.name}",
+                        "unblocks": 0, "steps": [f"delete .claude/dispatch-logs/{f.name} to let it run again"]})
+        return out
+
+    def usage(self) -> str:
+        """One line from the shared ledger, read without its lock so nothing is created or rewritten."""
+        def load():
+            d = default_dir()
+            if not d or not (d / "ledger.json").exists():
+                return "usage: no reading"
+            led = json.loads((d / "ledger.json").read_text())
+            r = led.get("reading") or {}
+            busy = f", busy until {led['busy_until']}" if led.get("busy_until") else ""
+            return (f"5h {(r.get('five_hour') or 0):.0%}, week {(r.get('seven_day') or 0):.0%}, "
+                    f"live leases {len(led.get('leases') or {})}{busy}")
+        return self._try("usage ledger", load, "usage: unreadable")
 
     def snapshot(self) -> dict:
         s = {"issues": self.issues(), "campaigns": self.campaigns(), "identities": sorted(self.identities()),

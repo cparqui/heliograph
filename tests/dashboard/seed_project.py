@@ -11,8 +11,8 @@ def seed(root: Path) -> dict:
     def run(*a):
         return subprocess.run(a, cwd=root, check=True, capture_output=True, text=True).stdout
 
-    def make(title, *a):
-        return json.loads(run("br", "create", title, "--labels", "initiative:demo", "--json", *a))["id"]
+    def make(title, *a, labels="initiative:demo"):
+        return json.loads(run("br", "create", title, "--labels", labels, "--json", *a))["id"]
 
     def write(rel, text):
         f = root / rel
@@ -23,7 +23,8 @@ def seed(root: Path) -> dict:
     run("br", "init", "--prefix", "pl")
     epic = make("Demo <epic>", "--type", "epic")
     task = make("Demo task", "--parent", epic)
-    gate = make("Approve the demo", "--type", "gate", "--assignee", "owner")
+    gate = make("Approve the demo", "--type", "gate", "--assignee", "owner", "--parent", epic,
+                labels="initiative:demo,gate:plan")
     write(".heliograph/campaign.yaml", "continuation:\n  gate_assignee: owner\n")
     write("campaigns/c-demo-1/campaign.yaml", f"id: c-demo-1\nitems:\n- id: {epic}\n  epic: {epic}\n")
     write(".claude/agents/brave-otter/identity.md", "# brave-otter\n")

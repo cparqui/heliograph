@@ -1,12 +1,16 @@
-"""GET-only web app. No htmx: D1 has no dynamic behaviour, so nothing is vendored (minor choice)."""
+"""GET-only web app. htmx is vendored (static/htmx.min.js, 2.0.4) and only boosts navigation in D1.
+
+Minor choices: no initiative filter yet (not in the D1 list of the design); pages are rebuilt per request, no cache.
+"""
 from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import FastAPI
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, Response
 from jinja2 import Environment
 from markupsafe import Markup, escape
 
@@ -14,18 +18,53 @@ from ops import dry_run
 
 from .model import Project
 
-TOKEN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._#-]*[A-Za-z0-9])?")
+TOKEN = re.compile(r"[A-Za-z0-9._#-]+")
+SEP = "-._#"
+HTMX = Path(__file__).with_name("static") / "htmx.min.js"
 
-PAGE = Environment(autoescape=True).from_string("""<!doctype html><meta charset=utf-8><title>{{title}}</title>
-<link rel=icon href="data:,"><link rel=stylesheet href=/style.css>
-<nav><a href=/todo>Todo</a> <a href=/campaigns>Campaigns</a> <a href=/epics>Epics</a> <a href=/issues>Issues</a>
-<form action=/search><input name=q placeholder="id or title"></form></nav>
+PAGE = Environment(autoescape=True).from_string("""<!doctype html><meta charset=utf-8><title>{{name}}</title>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<meta name=htmx-config content='{"includeIndicatorStyles":false,"historyCacheSize":0}'>
+<link rel=icon href="data:,"><link rel=stylesheet href=/style.css><script src=/htmx.min.js></script>
+<body hx-boost=true>
+<nav><a href=/todo>Todo <b>{{waiting}}</b></a> <a href=/campaigns>Campaigns</a> <a href=/epics>Epics</a>
+<a href=/issues>Issues</a> <a href=/search>Search</a>
+<form action=/search><input name=q placeholder="id or title"></form> <small>{{usage}}</small></nav>
 {% if dry %}<p class=banner>DRY RUN: nothing will be changed</p>{% endif %}
 {% for e in errors %}<p class=error>{{e}}</p>{% endfor %}
-<h1>{{title}}</h1>{% for head, rows in sections %}<h2>{{head}}</h2><ul>{% for r in rows %}<li>{{r}}</li>{% else %}<li>none</li>{% endfor %}</ul>{% endfor %}""")
+<h1>{{title}}</h1>{% for head, rows in sections %}
+{% if head == "Earlier" %}<details><summary>Earlier</summary>{% else %}<h2>{{head}}</h2>{% endif %}
+<ul>{% for r in rows %}<li>{{r}}</li>{% else %}<li>none</li>{% endfor %}</ul>
+{% if head == "Earlier" %}</details>{% endif %}{% endfor %}""")
 
 CSS = ("body{font:15px sans-serif;max-width:60em;margin:auto;padding:1em}nav form{display:inline}"
        "li{white-space:pre-wrap;overflow-wrap:anywhere}.banner{background:#fd6;padding:.5em}.error{color:#b00}")
+
+
+def as_json(data, status=200) -> Response:
+    # ascii output: lone surrogates in a project file cannot break the response
+    return Response(json.dumps(data, default=str), status, media_type="application/json")
+
+
+def clean(text) -> str:
+    return str(text).encode("utf-8", "replace").decode()
+
+
+def find_ids(token: str, known) -> list[tuple[int, int]]:
+    """Spans of known ids in a token, also inside names such as agent-<name> or <dispatch>-<worker>-<task>."""
+    starts = [0] + [i + 1 for i, c in enumerate(token) if c in SEP]
+    ends = [i for i, c in enumerate(token) if c in SEP] + [len(token)]
+    out, last = [], 0
+    for a in starts:
+        if a < last:
+            continue
+        for b in reversed([e for e in ends if a < e <= a + 100]):
+            # "pl-x.2" is a different (child) issue than "pl-x"
+            if token[a:b] in known and not re.match(r"\.\d", token[b:]):
+                out.append((a, b))
+                last = b
+                break
+    return out
 
 
 def create_app(meta) -> FastAPI:
@@ -44,51 +83,82 @@ def create_app(meta) -> FastAPI:
                 self.urls.update({i: f"/{kind}/{quote(i, safe='')}" for i in ids})
 
         def link(self, text) -> Markup:
-            text, out, last = str(text), [], 0
+            text, out, last = clean(text), [], 0
             for m in TOKEN.finditer(text):
-                tok = m.group()
-                key = tok if tok in self.urls else tok.split("#")[0].removeprefix("task-")
-                if key in self.urls:
-                    out += [escape(text[last:m.start()]), Markup('<a href="{}">{}</a>').format(self.urls[key], tok)]
-                    last = m.end()
+                for a, b in find_ids(m.group(), self.urls):
+                    a, b = a + m.start(), b + m.start()
+                    out += [escape(text[last:a]), Markup('<a href="{}">{}</a>').format(self.urls[text[a:b]], text[a:b])]
+                    last = b
             return Markup("").join(out + [escape(text[last:])])
 
         def row(self, i: str) -> str:
             it = self.issues.get(i, {})
             return f"{i} [{it.get('status', '?')}] {it.get('title', '')}"
 
-        def page(self, title, sections, status=200):
-            html = PAGE.render(title=self.link(title), dry=dry_run(), errors=[self.link(e) for e in self.p.errors],
-                               sections=[(h, [self.link(r) for r in rows]) for h, rows in sections])
+        def page(self, title, sections, status=200, todo=None):
+            todo = self.p.todo() if todo is None else todo
+            html = PAGE.render(title=self.link(title), name=clean(title), dry=dry_run(), usage=self.p.usage(),
+                               waiting=sum(t["section"] != "earlier" for t in todo),
+                               sections=[(h, [self.link(r) for r in rows]) for h, rows in sections],
+                               errors=[self.link(e) for e in dict.fromkeys(self.p.errors)])
             return HTMLResponse(html, status, headers={"Content-Security-Policy": "default-src 'self'; img-src data:"})
 
         def missing(self, what):
             return self.page("Not found", [("", [f"no such {what}"])], 404)
 
+        def card(self, t: dict) -> str:
+            desc = str(self.issues.get(t["ref"], {}).get("description") or "").strip().split("\n")[0]
+            lines = [f"{t['ref']} [{t['kind']}] {t['title']} (unblocks {t.get('unblocks') or 0})", desc,
+                     *map(str, t.get("steps") or [])]
+            return "\n".join(x for x in lines if x)
+
+        def camp_row(self, cid: str, todo: list) -> str:
+            d = self.camps[cid]
+            items = [i for i in d["campaign"].get("items") or [] if isinstance(i, dict)]
+            epics = [str(i.get("epic")) for i in items]
+            done = sum(self.issues.get(e, {}).get("status") == "closed" for e in epics)
+            waiting = sum(t["ref"] == cid or t["ref"] in epics for t in todo)
+            return (f"{cid} [{d['state'].get('status', 'draft')}] epics {done}/{len(epics)} done, "
+                    f"waiting on you: {waiting}")
+
+    def value(v) -> str:
+        try:
+            return v if isinstance(v, str) else json.dumps(v, default=str)
+        except (TypeError, ValueError):
+            return repr(v)
+
     def fields(d: dict) -> list[str]:
-        return [f"{k}: {v if isinstance(v, str) else json.dumps(v, default=str)}" for k, v in d.items()]
+        return [f"{k}: {value(v)}" for k, v in d.items()]
 
     @app.get("/style.css")
     def style():
         return Response(CSS, media_type="text/css")
 
+    @app.get("/htmx.min.js")
+    def htmx():
+        return Response(HTMX.read_bytes(), media_type="text/javascript")
+
     @app.get("/api/todo")
     def api_todo():
-        return JSONResponse(Project(meta).todo())
+        return as_json(Project(meta).todo())
+
+    @app.get("/api/snapshot")
+    def api_snapshot():
+        return as_json(Project(meta).snapshot())
 
     @app.get("/")
     @app.get("/todo")
     def todo():
         v = View()
         items = v.p.todo()
-        return v.page("Todo", [(name, [f"{t['ref']} ({t['kind']}) {t['title']}\n" + "\n".join(t.get("steps") or [])
-                                       for t in items if t["section"] == key])
-                               for key, name in (("needs", "Needs you"), ("stopped", "Stopped"), ("earlier", "Earlier"))])
+        return v.page("Todo", [(name, [v.card(t) for t in items if t["section"] == key]) for key, name in
+                               (("needs", "Needs you now"), ("stopped", "Stopped"), ("earlier", "Earlier"))], todo=items)
 
     @app.get("/campaigns")
     def campaigns():
         v = View()
-        return v.page("Campaigns", [("All", [f"{c} [{d['state'].get('status', 'draft')}]" for c, d in v.camps.items()])])
+        t = v.p.todo()
+        return v.page("Campaigns", [("All", [v.camp_row(c, t) for c in v.camps])], todo=t)
 
     @app.get("/campaigns/{cid}")
     def campaign(cid: str):
@@ -96,7 +166,9 @@ def create_app(meta) -> FastAPI:
         d = v.camps.get(cid)
         if d is None:
             return v.missing("campaign")
-        return v.page(cid, [("Campaign", fields(d["campaign"])), ("State", fields(d["state"]))])
+        epics = [v.row(str(i.get("epic"))) for i in d["campaign"].get("items") or [] if isinstance(i, dict)]
+        return v.page(cid, [("Epics", epics), ("Campaign", fields(d["campaign"])), ("State", fields(d["state"])),
+                            ("Decisions", d["decisions"])])
 
     @app.get("/epics")
     def epics():
@@ -114,27 +186,39 @@ def create_app(meta) -> FastAPI:
         hits = [v.row(i) for i, x in v.issues.items() if n and (n in i.lower() or n in str(x.get("title", "")).lower())]
         return v.page(f"Search: {q}", [("Results", hits)])
 
+    # /i/<id> is the design's name for the issue page, /beads/<id> the one links use
+    @app.get("/i/{iid}.json")
     @app.get("/beads/{iid}.json")
     def bead_json(iid: str):
         p = Project(meta)
         d = p.issue(iid) if iid in p.issues() else None
-        return JSONResponse(d) if d else JSONResponse({"error": "not found"}, 404)
+        return as_json(d) if d else as_json({"error": "not found"}, 404)
 
+    @app.get("/i/{iid}")
     @app.get("/beads/{iid}")
     def bead(iid: str):
         v = View()
         if iid not in v.issues:
             return v.missing("issue")
-        d = v.p.issue(iid) or v.issues[iid]
+        d = dict(v.p.issue(iid) or v.issues[iid])
+        comments = d.pop("comments", None) or []
+        deps = [("Blocked by / parent", d.pop("dependencies", None)), ("Blocks / children", d.pop("dependents", None))]
         kids = [v.row(i) for i in v.issues if i.startswith(iid + ".")]
-        return v.page(iid, [("Issue", fields(d)), ("Children", kids)])
+        links = [(h, [f"{x.get('id')} ({x.get('dependency_type')}) {x.get('title', '')}" if isinstance(x, dict) else str(x)
+                      for x in rows or []]) for h, rows in deps]
+        refs = [c for c, x in v.camps.items() if iid in value(x["campaign"])]
+        runs = [f"{k} {x.get('worker', '')} {x.get('action', '')}" for k, x in v.runs.items() if x.get("task_id") == iid]
+        said = [f"{c.get('author')} {c.get('created_at')}\n{c.get('text')}" for c in comments if isinstance(c, dict)]
+        return v.page(iid, [("Issue", fields(d)), *links, ("Children", kids), ("Comments", said),
+                            ("Campaigns", refs), ("Dispatches", runs)])
 
     @app.get("/agents/{name}")
     def agent(name: str):
         v = View()
         if name not in v.agents:
             return v.missing("identity")
-        return v.page(name, [("Identity", [v.agents[name]])])
+        runs = [f"{k} {x.get('task_id', '')} {x.get('action', '')}" for k, x in v.runs.items() if x.get("worker") == name]
+        return v.page(name, [("Identity", [v.agents[name]]), ("Dispatches", runs)])
 
     @app.get("/dispatches/{did}")
     def dispatch(did: str):

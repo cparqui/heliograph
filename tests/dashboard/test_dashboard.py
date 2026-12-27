@@ -13,7 +13,7 @@ sys.path[:0] = [str(LIB), str(HERE)]
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from dashboard.app import create_app  # noqa: E402
+from dashboard.app import create_app, find_ids  # noqa: E402
 from seed_project import seed  # noqa: E402
 
 
@@ -56,3 +56,22 @@ def test_broken_files_and_dry_banner(proj, monkeypatch):
     monkeypatch.setenv("HELIOGRAPH_DRY_RUN", "1")
     r = c.get("/campaigns")
     assert r.status_code == 200 and "DRY RUN" in r.text
+
+
+def test_link_resolver_and_extra_pages(proj):
+    root, ids, c = proj
+    known = {"brave-otter", "pl-a", ids["dispatch"]}
+    tok = f"{ids['dispatch']}-brave-otter-pl-a.meta.json"
+    assert [tok[a:b] for a, b in find_ids(tok, known)] == [ids["dispatch"], "brave-otter", "pl-a"]
+    assert find_ids("pl-a.3", known) == []   # an unknown child is not its parent
+    assert c.get("/api/snapshot").status_code == 200
+    assert c.get("/htmx.min.js").status_code == 200
+    assert c.get(f"/i/{ids['epic']}").status_code == 200
+    mark = root / ".claude" / "dispatch-logs" / f"{ids['dispatch']}-brave-otter-{ids['task']}.result.waiting"
+    mark.write_text("")
+    try:
+        item = c.get("/api/todo").json()[-1]
+        assert (item["kind"], item["ref"]) == ("waiting", ids["dispatch"])
+        assert f'href="/dispatches/{ids["dispatch"]}"' in c.get("/todo").text
+    finally:
+        mark.unlink()
