@@ -246,7 +246,7 @@ def test_cli_subprocess_entrypoint(lab, tools, monkeypatch):
 
 # --- budget wait logic ---------------------------------------------------------------------------------------
 
-U = {"five_hour_ceiling": 0.6, "five_hour_ceiling_at_reset": 0.9}
+U = {"five_hour_ceiling": 0.6, "five_hour_ceiling_at_reset": 0.9, "five_hour_ramp_start": 0.0}
 
 
 def test_ceiling_rises_linearly():
