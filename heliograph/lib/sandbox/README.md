@@ -24,6 +24,11 @@ From Python: `with Sandbox(repo, commit=...) as sb: sb.deploy(); sb.test()`.
 - `limits.minutes` bounds `up` as a whole. A sandbox you start with `up` then stays until `down`; one used through
   `Sandbox` also ends itself after that time.
 
+- `gpus: all` (or a number) gives the container that runs your commands NVIDIA GPUs (`docker run --gpus`); the
+  image build and helper containers get none. Off by default, and `gpus: 0` turns it off in a profile that extends
+  one with GPUs. The host needs the NVIDIA Container Toolkit; `up` fails if Docker cannot provide the GPUs. An image
+  that sets `NVIDIA_VISIBLE_DEVICES` still gets none without this key, unless the host's default Docker runtime is
+  `nvidia`. GPUs are shared with the host and other sandboxes; `limits` does not cover GPU memory or time.
 - `data` entries are mounted read-only (`mode: ro`) or copied in (`mode: copy`); secrets are refused.
 - `data` and `env_files` sources are read on the host as you and streamed in, so mode 600 files that container root
   cannot read (NFS root squash) work. Host permissions are never changed; ownership, ACLs and xattrs are not carried

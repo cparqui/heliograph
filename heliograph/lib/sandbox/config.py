@@ -16,7 +16,8 @@ CONFIG_PATH = ".heliograph/sandbox.yaml"
 DEFAULT_REF = "refs/heads/main"  # fully qualified: a tag called "main" must not win
 BACKENDS = ("container", "vm")
 COMMANDS = ("build", "up", "ready", "seed", "test", "down", "logs")
-PROFILE_KEYS = {"extends", "backend", "image", "network", "limits", "env", "env_files", "ports", "data", *COMMANDS}
+PROFILE_KEYS = {"extends", "backend", "image", "network", "limits", "env", "env_files", "ports", "data", "gpus",
+                *COMMANDS}
 LIMIT_DEFAULTS = {"cpus": 4, "memory": "8G", "disk": None, "minutes": 30}
 _SIZE = re.compile(r"^[1-9]\d*[kKmMgG]$")
 _ENV_KEY = re.compile(r"^[A-Za-z_]\w*$")
@@ -39,6 +40,7 @@ class Profile:
     commands: dict = field(default_factory=dict)  # step -> argv
     ports: tuple[tuple[int, int], ...] = ()  # (host, sandbox), on 127.0.0.1 only
     data: tuple[dict, ...] = ()  # {from, to, mode: copy|ro}
+    gpus: str = ""  # `docker run --gpus` value ("all" or a count); "" means no GPU
 
 
 def _mapping(value, where: str, keys: set | None = None) -> dict:
@@ -102,6 +104,14 @@ def _data(value, where: str) -> tuple:
     return tuple(out)
 
 
+def _gpus(value, where: str) -> str:
+    if value == "all":
+        return value
+    if type(value) is int and value >= 0:  # not bool: `gpus: yes` must not mean one GPU
+        return str(value) if value else ""
+    raise ConfigError(f"{where} must be 'all' or a number of GPUs (0 for none)")
+
+
 def _profile(name: str, raw: dict) -> Profile:
     backend = raw.get("backend", "container")
     if backend not in BACKENDS:
@@ -129,7 +139,8 @@ def _profile(name: str, raw: dict) -> Profile:
             raise ConfigError(f"{name}.env_files: {f!r} must be a path inside the repo, without commas")
     ports = _ports(raw.get("ports", []), f"{name}.ports")
     data = _data(raw.get("data", []), f"{name}.data")
-    return Profile(ports=ports, data=data, name=name, backend=backend, image=image,
+    gpus = _gpus(raw.get("gpus", 0), f"{name}.gpus")
+    return Profile(ports=ports, data=data, gpus=gpus, name=name, backend=backend, image=image,
                    allow=tuple(_strings(network.get("allow", []), f"{name}.network.allow")),
                    limits=limits, env={k: str(v) for k, v in env.items()}, env_files=tuple(env_files),
                    commands={s: _strings(raw[s], f"{name}.{s}") for s in COMMANDS if s in raw})
