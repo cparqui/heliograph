@@ -7,6 +7,9 @@ still moving).
 
 ## [Unreleased]
 
+- dashboard: a local read-only web view of campaigns, epics, issues and what is waiting on the owner
+  (`python3 -m dashboard --project . serve [--dry-run]`, see `heliograph/lib/dashboard/README.md`).
+- ops: the Telegram bot's owner actions moved to `lib/ops/`, shared with the dashboard, with a dry-run switch.
 - campaign: feature epics now build, test and fix in rounds, with stop rules, final integration and one
   `gate:build-to-deploy`; `python3 -m sandbox up|down <feature-id>` starts and removes the result.
 - qa: new `qa` role and one QA round, `python3 -m campaign.qa round <feature-id>`, against an approved charter.

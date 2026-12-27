@@ -75,3 +75,15 @@ def test_link_resolver_and_extra_pages(proj):
         assert f'href="/dispatches/{ids["dispatch"]}"' in c.get("/todo").text
     finally:
         mark.unlink()
+
+
+def test_bad_items_do_not_take_pages_down(proj):
+    root, _, c = proj
+    f = root / "campaigns" / "c-demo-1" / "campaign.yaml"
+    old = f.read_text()
+    f.write_text("items: 5\n")
+    try:
+        assert c.get("/campaigns").status_code == 200
+        assert c.get("/campaigns/c-demo-1").status_code == 200
+    finally:
+        f.write_text(old)

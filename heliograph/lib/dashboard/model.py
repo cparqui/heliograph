@@ -60,6 +60,9 @@ class Project:
         for cid in self._try("campaigns", lambda: store.list_ids(root), []):
             camp = self._try(f"{cid}/campaign", lambda: store.load_campaign(root / cid), {})
             state = self._try(f"{cid}/state", lambda: store.load_state(root / cid), {})
+            if isinstance(camp, dict) and not isinstance(camp.get("items", []), list):
+                self.errors.append(f"{cid}/campaign: items is not a list")
+                camp = {**camp, "items": []}
             log = root / cid / "decisions.jsonl"
             out[cid] = {"campaign": camp if isinstance(camp, dict) else {}, "state": state if isinstance(state, dict) else {},
                         # last 50 lines only, so a long campaign stays readable (minor choice)

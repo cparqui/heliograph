@@ -104,6 +104,9 @@ def create_app(meta) -> FastAPI:
             self.camps = self.p.campaigns()
             self.agents = self.p.identities()
             self.runs = self.p.dispatches()
+            for d in self.runs.values():     # a worker named by a dispatch has a page even without identity.md
+                if isinstance(d.get("worker"), str) and d["worker"]:
+                    self.agents.setdefault(d["worker"], "no identity.md")
             self.urls = {}
             for kind, ids in (("agents", self.agents), ("dispatches", self.runs), ("campaigns", self.camps), ("beads", self.issues)):
                 self.urls.update({i: f"/{kind}/{quote(i, safe='')}" for i in ids})
