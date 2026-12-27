@@ -148,7 +148,13 @@ class Sandbox:
         argv = self.profile.commands.get(step)
         if not argv:
             return None
-        p = self.run(argv)
+        if step == "build":
+            self.backend.phase(self.instance, self.profile, building=True)
+        try:
+            p = self.run(argv)
+        finally:
+            if step == "build":
+                self.backend.phase(self.instance, self.profile, building=False)
         if p.returncode != 0:
             raise SandboxError(f"{step} failed ({p.returncode}):\n{(p.stdout + p.stderr)[-4000:]}")
         return p

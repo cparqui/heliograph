@@ -41,10 +41,35 @@ From Python: `with Sandbox(repo, commit=...) as sb: sb.deploy(); sb.test()`.
 - `image: heliograph/browser` is built from `images/browser` (Playwright, Chromium, PyYAML,
   FastAPI, uvicorn, Jinja2, httpx and pytest; a large download).
 
+## Network
+
+Default deny. With nothing listed there is no network at all.
+
+```yaml
+network:
+  docker: [myapp-db]            # existing Docker bridge networks to join
+  hosts: [host.local:11434]     # reachable except during build (up, ready, seed, test, down)
+  build_hosts: [pypi.org:443, files.pythonhosted.org:443]   # reachable during the build command only
+```
+
+- A listed `name:port` is forwarded by a gateway container that has that name inside the sandbox, so clients need no
+  changes and TLS is end to end. Only TCP. No wildcards or IP addresses; list every name a tool contacts, redirect
+  targets included (other package indexes often serve files from a second host).
+- `host.local` and `host.docker.internal` mean the machine running Docker. A service there is reached through
+  Docker's host gateway, so it must listen on that address or on 0.0.0.0, not only on 127.0.0.1, and a host
+  firewall must allow containers to reach it.
+- `docker` joins the network itself: **every port of every container on it is reachable**, not only the database
+  you had in mind. The network's way to the internet and to the host is cut off inside the sandbox.
+- A listed sandbox runs without `NET_RAW` (so no `ping`) and without IPv6, and resolves only listed names and
+  containers on the joined networks. The host firewall is not changed.
+- `allow: ["*"]` is **unrestricted** (the internet and services on the host) and is reported as such; it cannot be
+  combined with the lists. `allow: []` is the same as leaving it out. Other `allow` values are refused.
+- A small gateway image (Alpine with `socat`) is built on first use.
+- The limits apply to containers that run the repo's commands, not to the host-side `docker build` of `image`.
+
 ## Container backend limits
 
-- `network.allow` accepts `[]` (no network) or `["*"]` (Docker bridge, which also reaches services on the host).
-  Per-host lists are refused. With `[]`, `build` cannot download anything, so dependencies must be in the image.
+
 - `limits.disk` needs a storage driver with quotas (overlay2 on XFS with pquota). Elsewhere it is **not enforced**;
   a warning is printed and `Instance.unenforced` lists it.
 - The `vm` backend is not implemented.
