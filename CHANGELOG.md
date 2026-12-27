@@ -10,6 +10,11 @@ still moving).
 - dashboard: a local read-only web view of campaigns, epics, issues and what is waiting on the owner
   (`python3 -m dashboard --project . serve [--dry-run]`, see `heliograph/lib/dashboard/README.md`).
 - ops: the Telegram bot's owner actions moved to `lib/ops/`, shared with the dashboard, with a dry-run switch.
+- campaign: fix rounds now give the engineer the check path and output tail of failing visible acceptance cases; cases
+  under `protected/hidden/` still give only the behaviour.
+- sandbox: `/results` is writable when the results directory is on NFS with root squash (that directory alone gets
+  group write and setgid). A service that never becomes ready now reports what `up` printed and the end of each
+  `*.log` in the results directory.
 - campaign: feature epics now build, test and fix in rounds, with stop rules, final integration and one
   `gate:build-to-deploy`; `python3 -m sandbox up|down <feature-id>` starts and removes the result.
 - qa: new `qa` role and one QA round, `python3 -m campaign.qa round <feature-id>`, against an approved charter.

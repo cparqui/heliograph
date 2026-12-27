@@ -1,5 +1,6 @@
 """Sandbox config and lifecycle, with a fake docker/ssh runner."""
 import json
+import os
 import signal
 import subprocess
 from pathlib import Path
@@ -57,6 +58,7 @@ class Fake:
 
     def __init__(self):
         self.calls, self.fail, self.raise_on = [], {}, {}
+        self.probe_owner = "0\n"
 
     def __call__(self, argv, input=None, timeout=None):
         line = " ".join(argv)
@@ -74,6 +76,10 @@ class Fake:
                 self.fail[needle] = (err, times - 1)
                 return subprocess.CompletedProcess(argv, 1, "", err)
         out = "PATH=/usr/bin\0HOME=/root\0" if line.endswith("env -0") else ""
+        if "stat -c %u" in line:
+            out = self.probe_owner
+        if argv[:2] == ["docker", "inspect"]:
+            out = "sha256:img\n"
         return subprocess.CompletedProcess(argv, 0, out, "")
 
     def having(self, text):
@@ -278,3 +284,54 @@ def test_data_refuses_the_rest_of_dot_claude(repo, named):
     (repo / ".claude/agents/x/.env").write_text("s")  # other secrets stay refused inside an allowed directory
     with pytest.raises(SandboxError, match="env_files"):
         data_sources(repo, named)
+
+
+def box(repo, fake, tmp_path, **kw):
+    return Sandbox(repo, results_dir=tmp_path / "results", backend=ContainerBackend(fake, lambda *a: 0), **kw)
+
+
+@pytest.mark.parametrize("owner,squashed", [("0\n", False), ("65534\n", True), ("", True)])
+def test_results_are_opened_only_where_root_is_squashed(repo, fake, tmp_path, owner, squashed):
+    (tmp_path / "results").mkdir()
+    (tmp_path / "results").chmod(0o700)
+    mode = tmp_path.stat().st_mode
+    fake.probe_owner = owner
+    with box(repo, fake, tmp_path):
+        pass
+    assert (tmp_path / "results").stat().st_mode & 0o7777 == (0o2770 if squashed else 0o700)
+    assert bool(fake.having(">> /etc/group")) == squashed
+    assert tmp_path.stat().st_mode == mode
+    calls = fake.calls
+    removed = next(i for i, c in enumerate(calls) if c.startswith("docker rm"))
+    handed_back = next(i for i, c in enumerate(calls) if "chown -R" in c)
+    assert removed < handed_back  # nothing is still writing
+
+
+def not_ready(repo, fake, tmp_path, monkeypatch):
+    monkeypatch.setattr("sandbox.lifecycle.READY_INTERVAL_S", 10**6)  # one attempt
+    fake.fail["make ready"] = ("", 1)
+    with box(repo, fake, tmp_path) as sb, pytest.raises(SandboxError) as e:
+        sb.deploy()
+    return str(e.value)
+
+
+def test_not_ready_shows_the_logs(repo, fake, tmp_path, monkeypatch):
+    results = tmp_path / "results"
+    results.mkdir()
+    (results / "server.log").write_text("x" * 5000 + "\nboom: port in use\n")
+    (tmp_path / "secret").write_text("do-not-show")
+    (results / "link.log").symlink_to(tmp_path / "secret")
+    os.mkfifo(results / "pipe.log")
+    message = not_ready(repo, fake, tmp_path, monkeypatch)
+    assert "not ready in time" in message and "boom: port in use" in message
+    assert "do-not-show" not in message and len(message) < 3000
+
+
+def test_not_ready_says_there_is_no_log(repo, fake, tmp_path, monkeypatch):
+    assert f"there is no *.log in {tmp_path / 'results'}" in not_ready(repo, fake, tmp_path, monkeypatch)
+
+
+def test_not_ready_when_the_ready_command_times_out(repo, fake, tmp_path):
+    fake.raise_on["make ready"] = SandboxError("timed out after 1s")
+    with box(repo, fake, tmp_path) as sb, pytest.raises(SandboxError, match="(?s)not ready.*timed out.*no \\*.log"):
+        sb.deploy()

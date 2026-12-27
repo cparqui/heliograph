@@ -150,7 +150,7 @@ def _stage_nodes(c: Candidate, cfg: dict, charter_after: list[str] | None = None
     prev: list[str] = []
     sw = cfg.get("stage_work") or {}
     for stage, label in STAGES:
-        if label not in c.labels:
+        if label not in c.labels or (stage == "charter" and c.kind == "feature"):  # feature.run has its own
             continue
         sid, gid = f"{c.id}#{stage}", f"{c.id}#{stage}-gate"
         base = {"epic": c.id, "track": c.track, "roadmap": c.roadmap, "series": c.series}

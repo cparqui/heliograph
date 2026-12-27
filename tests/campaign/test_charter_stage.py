@@ -157,7 +157,7 @@ def test_charter_stage_done_without_gate_when_charter_exists(tmp_path):
 
 def test_charter_registered_for_stage_nodes():
     from campaign.handlers import REGISTRY
-    assert REGISTRY["charter"] is h.run_charter and REGISTRY["plan"]
+    assert REGISTRY["charter"].__name__ == "run_charter_stage" and REGISTRY["plan"]
 
 
 # ---- charter waits for the experiment's build blockers ---------------------------------
