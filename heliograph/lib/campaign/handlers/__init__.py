@@ -13,5 +13,5 @@ REGISTRY: dict[str, Callable] = {
     "feature": feature.run,
     # stage nodes created by pull for needs:plan / needs:charter epics
     "plan": plan.run,
-    "charter": experiment.run_charter,
+    "charter": feature.run_charter_stage,
 }
