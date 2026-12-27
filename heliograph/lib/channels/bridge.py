@@ -428,13 +428,7 @@ class Bridge:
         return out
 
     def _item_hash(self, root: Path, ref: str, verb: str) -> str | None:
-        if verb in ("t", "R", "D", "W", "K"):
-            sig = guide.park_sig(root, ref)
-        elif (root / ref).is_dir() and (root / ref / "campaign.yaml").exists():
-            sig = guide.camp_sig(root / ref, verb)
-        else:
-            sig = None
-        return hashlib.sha256(f"{ref}|{verb}|{sig}".encode()).hexdigest()[:8] if sig else None
+        return opcamp.item_hash(root, ref, verb)
 
     def _cfg_retry_parked(self) -> bool:
         from campaign import config

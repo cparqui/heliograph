@@ -30,7 +30,10 @@ def seed(root: Path) -> dict:
     write(".claude/agents/brave-otter/identity.md", "# brave-otter\n")
     did = "2026-01-01T000000Z-abcd"
     write(f".claude/dispatch-logs/{did}-brave-otter-{task}.meta.json",
-          json.dumps({"dispatch_id": did, "worker": "brave-otter", "task_id": task}))
+          # same keys as the .meta.json that skills/dispatch/dispatch.sh writes
+          json.dumps({"dispatch_id": did, "worker": "brave-otter", "role": "engineer", "task_id": task, "epic_id": epic,
+                      "action": "start", "log": str(root / f".claude/dispatch-logs/{did}-brave-otter-{task}.log"),
+                      "bank": "brave-otter::demo", "worktree": str(root), "branch": f"agent-brave-otter/task-{task}"}))
     return {"epic": epic, "task": task, "gate": gate, "campaign": "c-demo-1", "identity": "brave-otter", "dispatch": did}
 
 

@@ -5,7 +5,7 @@ from typing import Any, Callable
 
 from campaign import guide, store as cstore
 
-from . import dry_run
+from . import Outcome, act
 from .gates import comment
 
 
@@ -21,11 +21,24 @@ def stopped(root: Path, ref: str) -> tuple[str, str, str] | None:
     return None
 
 
-def mark(br: Callable[..., Any], epic: str, owner: str, word: str) -> None:
-    comment(br, epic, owner, word)
+def mark(br: Callable[..., Any], epic: str, owner: str, word: str) -> Outcome:
+    return comment(br, epic, owner, word)
 
 
-def redispatch(run: Callable[[list], str], task: str) -> None:
-    if not dry_run():
-        script = Path(__file__).resolve().parents[2] / "skills" / "dispatch" / "dispatch.sh"
-        run(["bash", str(script), "--action", "revise", task])
+def retry(br: Callable[..., Any], epic: str, owner: str) -> Outcome:
+    return mark(br, epic, owner, "retry")
+
+
+def drop(br: Callable[..., Any], epic: str, owner: str) -> Outcome:
+    return mark(br, epic, owner, "drop")
+
+
+def redispatch(run: Callable[[list], str], task: str) -> Outcome:
+    script = Path(__file__).resolve().parents[2] / "skills" / "dispatch" / "dispatch.sh"
+    return act(f"dispatch.sh --action revise {task}", lambda: run(["bash", str(script), "--action", "revise", task]))
+
+
+def answer(br: Callable[..., Any], run: Callable[[list], str], task: str, owner: str, text: str) -> Outcome:
+    posted = comment(br, task, owner, text)
+    again = redispatch(run, task)
+    return Outcome(again.ok, again.message, would=posted.would + again.would)
