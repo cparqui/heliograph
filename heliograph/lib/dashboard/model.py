@@ -103,6 +103,19 @@ class Project:
             return {i["id"]: i for i in res or []}
         return self._try("beads", load, {})
 
+    def deleted(self) -> dict[str, dict]:
+        """Tombstoned issues: br does not list them, but their ids are still quoted and need a page."""
+        def load():
+            f = self.meta / ".beads" / "issues.jsonl"
+            out = {}
+            for line in f.read_text(errors="replace").splitlines() if f.exists() else []:
+                if "tombstone" in line:
+                    d = json.loads(line)
+                    if d.get("status") == "tombstone":
+                        out[str(d["id"])] = d
+            return out
+        return self._try("deleted issues", load, {})
+
     def issue(self, iid: str) -> dict | None:
         def load():
             res = self.br("show", iid)
@@ -116,14 +129,19 @@ class Project:
     def campaigns(self) -> dict[str, dict]:
         root = self.campaigns_root()
         out = {}
-        for cid in self._try("campaigns", lambda: store.list_ids(root), []):
-            camp = self._try(f"{cid}/campaign", lambda: store.load_campaign(root / cid), {})
+        # `run-epic` records under epic-<id>/ are campaigns too (the driver uses that name as the campaign id)
+        runs = self._try("fix runs", lambda: sorted(p.name for p in root.glob("epic-*") if p.is_dir()), [])
+        for cid in self._try("campaigns", lambda: store.list_ids(root), []) + runs:
+            run = cid in runs
+            # a run has no campaign.yaml: its one epic is in the directory name
+            camp = ({"items": [{"epic": cid[len("epic-"):]}]} if run else
+                    self._try(f"{cid}/campaign", lambda: store.load_campaign(root / cid), {}))
             state = self._try(f"{cid}/state", lambda: store.load_state(root / cid), {})
             if isinstance(camp, dict) and not isinstance(camp.get("items", []), list):
                 self.errors.append(f"{cid}/campaign: items is not a list")
                 camp = {**camp, "items": []}
             log = root / cid / "decisions.jsonl"
-            out[cid] = {"campaign": camp if isinstance(camp, dict) else {}, "state": state if isinstance(state, dict) else {},
+            out[cid] = {"run": run, "campaign": camp if isinstance(camp, dict) else {}, "state": state if isinstance(state, dict) else {},
                         # last 50 lines only, so a long campaign stays readable (minor choice)
                         "decisions": self._try(f"{cid}/decisions", lambda: log.read_text(errors="replace").splitlines()[-50:]
                                                if log.exists() else [], [])}
@@ -131,8 +149,10 @@ class Project:
 
     def identities(self) -> dict[str, str]:
         out = {}
-        for f in sorted((self.meta / ".claude" / "agents").glob("*/identity.md")):
-            out[f.parent.name] = self._try(str(f.name), lambda: f.read_text(errors="replace"), "")
+        for d in sorted((self.meta / ".claude" / "agents").glob("*/")):
+            f = d / "identity.md"
+            out[d.name] = self._try(f"{d.name}/identity.md", lambda: f.read_text(errors="replace")
+                                    if f.exists() else "no identity.md", "")
         return out
 
     def dispatches(self) -> dict[str, dict]:
