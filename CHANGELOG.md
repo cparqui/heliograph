@@ -7,6 +7,9 @@ still moving).
 
 ## [Unreleased]
 
+- campaign: the feature QA loop fixes minor findings too, in at most `stop.minor_rounds` (default 2) rounds of their
+  own; the engineer may defer a minor finding of 1 h or more, listed at the merge gate. A bug found again is no longer
+  recorded again.
 - sandbox: default-deny network allow list: `network.docker`, `network.hosts` and `network.build_hosts`. `allow: ['*']` still works and is now reported as unrestricted.
 - sandbox: a profile can opt in to NVIDIA GPUs with `gpus: all` or a count; off by default.
 - usage: one rule for every limit window (5-hour, weekly, any other the probe reports): campaigns may themselves use

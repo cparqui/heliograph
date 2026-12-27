@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import subprocess
 import tempfile
 from pathlib import Path, PurePosixPath
@@ -23,6 +24,9 @@ from . import build
 from .build import GATE_LABEL, PR_RE, TERMINAL_OK, _one
 
 SERIOUS = ("blocker", "major")
+MINOR_ROUNDS = 2  # fix rounds for minor findings alone, per feature; `stop.minor_rounds` overrides
+DEFER_MIN_H = 1.0  # a minor finding may be deferred only if fixing it takes at least this long
+_DEFER = re.compile(r"^DEFER (\S+) (\d+(?:\.\d+)?) ?h:(.*)$", re.M)
 
 
 class Loop:
@@ -35,7 +39,8 @@ class Loop:
         self.exhausted: str | None = None
         self.st = self.read().get("loop") or {}
         for key, empty in (("history", []), ("findings", []), ("choices", []), ("epics", {}), ("quiet", 0),
-                           ("extra", 0), ("step", "build")):
+                           ("extra", 0), ("step", "build"),
+                           ("minor_rounds", 0), ("deferred", {})):
             self.st.setdefault(key, empty)
 
     # -- state -------------------------------------------------------------
@@ -77,7 +82,10 @@ class Loop:
             raise self.give_up(f"max_rounds ({stop['max_rounds']}) reached")
         best, flat = None, 0
         for n in history[self.st.get("since", 0):]:
-            best, flat = (n, 0) if best is None or n < best else (best, flat + 1)
+            if n == 0:  # nothing serious open: a later regression starts a new count
+                best, flat = None, 0
+            else:
+                best, flat = (n, 0) if best is None or n < best else (best, flat + 1)
         if history and history[-1] and flat >= stop["plateau_rounds"]:
             raise self.give_up(f"plateau: {flat} rounds without fewer open serious findings")
 
@@ -142,7 +150,29 @@ class Loop:
             script = self.f.dir / "protected" / "found" / str(x.get("script"))
             if x.get("script") and script.is_file():  # found by QA: the engineer may see it
                 lines.append(f"  Reproduction:\n```\n{script.read_text(errors='replace')[:3000]}\n```")
+        if any(x["severity"] == "minor" for x in mine):
+            lines += ["", "Fix minor findings too. You may defer one only if it is minor in effect AND large in effort "
+                          f"(at least {DEFER_MIN_H:g} h):", "comment on your task one line per finding, "
+                          "`DEFER <finding-id> <hours>h: <reason>`. Blocker and major findings cannot be deferred."]
         return "\n".join(lines)
+
+    def deferrals(self, task: str, repo: str) -> None:
+        """Take the engineer's `DEFER` lines: minor findings of this round only, with a reason and a large estimate."""
+        mine = {x["id"]: x for x in self.st["findings"] if x.get("repo") in (None, repo)}
+        for c in self.f.comments(self.f.reload_task(task)):
+            for fid, hours, why in _DEFER.findall(c.get("text") or ""):
+                x, why = mine.get(fid), why.strip()
+                if not x:
+                    continue
+                refused = ("only minor findings can be deferred" if x["severity"] != "minor" else
+                           "no reason given" if not why else
+                           f"under {DEFER_MIN_H:g} h is not a large effort" if float(hours) < DEFER_MIN_H else None)
+                if refused:
+                    note = f"deferral of {fid} refused: {refused}"
+                    if note not in self.st["choices"]:
+                        self.st["choices"].append(note)
+                else:
+                    self.st["deferred"][fid] = {"hours": float(hours), "reason": why}
 
     def build_round(self) -> None:
         n = len(self.st["history"]) + 1
@@ -176,6 +206,7 @@ class Loop:
                     if r.kind == "question":  # not remembered: an answer lets a resume continue
                         raise self.stopped(f"unanswered question: {r.reason}", "question")
                     raise build._Exit(r)
+                self.deferrals(ids["eng"], repo)
                 ids["built"] = True
                 self.save()
         self.st["step"] = "qa"
@@ -193,10 +224,9 @@ class Loop:
             raise self.give_up(f"budget exhausted: {exc}")
         except (qa.RoundError, ConfigError, SandboxError) as e:
             raise self.f.park(f"QA round could not run (not counted): {e}", retry=True, kind="transient")
-        serious = [x for x in r["open"] if x["severity"] in SERIOUS]
         cases = {c["id"]: c for c in self.doc["acceptance"]}
         findings = []
-        for x in serious:
+        for x in r["open"]:
             if x["id"] in cases:
                 case, output = cases[x["id"]], x.get("observed", "")
                 x = {k: x[k] for k in ("id", "severity", "repo")} | {"expected": case["behaviour"]}
@@ -210,13 +240,23 @@ class Loop:
                       "expected": f"{m['name']} for input {m['input']} at most {m['max']}",
                       "observed": str(m["value"])} for m in r["metrics"] if not m["ok"]]
         new = any(x["severity"] in SERIOUS for x in r["new"])
+        serious = [x for x in findings if x["severity"] in SERIOUS]
+        minor = [x for x in findings if x["severity"] == "minor"]
+        fix = [x for x in minor if x["id"] not in self.st["deferred"]]
+        if fix and not serious:  # a round for minor findings alone: bounded, and outside max_rounds
+            if self.st["minor_rounds"] < self.doc["stop"].get("minor_rounds", MINOR_ROUNDS):
+                self.st["minor_rounds"] += 1
+                self.st["extra"] += 1
+            else:
+                fix = []
+        findings = serious + fix
         self.st["commits"] = r["commits"]  # what `sandbox up <feature-id>` deploys
         self.st.update(findings=findings, quiet=0 if new else self.st["quiet"] + 1, epics={},
                        report=str(round_.dir / "report.md"),
-                       minor=[x["id"] for x in r["open"] if x["severity"] == "minor"])
-        self.st["history"].append(len(findings))
+                       minor=[x["id"] for x in minor])
+        self.st["history"].append(len(serious))
         self.st["choices"] += r["explore"].get("notes", [])
-        if r["passed"] and self.st["quiet"] >= self.doc["stop"]["quiet_rounds"]:
+        if r["passed"] and not findings and self.st["quiet"] >= self.doc["stop"]["quiet_rounds"]:
             self.st["step"] = "final"
         else:  # passed but not yet quiet: explore again, nothing to build
             self.st["step"] = "build" if findings else "qa"
@@ -275,10 +315,13 @@ class Loop:
         sandbox = [f"### {r}\n```diff\n{d}\n```" for r in self.doc["repos"] if (d := self.git(
             r, "diff", f"main...{self.branch}", "--", ".heliograph/sandbox.yaml").stdout)]
         order = "\n".join(f"{i}. {r}: {prs[r]}" for i, r in enumerate(self.doc["repos"], 1))
+        deferred = "".join(f"\n- {i}: {d['hours']:g} h, {d['reason']}" for i, d in self.st["deferred"].items()
+                           if i in self.st.get("minor", []))
         text = (f"## What's being approved\n\nMerge feature {self.id} into main, in this order (not atomic: stop at "
                 f"the first failure and tell the owner):\n{order}\n\n## QA report and metrics\n\n"
                 f"{report.read_text() if report.is_file() else report}\n"
                 f"Open minor findings: {self.st.get('minor') or 'none'}\n"
+                f"Deferred minor findings: {deferred or 'none'}\n"
                 f"Choices recorded: {self.st['choices'] or 'none'}\n"
                 f"Sandbox config changes: {chr(10).join(sandbox) or 'none'}\n"
                 f"Try it: `sandbox up {self.id}`; remove it: `sandbox down {self.id}`\n\n"
@@ -314,7 +357,7 @@ class Loop:
             raise self.f.park(f"{gid} closed without approved:/revise:")
         text = why.partition(":")[2].strip()
         self.st.update(step="build", quiet=0, extra=len(self.st["history"]), since=len(self.st["history"]),
-                       findings=[{"id": f"owner-{gid}", "severity": "major", "expected": text}])
+                       minor_rounds=0, findings=[{"id": f"owner-{gid}", "severity": "major", "expected": text}])
         del self.st["gate"]
         self.st.pop("final_task", None)
         self.save()

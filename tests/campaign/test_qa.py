@@ -133,3 +133,100 @@ def test_probe_limits(tmp_path):
     assert [qa.probe(tmp_path, "a:b", ["ls"]) for _ in range(3)] == [0, 0, 3]
     (tmp_path / "findings.json").write_text('{"findings": [{"probe": 2}]}')
     assert qa.probe(tmp_path, "a:b", ["ls"]) == 0
+
+
+def reports(*findings, scripts={}):
+    """An agent that reports these findings; `scripts` maps a file name to its text."""
+    def agent(prompt, round_dir):
+        agent.prompt = prompt
+        for name, text in scripts.items():
+            (round_dir / "repro" / name).write_text(text)
+        base = {"repo": "app", "profile": "fake", "severity": "minor"}
+        (round_dir / "findings.json").write_text(json.dumps({"findings": [{**base, **f} for f in findings]}))
+        return 0.1
+    return agent
+
+
+def recorded(meta):
+    return sorted(p.stem for p in (meta / "features/f1/protected/found").glob("*.json"))
+
+
+def test_same_bug_is_recorded_once(meta):
+    run(meta, reports({"id": "typo", "script": "a.sh"}, scripts={"a.sh": "bug\n"}))
+    again = reports({"id": "typo", "script": "b.sh"},  # same slug
+                    {"id": "r01-typo", "profile": "real", "script": "c.sh"},  # full id, other profile
+                    {"id": "other-name", "script": "d.sh", "same_as": "r01-typo", "severity": "major"},
+                    {"id": "copied", "script": "e.sh"},  # same script
+                    scripts={"b.sh": "bug 2\n", "c.sh": "bug 3\n", "d.sh": "bug 4\n", "e.sh": "bug\n"})
+    second = run(meta, again)
+    assert "r01-typo [minor] app:fake, fails now" in again.prompt
+    assert recorded(meta) == ["r01-typo"] and not second["new"] and len(second["rejected"]) == 4
+    assert [(f["id"], f["severity"]) for f in second["open"]] == [("r01-typo", "major")] and not second["passed"]
+    third = run(meta, reports())  # the higher severity is kept and the approval still holds
+    assert [(f["id"], f["severity"]) for f in third["open"]] == [("r01-typo", "major")] and len(third["cases"]) == 2
+
+
+def test_report_of_a_fixed_looking_bug_is_rechecked(meta, monkeypatch):
+    run(meta, reports({"id": "flaky", "script": "a.sh"}, scripts={"a.sh": "bug\n"}))
+    real, seen = qa.run_check, []
+
+    def flaky(sb, script):
+        result = real(sb, script)
+        if script.name.startswith("r01-"):
+            seen.append(1)
+            result["exit"] = int(len(seen) == 3)  # passes as a case, fails once when rerun
+        return result
+
+    monkeypatch.setattr(qa, "run_check", flaky)
+    again = reports({"id": "flaky", "script": "b.sh"}, scripts={"b.sh": "bug again\n"})
+    second = run(meta, again)
+    assert "r01-flaky [minor] app:fake, passes now" in again.prompt
+    assert recorded(meta) == ["r01-flaky"] and not second["new"]
+    assert [(f["id"], f["failure_rate"]) for f in second["open"]] == [("r01-flaky", 0.33)]
+
+
+def test_report_the_old_check_misses_is_recorded(meta):
+    run(meta, reports({"id": "typo", "script": "a.sh"}, scripts={"a.sh": "bug\n"}))
+    found = meta / "features/f1/protected/found/r01-typo.sh"
+    state = meta / "features/f1/state.json"
+    found.write_text("true\n")  # as if fixed
+    data = json.loads(state.read_text())
+    data["found"]["protected/found/r01-typo.sh"] = qa._sha(found)
+    state.write_text(json.dumps(data))
+    second = run(meta, reports({"id": "typo", "script": "b.sh"}, scripts={"b.sh": "bug elsewhere\n"}))
+    assert recorded(meta) == ["r01-typo", "r02-typo"] and [f["id"] for f in second["open"]] == ["r02-typo"]
+
+
+def test_duplicates_already_on_record_are_listed_once(meta):
+    run(meta, reports({"id": "typo", "script": "a.sh"}, scripts={"a.sh": "bug\n"}))
+    found = meta / "features/f1/protected/found"
+    state = meta / "features/f1/state.json"
+    data = json.loads(state.read_text())
+    side = json.loads((found / "r01-typo.json").read_text())
+    (found / "r02-typo.sh").write_text("bug\n")
+    (found / "r02-typo.json").write_text(json.dumps({**side, "id": "r02-typo", "script": "r02-typo.sh"}))
+    for p in found.glob("r02-*"):
+        data["found"][f"protected/found/{p.name}"] = qa._sha(p)
+    state.write_text(json.dumps(data))
+    assert [f["id"] for f in run(meta, reports())["open"]] == ["r01-typo"]
+
+
+def test_a_failing_acceptance_case_is_not_filed_again(meta):
+    a1 = meta / "features/f1/protected/a1.sh"
+    a1.write_text("bug\n")
+    state = json.loads((meta / "features/f1/state.json").read_text())
+    state["charter"]["hashes"] = fc.hashes(meta / "features/f1", meta)
+    (meta / "features/f1/state.json").write_text(json.dumps(state))
+    agent_ = reports({"id": "A1", "profile": "real", "script": "a.sh"}, scripts={"a.sh": "bug\n"})
+    result = run(meta, agent_)
+    assert "A1: acceptance case, fails now" in agent_.prompt
+    assert not recorded(meta) and [f["id"] for f in result["open"]] == ["A1"]
+
+
+def test_minor_rounds_is_an_optional_stop_key(meta):
+    f = meta / "features/f1/charter.yaml"
+    f.write_text(CHARTER.replace("quiet_rounds: 1", "quiet_rounds: 1, minor_rounds: 3"))
+    assert fc.validate(meta / "features/f1", meta)["stop"]["minor_rounds"] == 3
+    f.write_text(CHARTER.replace("quiet_rounds: 1", "quiet_rounds: 1, minor_rounds: 0"))
+    with pytest.raises(fc.CharterError, match="minor_rounds"):
+        fc.validate(meta / "features/f1", meta)

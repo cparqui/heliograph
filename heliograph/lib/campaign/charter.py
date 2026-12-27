@@ -116,8 +116,8 @@ def validate(feature: Path, meta: Path) -> dict:
 
     stop = doc["stop"]
     keys = {"max_rounds", "plateau_rounds", "quiet_rounds"}
-    _need(isinstance(stop, dict) and set(stop) == keys and all(map(_count, stop.values())),
-          f"stop must set {sorted(keys)} to positive integers")
+    _need(isinstance(stop, dict) and keys <= set(stop) <= keys | {"minor_rounds"} and all(map(_count, stop.values())),
+          f"stop must set {sorted(keys)} (and may set minor_rounds) to positive integers")
     explore = doc.get("explore", {})
     _need(isinstance(explore, dict) and set(explore) <= {"max_probes", "patience"} and all(map(_count, explore.values())),
           "explore takes max_probes and patience, positive integers")
