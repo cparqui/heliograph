@@ -161,7 +161,9 @@ or give the profile a `logs` command, whose output is saved in the round directo
 ### Fix rounds
 
 Open findings become the engineer task of the next round. The engineer gets reproductions for visible cases; for
-hidden cases it gets a description of the failing behaviour, not the case. Each fix should add a test.
+hidden cases it gets a description of the failing behaviour, not the case. A case is hidden
+when its check is under `protected/hidden/`; for any other acceptance case the engineer gets the check's path and the
+last 2000 characters of its output. Each fix should add a test.
 
 ### Stopping
 
