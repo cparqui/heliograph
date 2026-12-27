@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -20,6 +22,7 @@ from .model import Project
 
 TOKEN = re.compile(r"[A-Za-z0-9._#-]+")
 SEP = "-._#"
+REFRESH_S = 10
 HTMX = Path(__file__).with_name("static") / "htmx.min.js"
 
 PAGE = Environment(autoescape=True).from_string("""<!doctype html><meta charset=utf-8><title>{{name}}</title>
@@ -70,6 +73,29 @@ def find_ids(token: str, known) -> list[tuple[int, int]]:
 def create_app(meta) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
+    # build_todo takes seconds on a large project, so the badge and campaign counts use a copy at most about
+    # REFRESH_S old, refreshed in the background (minor choice). /todo and /api/todo are always computed fresh.
+    cache: dict = {"at": 0.0, "todo": None, "busy": False}
+
+    def fresh(p: Project) -> list[dict]:
+        items = p.todo()
+        cache.update(at=time.monotonic(), todo=items)
+        return items
+
+    def refresh():
+        try:
+            fresh(Project(meta))
+        finally:
+            cache["busy"] = False
+
+    def recent(p: Project) -> list[dict]:
+        if cache["todo"] is None:
+            return fresh(p)
+        if time.monotonic() - cache["at"] > REFRESH_S and not cache["busy"]:
+            cache["busy"] = True
+            threading.Thread(target=refresh, daemon=True).start()
+        return cache["todo"]
+
     class View:
         """One request's data plus the id -> URL index used to link every id shown."""
         def __init__(self):
@@ -96,7 +122,7 @@ def create_app(meta) -> FastAPI:
             return f"{i} [{it.get('status', '?')}] {it.get('title', '')}"
 
         def page(self, title, sections, status=200, todo=None):
-            todo = self.p.todo() if todo is None else todo
+            todo = recent(self.p) if todo is None else todo
             html = PAGE.render(title=self.link(title), name=clean(title), dry=dry_run(), usage=self.p.usage(),
                                waiting=sum(t["section"] != "earlier" for t in todo),
                                sections=[(h, [self.link(r) for r in rows]) for h, rows in sections],
@@ -150,14 +176,14 @@ def create_app(meta) -> FastAPI:
     @app.get("/todo")
     def todo():
         v = View()
-        items = v.p.todo()
+        items = fresh(v.p)
         return v.page("Todo", [(name, [v.card(t) for t in items if t["section"] == key]) for key, name in
                                (("needs", "Needs you now"), ("stopped", "Stopped"), ("earlier", "Earlier"))], todo=items)
 
     @app.get("/campaigns")
     def campaigns():
         v = View()
-        t = v.p.todo()
+        t = recent(v.p)
         return v.page("Campaigns", [("All", [v.camp_row(c, t) for c in v.camps])], todo=t)
 
     @app.get("/campaigns/{cid}")
