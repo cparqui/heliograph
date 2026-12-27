@@ -195,7 +195,7 @@ def start_next(prev: xd.Series, nxt: xd.Series, rev: dict) -> None:
                                       f"{rev['ideas']}\n")
     if not nxt.state.exists():
         old, st = prev.load_state(), nxt.load_state()
-        st.update(round=0, step="run", usage=old["usage"], baseline_weekly=old["baseline_weekly"])
+        st.update(round=0, step="run", usage=old["usage"])
         nxt.save_state(st)
     xd.Driver(nxt).commit(f"start series {nxt.name} from the new baseline")
 

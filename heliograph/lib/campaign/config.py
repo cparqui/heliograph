@@ -48,8 +48,6 @@ DEFAULTS: dict[str, Any] = {
         "five_hour_ceiling": 0.50,
         "five_hour_ramp_start": 0.50,
         "five_hour_ceiling_at_reset": 1.00,
-        "weekly_ceiling": 0.70,
-        "weekly_share": 0.30,
         "call_guard_usd": 6,
         "probe_max_age_s": 600,
     },

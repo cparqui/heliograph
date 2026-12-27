@@ -3,8 +3,11 @@
 Port of the budget logic of the series driver (amoeba-lab/workflows/experiment/driver.py:
 record_usage, probe, five_hour_ceiling, resume_at, wait_until, check_budget), extended with a
 machine-wide ledger (lib/ledger.py) so every campaign, run-epic and experiment series shares one
-budget: before a run launches the gate grants it a lease (a slice of the 5-hour window, turned into
-its `--max-budget-usd`), and while the owner is working (lib/activity.py) the campaign holds back.
+budget: before a run launches the gate grants it a lease (turned into its `--max-budget-usd`).
+
+One rule for every limit window the probe reports: campaigns may themselves use half of it in its first half,
+rising linearly to all of it at reset. The owner's usage does not count against that; total utilization is
+only the hard bound (100%).
 See heliograph/lib/campaign/USAGE.md.
 """
 from __future__ import annotations
@@ -21,16 +24,18 @@ from pathlib import Path
 from typing import Any, Callable
 
 from activity import owner_active
-from ledger import Ledger
+from ledger import Ledger, result_cost
 
 WINDOW_S = 5 * 3600
+REMOVED = ("weekly_share", "weekly_ceiling", "owner_active.reserve")  # accepted in old configs, ignored
+LONG_WINDOW_FACTOR = 10              # seed: a longer window holds this many 5-hour windows' worth of $
+_COUNTS = {w: i for i, w in enumerate("one two three four five six seven".split(), 1)} | {"fourteen": 14, "thirty": 30}
+_UNITS = {"hour": 3600, "day": 86400, "week": 7 * 86400}
 
 DEFAULTS: dict[str, Any] = {
     "five_hour_ceiling": 0.50,           # flat ceiling from the moment the 5-hour window opens ...
     "five_hour_ramp_start": 0.50,        # ... until this fraction of the window has passed, then ...
     "five_hour_ceiling_at_reset": 1.00,  # ... rising linearly to this when it resets
-    "weekly_ceiling": 0.70,
-    "weekly_share": 0.30,
     "call_guard_usd": 6,                 # hard upper bound on one run's --max-budget-usd
     "probe_max_age_s": 600,
     # per-run grants (need the shared ledger)
@@ -40,9 +45,8 @@ DEFAULTS: dict[str, Any] = {
     "usd_per_window": 100.0,             # seed for $ that fill the 5-hour window; learned from finished runs
     "grant_max_age_s": 120,              # re-probe before a grant when the reading is older
     "lease_ttl_s": 7200,                 # a lease whose run never reports back is dropped after this
-    "owner_active": {                    # hold back while the owner works (see lib/activity.py)
-        "reserve": 0.0,                  # lower the ceiling by this while the owner is active
-        "run_share": 0.5,                # and grant runs this share of the headroom instead
+    "owner_active": {                    # is the owner working? (see lib/activity.py)
+        "run_share": 0.5,                # grant runs this share of the headroom then
         "hold_s": 1200,                  # foreign usage counts as activity for this long
         "local_idle_s": 600,             # a local session counts if its transcript changed this recently
         "foreign_min_rise": 0.01,
@@ -89,26 +93,90 @@ def _ramp(u: dict) -> tuple[float, float, float]:
     return start, u.get("five_hour_ceiling_at_reset", start), min(1.0, max(0.0, ramp_start))
 
 
-def five_hour_ceiling(u: dict, reset: float | None, at: float) -> float:
-    """Ceiling at time `at`: flat at `five_hour_ceiling` until `five_hour_ramp_start` of the window has
-    passed, then linear to `five_hour_ceiling_at_reset` (window resets); flat if the reset is unknown."""
+def window_length(name: str) -> float | None:
+    """Length in seconds of a limit window, from its name (five_hour, seven_day, seven_day_opus, ...)."""
+    part = name.split("_")
+    if len(part) >= 2 and part[0] in _COUNTS and part[1] in _UNITS:
+        return _COUNTS[part[0]] * _UNITS[part[1]]
+    return None
+
+
+def five_hour_ceiling(u: dict, reset: float | None, at: float, length: float | None = WINDOW_S) -> float:
+    """The allowance at time `at`, for any window (`length`, `reset`): flat at `five_hour_ceiling` until
+    `five_hour_ramp_start` of the window has passed, then linear to `five_hour_ceiling_at_reset`; flat if
+    the reset or the length is unknown. (The name and config keys predate the other windows.)"""
     start, end, ramp_start = _ramp(u)
-    if not reset:
+    if not reset or not length:
         return start
-    elapsed = min(1.0, max(0.0, 1 - (reset - at) / WINDOW_S))
+    elapsed = min(1.0, max(0.0, 1 - (reset - at) / length))
     if elapsed <= ramp_start:
         return start
     return start + (end - start) * (elapsed - ramp_start) / (1 - ramp_start)
 
 
-def resume_at(u: dict, five: float, reset: float) -> float:
-    """When the ceiling passes the level `five` (if usage stays put), else just after the reset."""
+def resume_at(u: dict, level: float, reset: float, length: float = WINDOW_S) -> float:
+    """When the allowance passes `level` (if usage stays put), else just after the reset."""
     start, end, ramp_start = _ramp(u)
-    if five < end and end > start:
+    if level < end and end > start:
         # below the flat ceiling there has been room since the window opened
-        passed = 0.0 if five < start else ramp_start + (1 - ramp_start) * (five - start) / (end - start)
-        return reset - WINDOW_S * (1 - passed) + 60
+        passed = 0.0 if level < start else ramp_start + (1 - ramp_start) * (level - start) / (end - start)
+        return reset - length * (1 - passed) + 60
     return reset + 60
+
+
+def usd_per_window(u: dict, L: dict | None, name: str) -> float:
+    """$ of API-equivalent spend that fill window `name`: learned from finished runs, else seeded."""
+    calib = (L or {}).get("calib") or {}
+    five = float(calib.get("usd_per_window") or u["usd_per_window"])
+    if name == "five_hour":
+        return five
+    learned = ((calib.get("windows") or {}).get(name) or {}).get("usd_per_window")
+    length = window_length(name)
+    return float(learned or five * (LONG_WINDOW_FACTOR if length and length > WINDOW_S else 1))
+
+
+def window_states(u: dict, usage: dict, L: dict | None, now: float) -> list[dict]:
+    """Per limit window: what campaigns used of it, their allowance and the headroom (window fractions).
+
+    Our usage is the ledger's spend inside the window divided by the learned $-per-window (never more than the
+    window's total utilization), plus the live grants. Without a ledger nothing can be attributed: it is 0."""
+    leases = list(((L or {}).get("leases") or {}).values())
+    usd_live = sum(float(le["usd"]) for le in leases)
+    granted = sum(float(le["pct"]) for le in leases)
+    unseen = Ledger.outstanding(L) / granted if granted else 0.0  # share of the grants not yet in the readings
+    out = []
+    for name, total in usage.items():
+        if name in ("resets", "read_at") or not isinstance(total, (int, float)):
+            continue
+        length, reset = window_length(name), (usage.get("resets") or {}).get(name)
+        if reset and reset <= now:
+            reset = None
+        per = usd_per_window(u, L, name)
+        since = reset - length if reset and length else now - (length or WINDOW_S)
+        spent = min(total, Ledger.spent_usd(L, since) / per) if L else 0.0
+        grants = usd_live / per
+        allow = five_hour_ceiling(u, reset, now, length)
+        head = min(allow - spent - grants, 1.0 - total - grants * unseen)
+        out.append({"name": name, "length": length, "reset": reset, "total": total, "spent": spent,
+                    "grants": grants, "used": spent + grants, "allowance": allow, "usd_per_window": per,
+                    "outstanding": grants * unseen, "head": head})
+    return out
+
+
+def wake_at(u: dict, windows: list[dict], need_usd: float, now: float) -> float:
+    """When every window has room for `need_usd`, if usage stays put; looks again at least every 5 hours."""
+    ends = []
+    for w in windows:
+        need = need_usd / w["usd_per_window"]
+        if w["head"] > need:
+            continue
+        if not (w["reset"] and w["length"]):
+            ends.append(now + 600)
+        elif 1.0 - w["total"] - w["outstanding"] <= need:
+            ends.append(w["reset"] + 60)  # really used up: only the reset frees it
+        else:
+            ends.append(resume_at(u, w["used"] + need, w["reset"], w["length"]))
+    return max(now + 60, min(max(ends, default=now), now + WINDOW_S + 60))
 
 
 def _clock(t: float) -> str:
@@ -161,8 +229,9 @@ class UsageGate:
         """`cfg` may be a callable, re-read on every pass (so edits to goals.yaml apply while waiting).
         `state`, if given, is the caller's own dict (e.g. a series' state.json contents) used in place of
         the gate's own file: missing keys are filled in, and `persist()` replaces writing `state_path`.
-        `ledger` (lib/ledger.py) makes the gate share readings, the weekly baseline and per-run leases with
-        every other run on the machine; without it the gate works alone and grants every run call_guard_usd.
+        `ledger` (lib/ledger.py) makes the gate share readings, spend and per-run leases with every other run
+        on the machine; without it nothing is attributed (only the 100% bound holds) and every run gets
+        call_guard_usd.
         `local` replaces the local-session check of lib/activity.py (tests)."""
         self.path = Path(state_path) if state_path else None
         self._cfg = cfg
@@ -174,9 +243,10 @@ class UsageGate:
         self._local = local
         self._min_read_at = 0.0  # ledger readings older than this are not taken (after _forget)
         self.outstanding, self.active = 0.0, None
+        self._reported: tuple = ()
+        self._limited = False  # waiting out a limit: probe failures must not halt then
         self.st: dict[str, Any] = state if state is not None else {}
-        for k, v in {"usage": {}, "baseline_weekly": None, "week_reset": None}.items():
-            self.st.setdefault(k, v)  # also migrates older state.json files lacking week_reset
+        self.st.setdefault("usage", {})
         if state is None and self.path is not None and self.path.is_file():
             try:
                 self.st.update(json.loads(self.path.read_text()))
@@ -190,6 +260,12 @@ class UsageGate:
         u = {**DEFAULTS, **(cfg or {})}
         u["owner_active"] = {**DEFAULTS["owner_active"], **(u.get("owner_active") or {})}
         return u
+
+    def _report_ignored(self) -> None:
+        keys = tuple(ignored_keys(self.u))
+        if keys and keys != self._reported:
+            self.log("usage_config_ignored", {"keys": list(keys)})
+        self._reported = keys
 
     def save(self) -> None:
         self._push()
@@ -206,8 +282,6 @@ class UsageGate:
     def record_usage(self, win: dict) -> None:
         self.st["usage"] = {k: v.get("utilization") for k, v in win.items()} | {
             "resets": {k: v.get("resetsAt") for k, v in win.items()}, "read_at": self.now()}
-        if self.st["baseline_weekly"] is None and self.st["usage"].get("seven_day") is not None:
-            self.st["baseline_weekly"] = self.st["usage"]["seven_day"]
         self.save()
 
     def _forget(self) -> None:
@@ -216,12 +290,10 @@ class UsageGate:
 
     # -- the shared ledger -------------------------------------------------
     def _take(self, L: dict) -> None:
-        """Adopt the ledger's reading if newer, and the global weekly baseline (latest week wins)."""
+        """Adopt the ledger's reading if newer."""
         mine, theirs = self.st["usage"] or {}, L.get("reading") or {}
         if theirs.get("read_at", 0) >= self._min_read_at and theirs.get("read_at", 0) > mine.get("read_at", 0):
             self.st["usage"] = json.loads(json.dumps(theirs))
-        if L.get("baseline_weekly") is not None and (L.get("week_reset") or 0) >= (self.st.get("week_reset") or 0):
-            self.st["baseline_weekly"], self.st["week_reset"] = L["baseline_weekly"], L.get("week_reset")
 
     def _sync(self) -> None:
         """Pull the shared state: newer reading, live leases' outstanding grant, owner activity."""
@@ -234,6 +306,14 @@ class UsageGate:
             self._take(L)
             self.outstanding = Ledger.outstanding(L)
             self.active = owner_active(L, now, u["owner_active"], self._local)
+            self._taint(L, self.active)
+
+    @staticmethod
+    def _taint(L: dict, active: str | None) -> None:
+        """While the owner works, a run's rise in utilization is not all its own: do not calibrate from it."""
+        if active:
+            for lease in L["leases"].values():
+                lease["solo"] = False
 
     def _push(self) -> None:
         if not self.ledger:
@@ -241,9 +321,6 @@ class UsageGate:
         u = self.u
         with self.ledger.locked() as L:
             Ledger.record(L, self.st["usage"], self.now(), float(u["owner_active"]["foreign_min_rise"]))
-            if self.st.get("baseline_weekly") is not None and (
-                    L.get("baseline_weekly") is None or (self.st.get("week_reset") or 0) >= (L.get("week_reset") or 0)):
-                L["baseline_weekly"], L["week_reset"] = self.st["baseline_weekly"], self.st.get("week_reset")
 
     def _wait_until(self, end: float, control: Callable[[], str | None] | None) -> None:
         while self.now() < end:
@@ -255,27 +332,28 @@ class UsageGate:
     # -- the gate ----------------------------------------------------------
     def wait_for_room(self, control: Callable[[], str | None] | None = None,
                       claude_step: bool = True, max_age_s: float | None = None) -> None:
-        """Block until there is room under the ceilings; raise UsageHalt if there never will be,
-        UsageInterrupted if `control()` returns "paused"/"stopped" meanwhile.
-        With claude_step=False (the next step makes no Claude call) only the weekly limits apply and an
-        old reading is not refreshed. With a ledger, the 5-hour test counts the live runs' outstanding
-        grants as used, and lowers the ceiling by owner_active.reserve while the owner is working."""
+        """Block until every window has room; raise UsageInterrupted if `control()` returns
+        "paused"/"stopped" meanwhile. A limit is always waited out; UsageHalt only if the probe never works.
+        With claude_step=False (the next step makes no Claude call) it returns at once."""
         failed = 0
         while True:
             u = self.u
             c = control() if control else None
             if c:
                 raise UsageInterrupted(c)
+            self._report_ignored()
+            if not claude_step:
+                return
             self._sync()
             us = self.st["usage"]
             max_age = u["probe_max_age_s"] if max_age_s is None else max_age_s
-            if not us or (claude_step and self.now() - us.get("read_at", 0) > max_age):
+            if not us or self.now() - us.get("read_at", 0) > max_age:
                 self._forget()
                 try:
                     self.record_usage(self.probe())
                 except Exception as exc:  # noqa: BLE001 - probe failures are retried
                     if not self.st["usage"]:
-                        failed += 1
+                        failed += not self._limited
                         if failed > 36:
                             raise UsageHalt(f"usage probe keeps failing: {exc}") from exc
                         self.log("usage_probe_failed", {"error": str(exc)[:200]})
@@ -283,53 +361,37 @@ class UsageGate:
                         continue
                 self._sync()
                 us = self.st["usage"]
-            five, week = us.get("five_hour") or 0, us.get("seven_day") or 0
-            base = self.st["baseline_weekly"] or 0
-            if week >= u["weekly_ceiling"]:
-                raise UsageHalt(f"weekly usage {week:.0%} reached the ceiling {u['weekly_ceiling']:.0%}")
-            week_reset = (us.get("resets") or {}).get("seven_day")
-            if week_reset and self.st.get("week_reset") and week_reset > self.st["week_reset"] + 60:
-                self.st["baseline_weekly"] = base = week  # a new week began: the share renews
-            if week_reset:
-                self.st["week_reset"] = week_reset
-            self.save()
-            if week - base >= u["weekly_share"]:
-                if week_reset and week_reset > self.now():
-                    self.log("usage_wait_weekly", {"used": week - base, "until": week_reset})
-                    self._wait_until(min(week_reset + 60, self.now() + 600), control)
-                    if self.now() > week_reset:
-                        self._forget()
-                    continue
-                raise UsageHalt(f"workflow has used {week - base:.0%} of the weekly limit "
-                                f"(share {u['weekly_share']:.0%})")
-            if not claude_step:
-                return
-            reset = (us.get("resets") or {}).get("five_hour")
-            if reset and reset <= self.now():
-                self._forget()  # that window is over
+            now = self.now()
+            if any(t and us.get("read_at", 0) < t <= now for t in (us.get("resets") or {}).values()):
+                self._forget()  # a window ended since that reading
                 continue
-            reserve = float(u["owner_active"]["reserve"]) if self.active else 0.0
-            ceiling = five_hour_ceiling(u, reset, self.now()) - reserve
-            if five + self.outstanding < ceiling:
+            L = self.ledger.read() if self.ledger else None
+            windows = window_states(u, us, L, now)
+            full = [w for w in windows if w["head"] <= 1e-9]
+            if not full:
+                self._limited = False
                 return
-            end = max(self.now() + 60, resume_at(u, five + self.outstanding + reserve, reset or 0))
-            if self.outstanding or self.active:  # live runs may end, the owner may stop: look again sooner
-                end = min(end, self.now() + 300)
-            self.log("usage_wait_5h", {"five_hour": five, "ceiling": ceiling, "until": end,
-                                       "window_resets": reset, "outstanding": round(self.outstanding, 4),
-                                       "owner_active": self.active})
+            self._limited = True
+            end = wake_at(u, windows, 0.0, now)
+            if self.outstanding or self.active:  # live runs may end: look again sooner
+                end = min(end, now + 300)
+            w = max(full, key=lambda w: w["reset"] or 0)
+            self.log("usage_wait", {"window": w["name"], "used": round(w["used"], 4), "total": w["total"],
+                                    "allowance": round(w["allowance"], 4), "until": end,
+                                    "window_resets": w["reset"], "outstanding": round(self.outstanding, 4),
+                                    "owner_active": self.active})
             self._wait_until(end, control)
             self._forget()  # re-probe: the window may have reset, or more may have been used
 
     # -- per-run grants ----------------------------------------------------
     def acquire(self, label: str, kind: str = "worker", control: Callable[[], str | None] | None = None,
                 ttl_s: float | None = None, pid: int | None = None, min_usd: float = 0.0) -> Lease:
-        """Block until a run may launch, then grant it a slice of the remaining 5-hour room.
+        """Block until a run may launch, then grant it a slice of the remaining room.
 
-        The slice is run_share (owner_active.run_share while the owner works) of the headroom
-        ceiling(t) - usage - outstanding grants; it becomes the run's --max-budget-usd through the learned
-        $-per-window, clamped to [min_run_usd, call_guard_usd] but never more than the headroom itself.
-        Below min_run_pct, or with less than min_run_usd of headroom, it waits instead.
+        The slice is run_share (owner_active.run_share while the owner works) of the smallest headroom in $ over
+        all windows (window_states); it becomes the run's --max-budget-usd, clamped to
+        [min_run_usd, call_guard_usd] but never more than the headroom itself. Below min_run_pct (of a 5-hour
+        window), or with less than min_run_usd of headroom, it waits instead.
         Without a ledger: wait_for_room, then a lease of call_guard_usd (the old behaviour)."""
         while True:
             u = self.u
@@ -342,37 +404,38 @@ class UsageGate:
             with self.ledger.locked() as L:
                 Ledger.prune(L, now)
                 self._take(L)
-                us = self.st["usage"]
-                five, reset = us.get("five_hour") or 0.0, (us.get("resets") or {}).get("five_hour")
                 out = Ledger.outstanding(L)
                 active = owner_active(L, now, oa, self._local)
-                reserve = float(oa["reserve"]) if active else 0.0
-                head = five_hour_ceiling(u, reset, now) - reserve - five - out
+                self._taint(L, active)
+                windows = window_states(u, self.st["usage"], L, now)
                 share = float(oa["run_share"] if active else u["run_share"])
-                pct = head * share
-                per_window = float((L.get("calib") or {}).get("usd_per_window") or u["usd_per_window"])
-                # never launch with less than the step needs; capped at what an empty window could grant
-                most = min(guard, max(0.0, five_hour_ceiling(u, reset, now) - reserve) * share * per_window)
+                per_window = usd_per_window(u, L, "five_hour")
+                head_usd = min((w["head"] * w["usd_per_window"] for w in windows), default=guard)
+                usd_share = head_usd * share
+                # never launch with less than the step needs; capped at what empty windows could grant
+                most = min([guard] + [w["allowance"] * w["usd_per_window"] * share for w in windows])
                 floor = min(max(float(u["min_run_usd"]), float(min_usd)), most)
-                if (pct >= float(u["min_run_pct"]) and head * per_window >= floor
-                        and (not min_usd or pct * per_window >= floor)):
-                    usd = math.floor(min(guard, max(floor, pct * per_window)) * 100 + 1e-6) / 100  # never round up
+                least = float(u["min_run_pct"]) * per_window
+                if usd_share >= least and head_usd >= floor and (not min_usd or usd_share >= floor):
+                    usd = math.floor(min(guard, max(floor, usd_share)) * 100 + 1e-6) / 100  # never round up
                     lid = Ledger.add_lease(L, label=label, kind=kind, pct=usd / per_window, usd=usd, now=now,
                                            ttl_s=float(ttl_s or u["lease_ttl_s"]), pid=pid)
-                    grant = {"label": label, "usd": usd, "pct": round(usd / per_window, 4), "five_hour": five,
-                             "headroom": round(head, 4), "outstanding": round(out, 4), "owner_active": active,
-                             "usd_per_window": per_window}
+                    if active:
+                        L["leases"][lid]["solo"] = False
+                    grant = {"label": label, "usd": usd, "pct": round(usd / per_window, 4),
+                             "five_hour": self.st["usage"].get("five_hour"), "headroom_usd": round(head_usd, 2),
+                             "outstanding": round(out, 4), "owner_active": active, "usd_per_window": per_window}
                     lease = Lease(lid, usd / per_window, usd, self)
                 else:
                     lease = None
             if lease:
                 self.log("usage_grant", grant)
                 return lease
-            need = five + out + reserve + max(max(float(u["min_run_pct"]), min_usd / per_window) / max(share, 1e-6),
-                                              min(float(u["min_run_usd"]), most) / per_window)
-            end = max(now + 60, min(resume_at(u, need, reset or 0), now + 300))
-            self.log("usage_wait_grant", {"label": label, "five_hour": five, "headroom": round(head, 4),
+            need = max(max(least, min_usd) / max(share, 1e-6), floor)
+            end = min(wake_at(u, windows, need, now), now + 300)
+            self.log("usage_wait_grant", {"label": label, "headroom_usd": round(head_usd, 2),
                                           "outstanding": round(out, 4), "owner_active": active, "until": end})
+            self._limited = True
             self._wait_until(end, control)
             self._forget()
 
@@ -390,6 +453,10 @@ class UsageGate:
             return
         with self.ledger.locked() as L:
             self._push_into(L)
+            rec = L["leases"].get(lease.id)
+            if cost_usd is None and rec and rec.get("result"):
+                cost_usd = result_cost(rec["result"])
+            self._taint(L, owner_active(L, self.now(), self.u["owner_active"], self._local))
             Ledger.end_lease(L, lease.id, self.now(), cost_usd)
 
     def _push_into(self, L: dict) -> None:
@@ -404,6 +471,17 @@ def _duration(text: str) -> float:
     return float(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400, "": 60}[m.group(2)]
 
 
+def ignored_keys(u: dict) -> list[str]:
+    """Removed settings that a config still carries."""
+    return [k for k in REMOVED if (k.split(".")[1] in u["owner_active"] if "." in k else k in u)]
+
+
+def window_line(w: dict) -> str:
+    return (f"{w['name']}: total {w['total']:.0%}; campaigns {w['used']:.0%} of {w['allowance']:.0%} allowed"
+            f" (${w['usd_per_window']:g} per window)"
+            + (f", resets {_clock(w['reset'])}" if w["reset"] else ", reset unknown"))
+
+
 def status_lines(ledger: Ledger, cfg: dict | None = None, now: float | None = None,
                  local: Callable[[float, float], str | None] | None = None) -> list[str]:
     """Human summary of the shared budget: usage, ceiling now, live leases, calibration, owner activity."""
@@ -416,15 +494,14 @@ def status_lines(ledger: Ledger, cfg: dict | None = None, now: float | None = No
         active = owner_active(L, now, u["owner_active"], local)
         leases = list(L["leases"].values())
         calib = L.get("calib") or {}
-    reset = (r.get("resets") or {}).get("five_hour")
-    ceiling = five_hour_ceiling(u, reset, now) - (u["owner_active"]["reserve"] if active else 0)
-    lines = [f"5h usage {(r.get('five_hour') or 0):.0%}, week {(r.get('seven_day') or 0):.0%}"
-             + (f" (read {int((now - r['read_at']) / 60)} min ago)" if r.get("read_at") else " (no reading yet)"),
-             f"ceiling now {ceiling:.0%}" + (f", window resets {_clock(reset)}" if reset else "")
-             + f"; outstanding grants {out:.0%}",
-             f"owner: {'ACTIVE: ' + active if active else 'idle'}",
-             f"$ per 5h window: {calib.get('usd_per_window') or u['usd_per_window']:g}"
-             + (f" (learned from {calib['n']} run(s))" if calib.get("n") else " (seed; not yet learned)")]
+        windows = window_states(u, r, L, now)
+    lines = [f"reading {int((now - r['read_at']) / 60)} min old" if r.get("read_at") else "no reading yet"]
+    lines += [window_line(w) for w in windows]
+    lines += [f"outstanding grants {out:.0%}", f"owner: {'ACTIVE: ' + active if active else 'idle'}",
+              f"$ per 5h window: {calib.get('usd_per_window') or u['usd_per_window']:g}"
+              + (f" (learned from {calib['n']} run(s))" if calib.get("n") else " (seed; not yet learned)")]
+    if ignored_keys(u):
+        lines.append(f"ignored settings (removed): {', '.join(ignored_keys(u))}")
     for le in leases:
         lines.append(f"  live: {le['label']} ${le['usd']:g} ({le['pct']:.1%} of window) since {_clock(le['t'])}")
     return lines
@@ -442,7 +519,7 @@ def main(argv: list[str] | None = None) -> int:
         until = time.time() + _duration(argv[1] if len(argv) > 1 else "2h")
         with ledger.locked() as L:
             L["busy_until"] = until
-        print(f"campaigns hold back until {_clock(until)} (python3 -m usage idle to end it)")
+        print(f"owner marked busy until {_clock(until)} (python3 -m usage idle to end it)")
     elif cmd == "idle":
         with ledger.locked() as L:
             L["busy_until"] = None

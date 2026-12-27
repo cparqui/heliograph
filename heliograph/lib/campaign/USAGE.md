@@ -10,8 +10,8 @@ ledger (`lib/ledger.py`) and an owner-activity check (`lib/activity.py`).
 Every campaign, `run-epic` and experiment series on the machine shares
 `~/.heliograph/usage/ledger.json` (`HELIOGRAPH_USAGE_DIR` moves it; `HELIOGRAPH_USAGE_DIR=off` turns it off and
 each gate works alone, as before). Under an flock it holds the latest reading (one probe serves every run),
-the weekly baseline (the weekly share counts all runs together), the live **leases**, the learned
-**$ per 5-hour window** and the owner's busy flag.
+what finished runs cost (**spend**), the live **leases**, the learned
+**$ per window** and the owner's busy flag.
 
 ## What it decides
 
@@ -21,12 +21,12 @@ the weekly baseline (the weekly share counts all runs together), the live **leas
    lease before every worker dispatch and the experiment driver before every Claude call. The lease is the
    run's `--max-budget-usd`, so a running worker can no longer spend past what the window has room for.
 
-A grant is `run_share` (0.5) of the headroom `ceiling(t) - usage - outstanding`, where *outstanding* is what
-live leases were granted minus how far usage has risen since the oldest of them started. It is turned into
-dollars with the learned `$ per window` and clamped to `[min_run_usd, call_guard_usd]`; a grant never exceeds the
+A grant is `run_share` (0.5) of the smallest headroom in dollars over all windows (see Rules). A window's headroom
+is the smaller of `allowance - our usage` and `1 - total utilization - outstanding`, where *outstanding* is what
+live leases were granted minus how far 5-hour usage has risen since the oldest of them started. The grant is clamped to `[min_run_usd, call_guard_usd]`; a grant never exceeds the
 headroom itself. Below `min_run_pct` (2% of the window), or with less than `min_run_usd` of headroom, the run
 waits instead of launching (if even an empty window could not grant `min_run_usd`, that largest grant is enough). Two campaigns started together therefore split one
-budget instead of each spending up to the ceiling.
+budget instead of each spending up to the allowance.
 
 A lease ends when its run ends: the experiment driver releases it with the call's cost; a dispatched worker
 writes `<log>.result.json` (`skills/dispatch/run_worker.sh` runs it with `--output-format json`; the log stays
@@ -35,8 +35,7 @@ whose run never reports back expires after `lease_ttl_s`; one tied to a pid ends
 
 **Calibration.** When a run that had the window to itself ends, `cost / usage rise` is one sample of
 "$ per window"; the ledger keeps an average (`calib.usd_per_window`, seeded by `usd_per_window`). Overlapping
-runs or a rise caused by the owner give no sample, and owner usage can only make the estimate smaller, so
-grants err on the small side.
+runs and runs during detected owner activity give no sample (see the error notes below).
 
 ## How usage is read
 
@@ -50,27 +49,50 @@ failures.
 
 ## Rules
 
-- **5-hour window:** the ceiling stays at `five_hour_ceiling` (50%) until `five_hour_ramp_start` of the window
-  has passed (0.5: the first 2.5 hours), then rises linearly to `five_hour_ceiling_at_reset` (100% when it
-  resets), so by the end runs may use all that is left. The ceiling applies to total window usage, yours and
-  the campaigns' together. Usage plus outstanding grants at or above it: the gate sleeps until the ceiling
-  passes them, a lease ends or the window resets (at most 5 minutes while leases are live or the owner is
-  active), then re-probes.
-- **Weekly ceiling:** utilization >= `weekly_ceiling` raises `UsageHalt`.
-- **Weekly share:** once all runs together have used `weekly_share` of the weekly limit (utilization minus the
-  shared baseline; renewed when a new week begins) the gate waits for the weekly reset (halts if the reset is
-  unknown or passed).
+One rule for **every limit window** the probe reports (`five_hour`, `seven_day`, `seven_day_opus`, ...), each
+with its own length (read from its name) and reset:
+
+- **Allowance:** campaigns may themselves use up to `five_hour_ceiling` (50%) of the window until
+  `five_hour_ramp_start` (half) of it has passed, then the allowance rises linearly to
+  `five_hour_ceiling_at_reset` (100%) at the reset. The keys say `five_hour_` for compatibility; they apply to
+  all windows. Unknown reset or window length: the flat 50%.
+- **The owner's usage does not count** against the allowance.
+- **Hard bound:** total utilization plus outstanding grants never goes past 100%.
+- A limit is always **waited out**, never a failure: the gate sleeps until the allowance passes our usage, a
+  lease ends or the window resets (at most 5 minutes while leases are live or the owner is active), then
+  re-probes. `UsageHalt` is raised only when the probe keeps failing outside a limit wait.
 - While sleeping the gate polls a `control()` callable (PAUSE/STOP files); it raises
   `UsageInterrupted("paused"|"stopped")`.
+
+## How campaign usage is estimated
+
+The probe reports only total utilization, so our part is estimated per window:
+
+    ours = min(total, spend in the window / $ per window) + live grants
+
+- **Spend** is the cost of finished leased runs, kept in the ledger for 32 days. A run that spans the window's
+  start counts pro rata by time. With an unknown reset, the last window-length of spend counts.
+- **$ per window** is learned from runs that ran alone while the owner did not look active. The 5-hour value
+  takes one sample per such run that moved usage at least 1 point; longer windows pool runs until they moved 2
+  points. Until learned: `usd_per_window` for 5 hours, 10 times the 5-hour value for longer windows.
+
+**Error.** This is an estimate, not a measurement. Utilization is reported in coarse steps (about 1 point), so
+a single calibration sample can be off by tens of percent; samples are smoothed (0.3 new, 0.7 old). Owner usage
+that goes unnoticed (another machine, claude.ai) during a solo run makes $ per window too small, so ours too
+big; runs that move usage by less than 1 point give no 5-hour sample, which leans the same way. The 10x seed
+for longer windows is a guess; a low guess holds back earlier, a high one later. Runs that end without a
+reported cost (killed, expired lease) count as nothing, and so do calls made without a lease. Without the
+ledger (`HELIOGRAPH_USAGE_DIR=off`) nothing is attributed and only the 100% bound holds. `python3 -m usage
+status` shows the estimate and the $ per window for each window.
 
 A `UsageHalt` becomes a parked result with reason `usage ceiling: ...` and `retry=True`: the item
 is stored as `paused`, the campaign halts as paused, and a later `run` retries it.
 
-## Owner activity: optionally hold back while you work
+## Owner activity
 
-By default campaigns keep running under the same ceiling and share while you work, so background work goes on,
-slowly, during interactive sessions. To hold back, set `owner_active.reserve` (lowers the ceiling while the owner
-counts as active) or a smaller `owner_active.run_share`. Running workers are never stopped. Active
+Campaigns keep running while you work, with no reserve held back. Running workers are never stopped. While you
+count as active, grants use `owner_active.run_share` (same as `run_share` by default: lower it to slow down) and
+runs are not used for calibration. Active
 means any of:
 
 - **Busy flag:** `python3 -m usage busy 2h` (from `heliograph/lib`); `python3 -m usage idle` ends it.
@@ -80,32 +102,32 @@ means any of:
 - **Usage nobody here explains:** the 5-hour usage rose by `foreign_min_rise` (1 point) between two readings
   while no lease was live: claude.ai, the phone, another machine. It counts for `hold_s` (20 min).
 
-`python3 -m usage status` prints usage, the ceiling now, outstanding grants, live leases, the learned
+`python3 -m usage status` prints each window's total and campaign usage and allowance, outstanding grants, live leases, the learned
 $ per window and whether (and why) the owner counts as active.
 
 ## Config (`usage:` in `.heliograph/campaign.yaml`; `usage:` in a series' goals.yaml)
 
 | key | default | meaning |
 |---|---|---|
-| `five_hour_ceiling` | 0.50 | flat ceiling from the start of the 5-hour window |
-| `five_hour_ramp_start` | 0.5 | fraction of the window after which the ceiling starts to rise |
-| `five_hour_ceiling_at_reset` | 1.00 | ceiling when it resets |
-| `weekly_ceiling` | 0.70 | halt at this weekly utilization |
-| `weekly_share` | 0.30 | share of the weekly limit all runs may use before waiting for the reset |
+| `five_hour_ceiling` | 0.50 | campaigns' allowance in the first part of every window |
+| `five_hour_ramp_start` | 0.5 | fraction of the window after which the allowance starts to rise |
+| `five_hour_ceiling_at_reset` | 1.00 | allowance when the window resets |
 | `call_guard_usd` | 6 | upper bound on one run's `--max-budget-usd` |
 | `probe_max_age_s` | 600 | re-probe when the reading is older |
 | `grant_max_age_s` | 120 | re-probe before a grant when the reading is older |
 | `run_share` | 0.5 | share of the current headroom one run may be granted |
 | `min_run_pct` | 0.02 | wait rather than launch a run with less than this fraction of the window |
 | `min_run_usd` | 1.5 | smallest `--max-budget-usd` granted (less only if an empty window could not grant it) |
-| `usd_per_window` | 100 | seed for "$ that fill the 5-hour window" until runs have calibrated it |
+| `usd_per_window` | 100 | seed for "$ that fill the 5-hour window" until runs have calibrated it (x10 for longer windows) |
 | `lease_ttl_s` | 7200 | a lease whose run never reports back is dropped after this |
-| `owner_active.reserve` | 0 | ceiling is lowered by this while the owner is active |
 | `owner_active.run_share` | 0.5 | `run_share` while the owner is active |
 | `owner_active.hold_s` | 1200 | unexplained usage counts as activity for this long |
 | `owner_active.local_idle_s` | 600 | a local session counts if its transcript changed this recently |
 | `owner_active.foreign_min_rise` | 0.01 | smallest unexplained rise that counts |
 | `owner_active.detect_local` | true | look for local interactive sessions |
+
+`weekly_share`, `weekly_ceiling` and `owner_active.reserve` were removed. Configs and goals.yaml files that still
+set them load; the gate logs them as ignored (`usage status` lists them too).
 
 ## What is waiting on me? (`campaign todo`)
 

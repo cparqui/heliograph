@@ -32,8 +32,6 @@ usage:                           # fractions of the subscription limits; copy th
   five_hour_ceiling: 0.50        # shared with every campaign through the usage ledger (USAGE.md)
   five_hour_ramp_start: 0.50     # the ceiling stays flat for this fraction of the window, then rises
   five_hour_ceiling_at_reset: 1.00
-  weekly_ceiling: 0.70
-  weekly_share: 0.30
   call_guard_usd: 6
 
 models:                          # FROM-SOURCE

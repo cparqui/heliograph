@@ -6,7 +6,7 @@ One JSON file, guarded by an flock, holds what all runs must agree on:
 - ``history``: recent readings, used to see usage rise while no run of ours is live (owner activity);
 - ``leases``: the budget each live run was granted before it launched (fraction of the 5-hour window + $ cap);
 - ``calib``: how many USD of API-equivalent spend fill the whole 5-hour window, learned from finished runs;
-- ``baseline_weekly`` / ``week_reset``: the weekly share is counted across all runs, not per campaign;
+- ``spend``: what our finished runs cost, kept long enough for the longest window (campaign-attributed usage);
 - ``busy_until``: the owner said "I'm working" (``python3 -m usage busy 2h``).
 
 Location: ``$HELIOGRAPH_USAGE_DIR/ledger.json``, default ``~/.heliograph/usage/ledger.json``.
@@ -24,6 +24,9 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 HISTORY_S = 8 * 3600
+SPEND_S = 32 * 86400        # longer than the longest limit window
+SPEND_MAX = 20000
+SAMPLE_RISE = 0.02         # longer windows move slowly: pool solo runs until they rose this much
 SOLO_SLACK_S = 60          # a reading taken this soon after a lease ended may still be catching up with it
 
 
@@ -48,8 +51,8 @@ def _pid_alive(pid: Any) -> bool:
 
 
 def _empty() -> dict:
-    return {"reading": {}, "history": [], "leases": {}, "calib": {}, "baseline_weekly": None,
-            "week_reset": None, "foreign": {}, "busy_until": None, "last_lease_end": None, "spend": []}
+    return {"reading": {}, "history": [], "leases": {}, "calib": {},
+            "foreign": {}, "busy_until": None, "last_lease_end": None, "spend": []}
 
 
 class Ledger:
@@ -132,7 +135,9 @@ class Ledger:
         st["leases"][lid] = {"label": label, "kind": kind, "pct": round(pct, 4), "usd": round(usd, 2), "t": now,
                              "until": now + ttl_s, "five0": reading.get("five_hour"),
                              "reset0": (reading.get("resets") or {}).get("five_hour"),
-                             "solo": not st["leases"], "pid": pid, "result": None}
+                             "solo": not st["leases"], "pid": pid, "result": None,
+                             "at0": {k: [v, (reading.get("resets") or {}).get(k)] for k, v in reading.items()
+                                     if k not in ("resets", "read_at", "five_hour") and isinstance(v, (int, float))}}
         return lid
 
     @staticmethod
@@ -144,11 +149,14 @@ class Ledger:
         st["last_lease_end"] = max(st.get("last_lease_end") or 0, now)
         if cost_usd is None:
             return lease
-        st["spend"] = ([s for s in st.get("spend") or [] if s[0] > now - HISTORY_S] + [[now, cost_usd, lease["label"]]])[-500:]
+        st["spend"] = ([s for s in st.get("spend") or [] if s[0] > now - SPEND_S]
+                       + [[now, cost_usd, lease["label"], lease["t"]]])[-SPEND_MAX:]
         reading = st["reading"] or {}
         five, reset = reading.get("five_hour"), (reading.get("resets") or {}).get("five_hour")
         foreign_at = (st.get("foreign") or {}).get("last_at") or 0
         fresh = reading.get("read_at", 0) >= lease["t"] and reading.get("read_at", 0) <= now + SOLO_SLACK_S
+        if lease.get("solo") and fresh and foreign_at < lease["t"] and cost_usd > 0:
+            Ledger._calibrate_longer(st, lease, cost_usd, alpha)
         if (lease.get("solo") and fresh and five is not None and lease.get("five0") is not None
                 and reset == lease.get("reset0") and foreign_at < lease["t"]):
             rise = five - float(lease["five0"])
@@ -160,6 +168,33 @@ class Ledger:
                 c["n"] = int(c.get("n", 0)) + 1
                 c["last_sample"] = round(sample, 2)
         return lease
+
+    @staticmethod
+    def _calibrate_longer(st: dict, lease: dict, cost_usd: float, alpha: float) -> None:
+        """$ per window for every window but the 5-hour one, pooled over solo runs (see SAMPLE_RISE)."""
+        reading = st["reading"] or {}
+        for name, (before, reset) in (lease.get("at0") or {}).items():
+            after = reading.get(name)
+            if before is None or after is None or (reading.get("resets") or {}).get(name) != reset or after < before:
+                continue
+            c = st.setdefault("calib", {}).setdefault("windows", {}).setdefault(name, {})
+            c["cost"], c["rise"] = c.get("cost", 0.0) + cost_usd, c.get("rise", 0.0) + after - before
+            if c["rise"] < SAMPLE_RISE - 1e-9:
+                continue
+            sample, old = min(100000.0, max(5.0, c["cost"] / c["rise"])), c.get("usd_per_window")
+            c.update(usd_per_window=round(sample if old is None else (1 - alpha) * old + alpha * sample, 2),
+                     n=int(c.get("n", 0)) + 1, cost=0.0, rise=0.0)
+
+    @staticmethod
+    def spent_usd(st: dict, since: float) -> float:
+        """Cost of our finished runs after `since`; a run spanning `since` counts pro rata."""
+        total = 0.0
+        for entry in st.get("spend") or []:
+            end, cost = entry[0], entry[1]
+            start = entry[3] if len(entry) > 3 else end
+            if end >= since:
+                total += cost * (1.0 if start >= since else (end - since) / (end - start))
+        return total
 
     @staticmethod
     def prune(st: dict, now: float, read_cost: Callable[[str], float | None] | None = None) -> list[dict]:
