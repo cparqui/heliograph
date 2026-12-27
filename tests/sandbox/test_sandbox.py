@@ -127,6 +127,34 @@ def test_bad_config_is_rejected(old, new):
         parse(CONFIG.replace(old, new, 1))
 
 
+def test_gpus_are_off_by_default_and_inherited():
+    text = CONFIG + "  gpu: {extends: unit, gpus: all}\n  two: {extends: gpu, gpus: 2}\n  none: {extends: gpu, gpus: 0}\n"
+    assert [parse(text, n).gpus for n in ("unit", "gpu", "two", "none")] == ["", "all", "2", ""]
+
+
+@pytest.mark.parametrize("value", ["true", "yes", "-1", "1.5", "'1'", "'device=0'", "[0]", "null"])
+def test_bad_gpus_is_rejected(value):
+    with pytest.raises(ConfigError, match="gpus"):
+        parse(CONFIG + f"  gpu: {{extends: unit, gpus: {value}}}\n", "unit")
+
+
+@pytest.mark.parametrize("value", ["all", "2", None])
+def test_gpus_reach_only_the_sandbox_container(repo, fake, value):
+    if value:
+        (repo / ".heliograph" / "sandbox.yaml").write_text(CONFIG.replace("    env_files:", f"    gpus: {value}\n    env_files:"))
+        git(repo, "commit", "-am", "gpus")
+    fake.fail = {"image inspect": ("no such image", 9)}  # so the image is built too
+    with sandbox(repo, fake) as sb:
+        sb.deploy()
+    with_gpus = [c for c in fake.calls if "--gpus" in c]
+    if value is None:
+        assert not with_gpus
+    else:
+        assert len(with_gpus) == 1 and with_gpus[0].startswith(f"docker run --gpus {value} -d ")
+    assert any(c.startswith("docker build") for c in fake.calls)
+    assert any(c.startswith("docker run --rm") for c in fake.calls)  # the helpers did run
+
+
 def sandbox(repo, fake, **kw):
     return Sandbox(repo, backend=ContainerBackend(fake), name="t1", **kw)
 
@@ -150,7 +178,7 @@ def test_lifecycle_and_container_options(repo, fake):
 def test_network_allowed_and_disk_unsupported(repo, fake):
     fake.fail["--storage-opt"] = ("--storage-opt is supported only for ...", 1)
     with sandbox(repo, fake, profile="net") as sb:
-        assert sb.instance.unenforced == ["disk"]
+        assert sb.instance.unenforced == ["network", "disk"]
     assert all("--network bridge" in c for c in fake.having("docker run -d"))
 
 
@@ -335,3 +363,32 @@ def test_not_ready_when_the_ready_command_times_out(repo, fake, tmp_path):
     fake.raise_on["make ready"] = SandboxError("timed out after 1s")
     with box(repo, fake, tmp_path) as sb, pytest.raises(SandboxError, match="(?s)not ready.*timed out.*no \\*.log"):
         sb.deploy()
+
+
+@pytest.mark.parametrize("network", [
+    "{hosts: ['pypi.org']}",
+    "{hosts: ['*.pypi.org:443']}",
+    "{hosts: ['10.0.0.1:443']}",
+    "{hosts: ['localhost:443']}",
+    "{build_hosts: ['pypi.org:0']}",
+    "{build_hosts: ['pypi.org:70000']}",
+    "{docker: [host]}",
+    "{docker: [bridge]}",
+    "{allow: ['*'], hosts: ['pypi.org:443']}",
+    "{allow: ['*'], docker: [db]}",
+])
+def test_bad_network_lists(network):
+    with pytest.raises(ConfigError):
+        parse(f"profiles: {{a: {{image: x, network: {network}}}}}", "a")
+
+
+def test_network_lists():
+    p = parse("profiles: {a: {image: x, network: {docker: [db], hosts: ['Host.Local:11434'], "
+              "build_hosts: ['pypi.org:443']}}}", "a")
+    assert (p.docker, p.hosts, p.build_hosts) == (("db",), (("host.local", 11434),), (("pypi.org", 443),))
+
+
+def test_unrestricted_is_reported(repo, fake, capsys):
+    with sandbox(repo, fake, profile="net"):
+        pass
+    assert "UNRESTRICTED" in capsys.readouterr().err

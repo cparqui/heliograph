@@ -26,8 +26,6 @@ max_consecutive_failures: 2
 usage:
   five_hour_ceiling: 0.60
   five_hour_ceiling_at_reset: 0.90
-  weekly_ceiling: 0.70
-  weekly_share: 0.30
   call_guard_usd: 6
 models: {analyze: opus, plan: opus, implement: sonnet}
 scorer:
