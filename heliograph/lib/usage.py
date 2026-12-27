@@ -10,6 +10,7 @@ See heliograph/lib/campaign/USAGE.md.
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 import sys
@@ -25,7 +26,8 @@ from ledger import Ledger
 WINDOW_S = 5 * 3600
 
 DEFAULTS: dict[str, Any] = {
-    "five_hour_ceiling": 0.30,           # ceiling when the 5-hour window opens ...
+    "five_hour_ceiling": 0.50,           # flat ceiling from the moment the 5-hour window opens ...
+    "five_hour_ramp_start": 0.50,        # ... until this fraction of the window has passed, then ...
     "five_hour_ceiling_at_reset": 1.00,  # ... rising linearly to this when it resets
     "weekly_ceiling": 0.70,
     "weekly_share": 0.30,
@@ -34,13 +36,13 @@ DEFAULTS: dict[str, Any] = {
     # per-run grants (need the shared ledger)
     "run_share": 0.5,                    # a run may take at most this share of the current headroom
     "min_run_pct": 0.02,                 # wait rather than launch a run with less than this (window fraction)
-    "min_run_usd": 0.5,
+    "min_run_usd": 1.5,                  # never launch a run with less, unless no window could grant it
     "usd_per_window": 100.0,             # seed for $ that fill the 5-hour window; learned from finished runs
     "grant_max_age_s": 120,              # re-probe before a grant when the reading is older
     "lease_ttl_s": 7200,                 # a lease whose run never reports back is dropped after this
     "owner_active": {                    # hold back while the owner works (see lib/activity.py)
-        "reserve": 0.20,                 # lower the ceiling by this while the owner is active
-        "run_share": 0.25,               # and grant runs this share of the headroom instead
+        "reserve": 0.0,                  # lower the ceiling by this while the owner is active
+        "run_share": 0.5,                # and grant runs this share of the headroom instead
         "hold_s": 1200,                  # foreign usage counts as activity for this long
         "local_idle_s": 600,             # a local session counts if its transcript changed this recently
         "foreign_min_rise": 0.01,
@@ -80,23 +82,32 @@ def claude_probe() -> dict:
     return win
 
 
-def five_hour_ceiling(u: dict, reset: float | None, at: float) -> float:
-    """Ceiling at time `at`: rises linearly from `five_hour_ceiling` (window opens) to
-    `five_hour_ceiling_at_reset` (window resets); flat if the reset is unknown."""
+def _ramp(u: dict) -> tuple[float, float, float]:
+    """(flat ceiling, ceiling at reset, fraction of the window at which the ramp starts)."""
     start = u["five_hour_ceiling"]
-    end = u.get("five_hour_ceiling_at_reset", start)
+    ramp_start = float(u.get("five_hour_ramp_start", DEFAULTS["five_hour_ramp_start"]))
+    return start, u.get("five_hour_ceiling_at_reset", start), min(1.0, max(0.0, ramp_start))
+
+
+def five_hour_ceiling(u: dict, reset: float | None, at: float) -> float:
+    """Ceiling at time `at`: flat at `five_hour_ceiling` until `five_hour_ramp_start` of the window has
+    passed, then linear to `five_hour_ceiling_at_reset` (window resets); flat if the reset is unknown."""
+    start, end, ramp_start = _ramp(u)
     if not reset:
         return start
     elapsed = min(1.0, max(0.0, 1 - (reset - at) / WINDOW_S))
-    return start + (end - start) * elapsed
+    if elapsed <= ramp_start:
+        return start
+    return start + (end - start) * (elapsed - ramp_start) / (1 - ramp_start)
 
 
 def resume_at(u: dict, five: float, reset: float) -> float:
-    """When the rising ceiling passes the level `five` (if usage stays put), else just after the reset."""
-    start = u["five_hour_ceiling"]
-    end = u.get("five_hour_ceiling_at_reset", start)
+    """When the ceiling passes the level `five` (if usage stays put), else just after the reset."""
+    start, end, ramp_start = _ramp(u)
     if five < end and end > start:
-        return reset - WINDOW_S * (1 - max(0.0, five - start) / (end - start)) + 60
+        # below the flat ceiling there has been room since the window opened
+        passed = 0.0 if five < start else ramp_start + (1 - ramp_start) * (five - start) / (end - start)
+        return reset - WINDOW_S * (1 - passed) + 60
     return reset + 60
 
 
@@ -317,7 +328,8 @@ class UsageGate:
 
         The slice is run_share (owner_active.run_share while the owner works) of the headroom
         ceiling(t) - usage - outstanding grants; it becomes the run's --max-budget-usd through the learned
-        $-per-window, clamped to [min_run_usd, call_guard_usd]. Below min_run_pct it waits instead.
+        $-per-window, clamped to [min_run_usd, call_guard_usd] but never more than the headroom itself.
+        Below min_run_pct, or with less than min_run_usd of headroom, it waits instead.
         Without a ledger: wait_for_room, then a lease of call_guard_usd (the old behaviour)."""
         while True:
             u = self.u
@@ -341,9 +353,10 @@ class UsageGate:
                 per_window = float((L.get("calib") or {}).get("usd_per_window") or u["usd_per_window"])
                 # never launch with less than the step needs; capped at what an empty window could grant
                 most = min(guard, max(0.0, five_hour_ceiling(u, reset, now) - reserve) * share * per_window)
-                floor = max(float(u["min_run_usd"]), min(float(min_usd), most))
-                if pct >= float(u["min_run_pct"]) and (not min_usd or pct * per_window >= floor):
-                    usd = round(min(guard, max(floor, pct * per_window)), 2)
+                floor = min(max(float(u["min_run_usd"]), float(min_usd)), most)
+                if (pct >= float(u["min_run_pct"]) and head * per_window >= floor
+                        and (not min_usd or pct * per_window >= floor)):
+                    usd = math.floor(min(guard, max(floor, pct * per_window)) * 100 + 1e-6) / 100  # never round up
                     lid = Ledger.add_lease(L, label=label, kind=kind, pct=usd / per_window, usd=usd, now=now,
                                            ttl_s=float(ttl_s or u["lease_ttl_s"]), pid=pid)
                     grant = {"label": label, "usd": usd, "pct": round(usd / per_window, 4), "five_hour": five,
@@ -355,7 +368,8 @@ class UsageGate:
             if lease:
                 self.log("usage_grant", grant)
                 return lease
-            need = five + out + reserve + max(float(u["min_run_pct"]), min_usd / per_window) / max(share, 1e-6)
+            need = five + out + reserve + max(max(float(u["min_run_pct"]), min_usd / per_window) / max(share, 1e-6),
+                                              min(float(u["min_run_usd"]), most) / per_window)
             end = max(now + 60, min(resume_at(u, need, reset or 0), now + 300))
             self.log("usage_wait_grant", {"label": label, "five_hour": five, "headroom": round(head, 4),
                                           "outstanding": round(out, 4), "owner_active": active, "until": end})

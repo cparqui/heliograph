@@ -1,4 +1,4 @@
-"""Machine-wide usage budget: shared ledger, per-run leases, the 30% -> 100% ramp, owner activity."""
+"""Machine-wide usage budget: shared ledger, per-run leases, the flat-then-ramp ceiling, owner activity."""
 import json
 
 import pytest
@@ -7,7 +7,8 @@ import activity
 from campaign.handlers import build
 from fakes import World
 from ledger import Ledger, result_cost
-from usage import DEFAULTS, UsageGate, UsageHalt, WINDOW_S, five_hour_ceiling, main as usage_main, status_lines
+from usage import (DEFAULTS, UsageGate, UsageHalt, WINDOW_S, five_hour_ceiling, main as usage_main,
+                   resume_at, status_lines)
 
 T0 = 1_800_000_000.0
 RESET = T0 + WINDOW_S  # the window opened at T0
@@ -39,19 +40,36 @@ def mk(tmp_path, clock, readings, local=None, log=None, **cfg):
 
 # --- the ramp -----------------------------------------------------------------------------------
 
-def test_default_ramp_starts_at_30_percent_and_reaches_100_at_reset():
-    assert five_hour_ceiling(DEFAULTS, RESET, T0) == pytest.approx(0.30)
-    assert five_hour_ceiling(DEFAULTS, RESET, T0 + WINDOW_S / 2) == pytest.approx(0.65)
+def test_default_ceiling_is_flat_for_the_first_half():
+    for frac in (0.0, 0.25, 0.5):
+        assert five_hour_ceiling(DEFAULTS, RESET, T0 + WINDOW_S * frac) == pytest.approx(0.50)
+
+
+def test_default_ceiling_ramps_over_the_second_half():
+    assert five_hour_ceiling(DEFAULTS, RESET, T0 + WINDOW_S * 0.75) == pytest.approx(0.75)
     assert five_hour_ceiling(DEFAULTS, RESET, RESET) == pytest.approx(1.0)
+
+
+def test_ceiling_is_flat_when_the_reset_is_unknown():
+    assert five_hour_ceiling(DEFAULTS, None, T0 + WINDOW_S) == 0.50
+
+
+@pytest.mark.parametrize("level,passed", [(0.2, 0.0), (0.5, 0.5), (0.75, 0.75)])
+def test_resume_at_matches_the_ceiling(level, passed):
+    assert resume_at(DEFAULTS, level, RESET) == pytest.approx(T0 + WINDOW_S * passed + 60)
+
+
+def test_resume_at_waits_for_the_reset_above_the_top():
+    assert resume_at(DEFAULTS, 1.0, RESET) == RESET + 60
 
 
 # --- grants -------------------------------------------------------------------------------------
 
 def test_grant_is_a_share_of_headroom_in_dollars(tmp_path):
     c = Clock()
-    g = mk(tmp_path, c, [win(0.10)], usd_per_window=40)
+    g = mk(tmp_path, c, [win(0.30)], usd_per_window=40)
     lease = g.acquire("E1/E1.1 start")
-    # headroom 0.30 - 0.10 = 0.20; run_share 0.5 -> 0.10 of the window = $4 at $40/window
+    # headroom 0.50 - 0.30 = 0.20; run_share 0.5 -> 0.10 of the window = $4 at $40/window
     assert lease.usd == pytest.approx(4.0) and lease.pct == pytest.approx(0.10)
     L = Ledger(tmp_path / "ledger.json").read()
     assert list(L["leases"].values())[0]["usd"] == 4.0
@@ -65,21 +83,40 @@ def test_grant_never_exceeds_call_guard(tmp_path):
 def test_two_runs_share_one_budget(tmp_path):
     """A second campaign (its own gate, same ledger) sees the first one's outstanding grant."""
     c = Clock()
-    a = mk(tmp_path, c, [win(0.10)], usd_per_window=40)
-    b = mk(tmp_path, c, [win(0.10)], usd_per_window=40)
+    a = mk(tmp_path, c, [win(0.30)], usd_per_window=40)
+    b = mk(tmp_path, c, [win(0.30)], usd_per_window=40)
     la = a.acquire("a")
     lb = b.acquire("b")
-    # b's headroom is 0.30 - 0.10 - 0.10 (a's grant) = 0.10 -> half of it
+    # b's headroom is 0.50 - 0.30 - 0.10 (a's grant) = 0.10 -> half of it ($2, above min_run_usd)
     assert la.usd == pytest.approx(4.0) and lb.usd == pytest.approx(2.0)
 
 
 def test_too_little_room_waits_for_the_ramp(tmp_path):
     c = Clock()
     waits = []
-    a = mk(tmp_path, c, [win(0.27)], usd_per_window=40, log=lambda e, d: waits.append(e))
-    la = a.acquire("a")   # headroom 0.03 -> half is 0.015 < min_run_pct 0.02: wait for the ramp to rise
+    a = mk(tmp_path, c, [win(0.47)], usd_per_window=100, log=lambda e, d: waits.append(e))
+    la = a.acquire("a")   # headroom 0.03 -> half is 0.015 < min_run_pct 0.02: wait for the ramp to start
     assert "usage_wait_grant" in waits and la.pct >= 0.02
-    assert T0 + 200 < c.t < T0 + 900
+    assert T0 + WINDOW_S / 2 < c.t < T0 + WINDOW_S / 2 + 900
+
+
+def test_small_share_is_raised_to_min_run_usd_within_the_headroom(tmp_path):
+    g = mk(tmp_path, Clock(), [win(0.45)], usd_per_window=40)
+    assert g.acquire("x").usd == 1.5       # headroom $2, half of it is below the minimum
+
+
+def test_no_launch_when_the_headroom_is_below_min_run_usd(tmp_path):
+    c = Clock()
+    g = mk(tmp_path, c, [win(0.47)], usd_per_window=40)
+    lease = g.acquire("x")                 # headroom $1.20: wait until the ramp makes it $1.50
+    assert c.t > T0 + WINDOW_S / 2 and lease.usd == 1.5
+    assert lease.usd <= (five_hour_ceiling(DEFAULTS, RESET, c.t) - 0.47) * 40
+
+
+def test_min_run_usd_above_what_an_empty_window_grants_still_launches(tmp_path):
+    c = Clock()
+    g = mk(tmp_path, c, [win(0.0)], usd_per_window=2)
+    assert g.acquire("x").usd == 0.5 and c.t == T0   # empty window: 0.50 * 0.5 share * $2
 
 
 def test_wait_for_room_counts_outstanding_grants(tmp_path):
@@ -172,25 +209,36 @@ def test_weekly_share_is_counted_from_one_shared_baseline(tmp_path):
 
 # --- owner activity -----------------------------------------------------------------------------
 
+HOLD_BACK = {"reserve": 0.20, "run_share": 0.25}
+
+
+def test_owner_active_does_not_hold_back_by_default(tmp_path):
+    c = Clock()
+    with Ledger(tmp_path / "ledger.json").locked() as L:
+        L["busy_until"] = c.t + 3600
+    g = mk(tmp_path, c, [win(0.30)], usd_per_window=40)
+    assert g.acquire("x").usd == pytest.approx(4.0) and c.t == T0
+
+
 def test_busy_flag_lowers_ceiling_and_share(tmp_path):
     c = Clock()
     with Ledger(tmp_path / "ledger.json").locked() as L:
         L["busy_until"] = c.t + 3600
-    g = mk(tmp_path, c, [win(0.0)], usd_per_window=100, call_guard_usd=100)
+    g = mk(tmp_path, c, [win(0.0)], usd_per_window=100, call_guard_usd=100, owner_active=HOLD_BACK)
     lease = g.acquire("x")
-    # ceiling 0.30 - reserve 0.20 = 0.10 headroom, share 0.25 -> 0.025
-    assert lease.pct == pytest.approx(0.025)
+    # ceiling 0.50 - reserve 0.20 = 0.30 headroom, share 0.25 -> 0.075
+    assert lease.pct == pytest.approx(0.075)
 
 
 def test_busy_owner_blocks_when_usage_is_above_reduced_ceiling(tmp_path):
     c = Clock()
     with Ledger(tmp_path / "ledger.json").locked() as L:
-        L["busy_until"] = c.t + 1800
+        L["busy_until"] = c.t + WINDOW_S
     events = []
-    g = mk(tmp_path, c, [win(0.15)], log=lambda e, d: events.append((e, d)))
-    g.wait_for_room()                      # 0.15 >= 0.30 - 0.20: waits until the reduced ceiling passes it
+    g = mk(tmp_path, c, [win(0.35)], log=lambda e, d: events.append((e, d)), owner_active=HOLD_BACK)
+    g.wait_for_room()                      # 0.35 >= 0.50 - 0.20: waits until the reduced ceiling passes it
     assert events[0][0] == "usage_wait_5h" and events[0][1]["owner_active"] == "owner marked busy"
-    assert c.t > T0 + 600 and five_hour_ceiling(DEFAULTS, RESET, c.t) - 0.20 > 0.15
+    assert c.t > T0 + WINDOW_S / 2 and five_hour_ceiling(DEFAULTS, RESET, c.t) - 0.20 > 0.35
 
 
 def test_usage_rising_while_no_run_is_live_marks_owner_active(tmp_path):
