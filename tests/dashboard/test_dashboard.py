@@ -159,3 +159,35 @@ def test_a9_every_link_and_asset_answers(proj):
         assert r.status_code < 400, url
         todo += re.findall(r'''(?:href|src|action)=["']?(/[^"' >]*)''', r.text)
     assert "/style.css" in seen and "/htmx.min.js" in seen
+
+
+def test_a5_dispatch_id_quoted_in_a_comment_is_linked(fresh_proj):
+    root, ids, c = fresh_proj
+    did = "2026-03-03T000000Z-cafe"   # no log files left
+    br(root, "comments", "add", ids["task"], "--actor", "w", "--message", f"dispatch_id={did}.")
+    assert f'href="/dispatches/{did}"' in c.get(f"/beads/{ids['task']}").text
+    page = c.get(f"/dispatches/{did}")
+    assert page.status_code == 200 and f'href="/beads/{ids["task"]}"' in page.text
+    assert c.get("/dispatches/2026-03-03T000000Z-0000").status_code == 404
+
+
+def test_a9_navigation_is_plain_page_loads(proj):
+    _, _, c = proj
+    assert "hx-boost" not in c.get("/todo").text
+
+
+def test_r03_campaign_counts_gates_under_its_epics_once(fresh_proj):
+    root, ids, c = fresh_proj
+    camp = root / "campaigns" / "c-demo-1"
+    (camp / "state.json").write_text('{"status": "running"}')
+    with (camp / "campaign.yaml").open("a") as f:   # a second node of the same epic
+        f.write(f"- id: {ids['epic']}#gate\n  epic: {ids['epic']}\n")
+    assert [t["ref"] for t in c.get("/api/todo").json()] == [ids["gate"]]
+    page = c.get("/campaigns").text
+    assert "epics 0/1 done, waiting on you: 1" in page
+
+
+def test_a6_search_matches_descriptions(fresh_proj):
+    root, ids, c = fresh_proj
+    br(root, "update", ids["task"], "--description", "mentions a zebrafish")
+    assert f'href="/beads/{ids["task"]}"' in c.get("/search?q=zebrafish").text
