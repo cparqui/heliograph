@@ -7,6 +7,9 @@ still moving).
 
 ## [Unreleased]
 
+- sandbox: `/results` is writable when the results directory is on NFS with root squash (that directory alone gets
+  group write and setgid). A service that never becomes ready now reports what `up` printed and the end of each
+  `*.log` in the results directory.
 - campaign: feature epics now build, test and fix in rounds, with stop rules, final integration and one
   `gate:build-to-deploy`; `python3 -m sandbox up|down <feature-id>` starts and removes the result.
 - qa: new `qa` role and one QA round, `python3 -m campaign.qa round <feature-id>`, against an approved charter.
