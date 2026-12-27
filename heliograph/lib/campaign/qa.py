@@ -268,7 +268,7 @@ Put reproduction scripts (.sh or .py) in {self.dir}/repro/. Keep {self.dir}/find
         confirmed, rejected = self.confirm(explored.pop("findings"))
         self.keep(confirmed, state)
         failed = [{"id": c["id"], "severity": c["severity"], "repo": c["repo"], "profile": c["profile"],
-                   "observed": c["output"][-500:]} for c in cases if c["exit"] != 0]
+                   "observed": c["output"][-2000:]} for c in cases if c["exit"] != 0]
         metrics = self.score(cases)
         open_ = failed + confirmed
         result = {"round": self.n, "commits": self.commits, "host": platform.node(), "metrics": metrics,
