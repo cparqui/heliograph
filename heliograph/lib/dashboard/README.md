@@ -11,8 +11,8 @@ PYTHONPATH=heliograph/lib python3 -m dashboard --project . snapshot --json
 Listens on `127.0.0.1:7340`. Set `bind: host:port` in `.heliograph/dashboard.yaml` to change it. There is no
 login, so reach it over an SSH tunnel or Tailscale and do not bind it to a shared network.
 
-Pages: `/todo`, `/campaigns`, `/epics`, `/issues`, `/search?q=`, `/beads/<id>` (also `/i/<id>`),
-`/campaigns/<id>`, `/agents/<name>`, `/dispatches/<id>`. JSON: `/api/todo`, `/api/snapshot`, `/beads/<id>.json`.
+Pages: `/todo`, `/campaigns`, `/epics`, `/issues`, `/search?q=`, `/i/<id>` (also `/beads/<id>`),
+`/campaigns/<id>`, `/agents/<name>`, `/dispatches/<id>`. JSON: `/api/todo`, `/api/snapshot`, `/i/<id>.json`.
 
 `static/htmx.min.js` is htmx 2.0.4 (0BSD), vendored.
 
