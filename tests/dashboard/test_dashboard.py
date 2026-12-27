@@ -1,7 +1,10 @@
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -87,3 +90,72 @@ def test_bad_items_do_not_take_pages_down(proj):
         assert c.get("/campaigns/c-demo-1").status_code == 200
     finally:
         f.write_text(old)
+
+
+@pytest.fixture
+def fresh_proj(tmp_path):
+    ids = seed(tmp_path / "p")
+    return tmp_path / "p", ids, TestClient(create_app(tmp_path / "p"))
+
+
+def br(root, *args):
+    return subprocess.run(["br", *args], cwd=root, check=True, capture_output=True, text=True).stdout
+
+
+def test_a5_ids_after_escapes_and_in_nested_data_are_linked(fresh_proj):
+    root, ids, c = fresh_proj
+    task, link = ids["task"], f'href="/beads/{ids["task"]}"'
+    br(root, "comments", "add", task, "--actor", "w", "--message", f"first\\n{task} literal")
+    camp = root / "campaigns" / "c-demo-1"
+    with (camp / "campaign.yaml").open("a") as f:
+        f.write(f"notes:\n- |\n  see\n  {task}\n")
+    (camp / "decisions.jsonl").write_text(json.dumps({"why": f"see\n{task}"}) + "\nnot json\n")
+    assert f"\\n<a {link}>{task}</a> literal" in c.get(f"/beads/{task}").text
+    page = c.get("/campaigns/c-demo-1").text
+    assert page.count(link) == 2 and f"n{task}" not in page and "not json" in page
+
+
+def test_a5_dispatch_without_meta_has_a_page(fresh_proj):
+    root, _, c = fresh_proj
+    did = "2026-02-02T000000Z-beef"
+    (root / ".claude" / "dispatch-logs" / f"{did}-brave-otter-x.result.waiting").write_text("")
+    assert f'href="/dispatches/{did}"' in c.get("/todo").text
+    assert c.get(f"/dispatches/{did}").status_code == 200
+
+
+def test_a3_a6_pulled_issues_show_up_without_writing_the_project(fresh_proj, tmp_path):
+    root, ids, c = fresh_proj
+    c.get("/todo")   # the dashboard has read the old state
+    other = tmp_path / "other"
+    shutil.copytree(root, other)
+    gate = json.loads(br(other, "create", "Pulled gate", "--type", "gate", "--assignee", "owner", "--parent",
+                         ids["epic"], "--labels", "initiative:demo,gate:plan", "--json"))["id"]
+    epic = json.loads(br(other, "create", "Pulled epic", "--type", "epic", "--json"))["id"]
+    br(other, "update", epic, "--status", "deferred")
+    shutil.copy(other / ".beads" / "issues.jsonl", root / ".beads" / "issues.jsonl")   # what a pull does
+    before = files(root / ".beads"), (root / ".beads" / "beads.db").read_bytes()
+    assert any(t["ref"] == gate for t in c.get("/api/todo").json())
+    assert f'href="/beads/{epic}"' in c.get("/epics").text
+    assert f'href="/beads/{epic}"' in c.get("/search?q=pulled+epic").text
+    assert (files(root / ".beads"), (root / ".beads" / "beads.db").read_bytes()) == before
+
+
+def test_long_separator_runs_are_fast():
+    token = "tests." + "." * 48000 + "a." * 24000 + "pl-a"
+    start = time.monotonic()
+    assert [token[a:b] for a, b in find_ids(token, {"pl-a"})] == ["pl-a"]
+    assert time.monotonic() - start < 2
+
+
+def test_a9_every_link_and_asset_answers(proj):
+    _, _, c = proj
+    seen, todo = set(), ["/todo", "/campaigns", "/epics", "/issues", "/search", "/favicon.ico"]
+    while todo:
+        url = todo.pop()
+        if url in seen:
+            continue
+        seen.add(url)
+        r = c.get(url)
+        assert r.status_code < 400, url
+        todo += re.findall(r'''(?:href|src|action)=["']?(/[^"' >]*)''', r.text)
+    assert "/style.css" in seen and "/htmx.min.js" in seen
