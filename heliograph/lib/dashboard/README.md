@@ -16,5 +16,8 @@ Pages: `/todo`, `/campaigns`, `/epics`, `/issues`, `/search?q=`, `/beads/<id>` (
 
 `static/htmx.min.js` is htmx 2.0.4 (0BSD), vendored.
 
+`/campaigns` also lists the `run-epic` records (`campaigns/epic-<id>/`) under Fix runs. Deleted issues have a page so
+that quoted ids stay linked, but are left out of lists and search.
+
 br reads a throwaway copy of `.beads/`, so an `issues.jsonl` updated by `git pull` shows up without the
 dashboard rewriting the project's database.

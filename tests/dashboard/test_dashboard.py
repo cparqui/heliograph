@@ -191,3 +191,51 @@ def test_a6_search_matches_descriptions(fresh_proj):
     root, ids, c = fresh_proj
     br(root, "update", ids["task"], "--description", "mentions a zebrafish")
     assert f'href="/beads/{ids["task"]}"' in c.get("/search?q=zebrafish").text
+
+
+def test_a5_a6_run_epic_records_are_campaigns_with_pages(fresh_proj):
+    root, ids, c = fresh_proj
+    cid = f"epic-{ids['epic']}"
+    (root / "campaigns" / cid).mkdir()
+    (root / "campaigns" / cid / "decisions.jsonl").write_text('{"summary": "ran in the foreground"}\n')
+    br(root, "comments", "add", ids["task"], "--actor", "w", "--message", f"see campaigns/{cid}/log.md")
+    assert f'href="/campaigns/{cid}"' in c.get("/campaigns").text
+    assert f'href="/campaigns/{cid}"' in c.get(f"/beads/{ids['task']}").text
+    page = c.get(f"/campaigns/{cid}")
+    assert page.status_code == 200 and "ran in the foreground" in page.text
+    assert f'href="/beads/{ids["epic"]}"' in page.text
+
+
+def test_a5_deleted_issue_ids_are_linked_and_have_a_page(fresh_proj):
+    root, ids, c = fresh_proj
+    gone = json.loads(br(root, "create", "Gone", "--json"))["id"]
+    br(root, "delete", gone, "--force")
+    br(root, "comments", "add", ids["task"], "--actor", "w", "--message", f"replaces {gone}")
+    assert f'href="/beads/{gone}"' in c.get(f"/beads/{ids['task']}").text
+    assert c.get(f"/beads/{gone}").status_code == 200
+    assert f'href="/beads/{gone}"' not in c.get("/issues").text
+
+
+def test_a5_identity_without_identity_md_is_linked(fresh_proj):
+    root, ids, c = fresh_proj
+    (root / ".claude/agents/quiet-heron").mkdir()
+    br(root, "comments", "add", ids["task"], "--actor", "w", "--message", "ask quiet-heron")
+    assert 'href="/agents/quiet-heron"' in c.get(f"/beads/{ids['task']}").text
+    assert c.get("/agents/quiet-heron").status_code == 200
+
+
+def test_a9_run_record_and_deleted_issue_links_all_answer(fresh_proj):
+    root, ids, c = fresh_proj
+    (root / "campaigns" / f"epic-{ids['epic']}").mkdir()     # an empty run record must still have a page
+    gone = json.loads(br(root, "create", "Gone", "--json"))["id"]
+    br(root, "delete", gone, "--force")
+    br(root, "comments", "add", ids["task"], "--actor", "w", "--message", f"replaces {gone}")
+    seen, queue = set(), ["/todo", "/campaigns", "/epics", "/issues"]
+    while queue:
+        url = queue.pop()
+        r = c.get(url)
+        assert r.status_code == 200, url
+        new = set(re.findall(r'(?:href|src)="?(/[^" >]*)', r.text)) - seen
+        seen |= new
+        queue += new
+    assert {f"/beads/{gone}", f"/campaigns/epic-{ids['epic']}"} <= seen
