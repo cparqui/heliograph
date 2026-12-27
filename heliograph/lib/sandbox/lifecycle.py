@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import signal
+import stat
 import sys
 import threading
 import time
@@ -24,6 +25,35 @@ __all__ = ["Sandbox", "SandboxError", "up", "down"]
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,80}$")
 READY_INTERVAL_S = 2
 DOWN_TIMEOUT_S = 300
+LOG_TAIL_BYTES = 2000
+LOG_TAIL_FILES = 5
+
+
+def _log_tails(results: Path) -> str:
+    """The end of each *.log in the results directory, newest last.
+
+    The code under test wrote these, so a link or a pipe is never followed: it could point at a host file.
+    """
+    logs = []
+    for path in results.glob("*.log"):
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            logs.append((info.st_mtime, path))
+    if not logs:
+        return f"there is no *.log in {results}"
+    out = []
+    for _, path in sorted(logs)[-LOG_TAIL_FILES:]:
+        try:
+            with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - LOG_TAIL_BYTES))
+                text = f.read(LOG_TAIL_BYTES).decode(errors="replace").rstrip() or "(empty)"
+        except OSError as e:
+            text = f"(cannot be read: {e.strerror})"
+        out.append(f"--- {path} ---\n{text}")
+    return "\n".join(out)
 
 
 def state_root() -> Path:
@@ -64,6 +94,7 @@ class Sandbox:
         self.instance = Instance(name=name, state_dir=str(root / "instances" / name),
                                  results_dir=str(results_dir or root / "results" / name))
         self.deadline = 0.0
+        self._up_said = ""  # a backgrounded `up` exits 0 even when its redirect failed
         self._signal_ctx = None
 
     def __enter__(self) -> "Sandbox":
@@ -126,20 +157,33 @@ class Sandbox:
         return self.step("build")
 
     def up(self):
-        return self.step("up")
+        p = self.step("up")
+        self._up_said = (p.stdout + p.stderr).strip() if p else ""
+        return p
 
     def ready(self):
         """Retry the ready command until it succeeds or the time limit is reached."""
         argv = self.profile.commands.get("ready")
         if not argv:
             return None
-        while True:
-            p = self.run(argv)
-            if p.returncode == 0:
-                return p
-            if self.deadline - time.monotonic() <= READY_INTERVAL_S:
-                raise SandboxError(f"not ready in time:\n{(p.stdout + p.stderr)[-4000:]}")
-            time.sleep(READY_INTERVAL_S)
+        said = ""
+        try:
+            while True:
+                p = self.run(argv)
+                if p.returncode == 0:
+                    return p
+                said = (p.stdout + p.stderr).strip()[-4000:]
+                if self.deadline - time.monotonic() <= READY_INTERVAL_S:
+                    break
+                time.sleep(READY_INTERVAL_S)
+            cause = None
+        except SandboxError as e:  # the ready command itself ran past the time limit
+            cause, said = e, f"{said}\n{e}".strip()
+        parts = ["not ready in time:", said or "(ready printed nothing)"]
+        if self._up_said:
+            parts.append(f"up printed:\n{self._up_said[-2000:]}")
+        parts.append(_log_tails(Path(self.instance.results_dir)))
+        raise SandboxError("\n".join(parts)) from cause
 
     def seed(self):
         return self.step("seed")

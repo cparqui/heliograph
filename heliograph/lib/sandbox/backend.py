@@ -197,6 +197,48 @@ class ContainerBackend(Backend):
             out.append((src, d))
         return out
 
+    def _open_results(self, instance: Instance, results: Path) -> None:
+        """Let the sandbox write /results where container root is squashed to nobody (NFS).
+
+        Only the results directory changes: it gets group write and setgid, and the sandbox's root joins that
+        group. New files then carry a group the host user is in.
+        """
+        owner = self.runner(["docker", "exec", instance.container, "sh", "-c",
+                             f'f=$(mktemp {RESULTS}/.hg-probe.XXXXXX) && stat -c %u "$f"; rm -f "$f"'])
+        if owner.stdout.strip() == "0":
+            return
+        try:
+            gid = results.stat().st_gid
+            if gid == 0 or gid not in (os.getgid(), *os.getgroups()):
+                gid = os.getgid()
+                os.chown(results, -1, gid)
+            results.chmod(stat.S_IMODE(results.stat().st_mode) | stat.S_ISGID | stat.S_IRWXG)
+        except OSError as e:
+            raise SandboxError(f"the sandbox cannot write {results}, and its permissions cannot be changed: {e}") from e
+        # sshd takes the groups of a session from /etc/group, so `docker run --group-add` would not be enough.
+        self._check(["docker", "exec", instance.container, "sh", "-c",
+                     f"echo 'hg-results:x:{gid}:root' >> /etc/group"])
+        self._check(["docker", "exec", "-u", "root", instance.container, "sh", "-c",
+                     f'f=$(mktemp {RESULTS}/.hg-probe.XXXXXX) && rm -f "$f"'])
+
+    def _return_results(self, instance: Instance, image: str) -> None:
+        """Give the results back to the host user; the code under test ran as root.
+
+        Where root is squashed, chown is refused. Container root is then still the owner of what it wrote, so it
+        can hand those files to the host user's group and open them to it.
+        """
+        results = Path(instance.results_dir).resolve()
+        if not results.is_dir():
+            return
+        gid = results.stat().st_gid
+        script = (f"chown -R {os.getuid()}:{os.getgid()} {RESULTS} 2>/dev/null || "
+                  f"{{ chgrp -R {gid} {RESULTS}; chmod -R g+rwX {RESULTS}; }} 2>/dev/null || true")
+        p = self.runner(["docker", "run", "--rm", "--network", "none", "--user", "0:0", "--group-add", str(gid),
+                         "--mount", f"type=bind,src={results},dst={RESULTS}", "--entrypoint", "sh", image,
+                         "-c", script], timeout=120)
+        if p.returncode != 0:
+            print(f"sandbox: could not hand back {results}: {p.stderr.strip()[-500:]}", file=sys.stderr)
+
     def _unpack(self, argv: list[str], entries: list[tuple], read_only: bool = False) -> None:
         """Read host files as the invoking user into a tar stream for `argv` to unpack.
         Host permissions are not touched, and ownership, ACLs and xattrs are not carried over."""
@@ -288,6 +330,7 @@ class ContainerBackend(Backend):
             raise SandboxError(f"docker run failed: {p.stderr.strip()[-2000:]}")
         self._check(["docker", "exec", "-i", instance.container, "sh", "-c", "cat > /root/.ssh/authorized_keys"],
                     input=Path(f"{key}.pub").read_bytes())
+        self._open_results(instance, results)
         # SSH sessions do not inherit the image's ENV (PATH, JAVA_HOME, ...), so carry it over.
         image_env = dict(line.split("=", 1) for line in
                          self._check(["docker", "exec", instance.container, "env", "-0"]).stdout.split("\0")
@@ -363,12 +406,12 @@ class ContainerBackend(Backend):
                             f"mkdir -p $(dirname {q}) && cat > {q} && chmod 700 {q}"], input=content)
 
     def destroy(self, instance):
-        # Give the results back to the host user; the code under test ran as root.
-        self.runner(["docker", "exec", instance.container, "chown", "-R", f"{os.getuid()}:{os.getgid()}", RESULTS],
-                    timeout=60)
+        image = self.runner(["docker", "inspect", "-f", "{{.Image}}", instance.container])
         p = self.runner(["docker", "rm", "-f", "-v", instance.container], timeout=120)
         if p.returncode != 0 and "No such container" not in p.stderr:
             raise SandboxError(f"could not remove {instance.container}: {p.stderr.strip()}")
+        if image.returncode == 0 and image.stdout.strip():  # after removal, so nothing is still writing
+            self._return_results(instance, image.stdout.strip())
         left = self.runner(["docker", "volume", "ls", "-q", "--filter", f"label=heliograph.sandbox={instance.name}"])
         if left.stdout.split():
             self._check(["docker", "volume", "rm", "-f", *left.stdout.split()])
