@@ -1,20 +1,68 @@
 """Read-only view of a project. Every loader records failures in `errors` instead of raising."""
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import re
+import shutil
 import subprocess
+import tempfile
+import threading
 from pathlib import Path
 
 from campaign import config, guide, store
 from ledger import default_dir
 
 
+DISPATCH_ID = re.compile(r"\d{4}-\d\d-\d\dT\d{6}Z-[0-9a-f]+")
+
+
+class Mirror:
+    """A private copy of .beads for br to read.
+
+    br must import a newer issues.jsonl (after a git pull) as `campaign todo` does, but importing rewrites the
+    database, and reading must not change the project. Minor choice: import into a throwaway copy, taken again only
+    when a source file changes.
+    """
+    FILES = ("*.db", "*.db-wal", "*.jsonl", "*.json", "*.yaml")
+
+    def __init__(self, meta: Path):
+        self.src = Path(meta) / ".beads"
+        self.dir: Path | None = None
+        self.seen = None
+        self.lock = threading.Lock()
+
+    def sync(self) -> Path:
+        files = sorted(f for pat in self.FILES for f in self.src.glob(pat) if f.is_file())
+        sig = [(f.name, s.st_mtime_ns, s.st_size) for f in files for s in [f.stat()]]
+        if self.dir is None:
+            self.dir = Path(tempfile.mkdtemp(prefix="heliograph-dashboard-"))
+            atexit.register(shutil.rmtree, self.dir, True)
+        if sig != self.seen:
+            shutil.rmtree(self.dir / ".beads", ignore_errors=True)
+            (self.dir / ".beads").mkdir()
+            for f in files:
+                shutil.copy2(f, self.dir / ".beads" / f.name)
+            self.seen = sig
+        return self.dir
+
+
+_mirrors: dict[str, Mirror] = {}
+
+
 def make_br(meta: Path):
+    mirror = _mirrors.setdefault(str(meta), Mirror(meta))
+
     def br(*args, json: bool = True):  # noqa: A002
-        # no auto flush/import: reading must not rewrite .beads
-        cmd = ["br", *map(str, args), "--no-auto-flush", "--no-auto-import"] + (["--json"] if json else [])
-        p = subprocess.run(cmd, cwd=meta, capture_output=True, text=True, timeout=60, env={**os.environ, "RUST_LOG": "error"})
+        cmd = ["br", *map(str, args), "--no-auto-flush"] + (["--json"] if json else [])
+        env = {**os.environ, "RUST_LOG": "error"}
+        env.pop("BEADS_DIR", None)   # it would point br back at the project
+        env.pop("BEADS_DB", None)
+        with mirror.lock:
+            # without a .beads directory, run in the project so br reports it
+            cwd = mirror.sync() if mirror.src.is_dir() else meta
+            p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=60, env=env)
         if p.returncode != 0:
             raise RuntimeError(f"br {args[0]} failed: {p.stderr.strip()[:300]}")
         if not json:
@@ -84,6 +132,12 @@ class Project:
                 # file name is <dispatch_id>-<worker>-<task>; the id is the first 4 dash fields (date + hex)
                 did = d.get("dispatch_id") or "-".join(f.name.split("-")[:4])
                 out[str(did)] = d
+        # a log or .waiting mark without a meta file still names a dispatch, which needs a page
+        logs = self.meta / ".claude" / "dispatch-logs"
+        for f in sorted(logs.glob("*")):
+            did = "-".join(f.name.split("-")[:4])
+            if DISPATCH_ID.fullmatch(did):
+                out.setdefault(did, {"dispatch_id": did, "files": f.name})
         return out
 
     def todo(self) -> list[dict]:

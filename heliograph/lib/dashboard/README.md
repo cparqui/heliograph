@@ -15,3 +15,6 @@ Pages: `/todo`, `/campaigns`, `/epics`, `/issues`, `/search?q=`, `/beads/<id>` (
 `/campaigns/<id>`, `/agents/<name>`, `/dispatches/<id>`. JSON: `/api/todo`, `/api/snapshot`, `/beads/<id>.json`.
 
 `static/htmx.min.js` is htmx 2.0.4 (0BSD), vendored.
+
+br reads a throwaway copy of `.beads/`, so an `issues.jsonl` updated by `git pull` shows up without the
+dashboard rewriting the project's database.

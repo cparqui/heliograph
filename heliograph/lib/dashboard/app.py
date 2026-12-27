@@ -8,6 +8,7 @@ import json
 import re
 import threading
 import time
+from bisect import bisect_right
 from pathlib import Path
 from urllib.parse import quote
 
@@ -21,6 +22,7 @@ from ops import dry_run
 from .model import Project
 
 TOKEN = re.compile(r"[A-Za-z0-9._#-]+")
+CHILD = re.compile(r"\.\d")
 SEP = "-._#"
 REFRESH_S = 10
 HTMX = Path(__file__).with_name("static") / "htmx.min.js"
@@ -53,21 +55,47 @@ def clean(text) -> str:
     return str(text).encode("utf-8", "replace").decode()
 
 
-def find_ids(token: str, known) -> list[tuple[int, int]]:
-    """Spans of known ids in a token, also inside names such as agent-<name> or <dispatch>-<worker>-<task>."""
+def find_ids(token: str, known, longest: int | None = None, escaped: bool = False) -> list[tuple[int, int]]:
+    """Spans of known ids in a token, also inside names such as agent-<name> or <dispatch>-<worker>-<task>.
+
+    `escaped`: the token follows a backslash, so it may start with the letter of a literal \\n, \\r or \\t.
+    Linear in the token: ids do not start with a separator and only ends within `longest` characters are tried.
+    """
+    if longest is None:
+        longest = max(map(len, known), default=0)
     starts = [0] + [i + 1 for i, c in enumerate(token) if c in SEP]
+    if escaped and token[:1] in ("n", "r", "t"):
+        starts.insert(1, 1)
     ends = [i for i, c in enumerate(token) if c in SEP] + [len(token)]
     out, last = [], 0
     for a in starts:
-        if a < last:
+        if a < last or a >= len(token) or token[a] in SEP:
             continue
-        for b in reversed([e for e in ends if a < e <= a + 100]):
+        for k in range(bisect_right(ends, a + longest) - 1, bisect_right(ends, a) - 1, -1):
+            b = ends[k]
             # "pl-x.2" is a different (child) issue than "pl-x"
-            if token[a:b] in known and not re.match(r"\.\d", token[b:]):
+            if token[a:b] in known and not CHILD.match(token, b):
                 out.append((a, b))
                 last = b
                 break
     return out
+
+
+def readable(v, indent: str = "") -> str:
+    """Nested project data as indented text. Not JSON: its \\n escapes would glue a letter onto a following id."""
+    if isinstance(v, dict) and v:
+        return "".join(f"\n{indent}{k}: {readable(x, indent + '  ')}" for k, x in v.items())
+    if isinstance(v, list) and v:
+        return "".join(f"\n{indent}- {readable(x, indent + '  ')}" for x in v)
+    return v if isinstance(v, str) else str(v)
+
+
+def decision(line: str) -> str:
+    """One decisions.jsonl line; shown as it is when it is not JSON."""
+    try:
+        return readable(json.loads(line)).strip()
+    except (ValueError, RecursionError):
+        return line
 
 
 def create_app(meta) -> FastAPI:
@@ -110,11 +138,13 @@ def create_app(meta) -> FastAPI:
             self.urls = {}
             for kind, ids in (("agents", self.agents), ("dispatches", self.runs), ("campaigns", self.camps), ("beads", self.issues)):
                 self.urls.update({i: f"/{kind}/{quote(i, safe='')}" for i in ids})
+            self.longest = max(map(len, self.urls), default=0)
 
         def link(self, text) -> Markup:
             text, out, last = clean(text), [], 0
             for m in TOKEN.finditer(text):
-                for a, b in find_ids(m.group(), self.urls):
+                escaped = text[m.start() - 1:m.start()] == "\\"
+                for a, b in find_ids(m.group(), self.urls, self.longest, escaped):
                     a, b = a + m.start(), b + m.start()
                     out += [escape(text[last:a]), Markup('<a href="{}">{}</a>').format(self.urls[text[a:b]], text[a:b])]
                     last = b
@@ -150,18 +180,17 @@ def create_app(meta) -> FastAPI:
             return (f"{cid} [{d['state'].get('status', 'draft')}] epics {done}/{len(epics)} done, "
                     f"waiting on you: {waiting}")
 
-    def value(v) -> str:
-        try:
-            return v if isinstance(v, str) else json.dumps(v, default=str)
-        except (TypeError, ValueError):
-            return repr(v)
-
     def fields(d: dict) -> list[str]:
-        return [f"{k}: {value(v)}" for k, v in d.items()]
+        return [f"{k}: {readable(v)}" for k, v in d.items()]
 
     @app.get("/style.css")
     def style():
         return Response(CSS, media_type="text/css")
+
+    # pages name a data: icon, but a browser still asks for this one on the JSON views
+    @app.get("/favicon.ico")
+    def favicon():
+        return Response(status_code=204)
 
     @app.get("/htmx.min.js")
     def htmx():
@@ -197,7 +226,7 @@ def create_app(meta) -> FastAPI:
             return v.missing("campaign")
         epics = [v.row(str(i.get("epic"))) for i in d["campaign"].get("items") or [] if isinstance(i, dict)]
         return v.page(cid, [("Epics", epics), ("Campaign", fields(d["campaign"])), ("State", fields(d["state"])),
-                            ("Decisions", d["decisions"])])
+                            ("Decisions", list(map(decision, d["decisions"])))])
 
     @app.get("/epics")
     def epics():
@@ -235,7 +264,7 @@ def create_app(meta) -> FastAPI:
         kids = [v.row(i) for i in v.issues if i.startswith(iid + ".")]
         links = [(h, [f"{x.get('id')} ({x.get('dependency_type')}) {x.get('title', '')}" if isinstance(x, dict) else str(x)
                       for x in rows or []]) for h, rows in deps]
-        refs = [c for c, x in v.camps.items() if iid in value(x["campaign"])]
+        refs = [c for c, x in v.camps.items() if iid in readable(x["campaign"])]
         runs = [f"{k} {x.get('worker', '')} {x.get('action', '')}" for k, x in v.runs.items() if x.get("task_id") == iid]
         said = [f"{c.get('author')} {c.get('created_at')}\n{c.get('text')}" for c in comments if isinstance(c, dict)]
         return v.page(iid, [("Issue", fields(d)), *links, ("Children", kids), ("Comments", said),
