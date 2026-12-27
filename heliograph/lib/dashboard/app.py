@@ -141,6 +141,8 @@ def create_app(meta) -> FastAPI:
             self.p = Project(meta)
             self.issues = self.p.issues()
             self.camps = self.p.campaigns()
+            # deleted issues get a page but stay out of the lists and search (minor choice)
+            self.deleted = {i: d for i, d in self.p.deleted().items() if i not in self.issues}
             self.agents = self.p.identities()
             self.runs = self.p.dispatches()
             for d in self.runs.values():     # a worker named by a dispatch has a page even without identity.md
@@ -149,7 +151,8 @@ def create_app(meta) -> FastAPI:
             for did, where in self.p.mentions().items():
                 self.runs.setdefault(did, {"dispatch_id": did, "log files": "none", "mentioned in": where})
             self.urls = {}
-            for kind, ids in (("agents", self.agents), ("dispatches", self.runs), ("campaigns", self.camps), ("beads", self.issues)):
+            for kind, ids in (("agents", self.agents), ("dispatches", self.runs), ("campaigns", self.camps),
+                              ("beads", self.deleted), ("beads", self.issues)):
                 self.urls.update({i: f"/{kind}/{quote(i, safe='')}" for i in ids})
             self.longest = max(map(len, self.urls), default=0)
 
@@ -205,7 +208,8 @@ def create_app(meta) -> FastAPI:
             epics = self.epics_of(d)
             done = sum(self.issues.get(e, {}).get("status") == "closed" for e in epics)
             waiting = sum(t["section"] != "earlier" and self.belongs(t, cid, epics) for t in todo)
-            return (f"{cid} [{d['state'].get('status', 'draft')}] epics {done}/{len(epics)} done, "
+            status = "run-epic" if d["run"] else d["state"].get("status", "draft")
+            return (f"{cid} [{status}] epics {done}/{len(epics)} done, "
                     f"waiting on you: {waiting}")
 
     def fields(d: dict) -> list[str]:
@@ -244,7 +248,8 @@ def create_app(meta) -> FastAPI:
     def campaigns():
         v = View()
         t = recent(v.p)
-        return v.page("Campaigns", [("All", [v.camp_row(c, t) for c in v.camps])], todo=t)
+        return v.page("Campaigns", [(head, [v.camp_row(c, t) for c, d in v.camps.items() if d["run"] == run])
+                                    for head, run in (("All", False), ("Fix runs (run-epic)", True))], todo=t)
 
     @app.get("/campaigns/{cid}")
     def campaign(cid: str):
@@ -285,6 +290,8 @@ def create_app(meta) -> FastAPI:
     @app.get("/beads/{iid}")
     def bead(iid: str):
         v = View()
+        if iid in v.deleted:
+            return v.page(iid, [("Deleted issue", fields(v.deleted[iid]))])
         if iid not in v.issues:
             return v.missing("issue")
         d = dict(v.p.issue(iid) or v.issues[iid])
