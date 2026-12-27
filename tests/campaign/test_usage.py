@@ -10,7 +10,7 @@ from usage import (UsageGate, UsageHalt, UsageInterrupted, WINDOW_S, claude_prob
 import usage as usage_mod
 
 T0 = 1_800_000_000.0
-U = {"five_hour_ceiling": 0.6, "five_hour_ceiling_at_reset": 0.9}
+U = {"five_hour_ceiling": 0.6, "five_hour_ceiling_at_reset": 0.9, "five_hour_ramp_start": 0.0}
 
 
 class Clock:
@@ -165,7 +165,8 @@ def test_claude_probe_parses_rate_limit_event(monkeypatch):
 
 def test_defaults_in_config():
     u = config.DEFAULTS["usage"]
-    assert u == {"five_hour_ceiling": 0.30, "five_hour_ceiling_at_reset": 1.00, "weekly_ceiling": 0.70,
+    assert u == {"five_hour_ceiling": 0.50, "five_hour_ramp_start": 0.50, "five_hour_ceiling_at_reset": 1.00,
+                 "weekly_ceiling": 0.70,
                  "weekly_share": 0.30, "call_guard_usd": 6, "probe_max_age_s": 600}
 
 

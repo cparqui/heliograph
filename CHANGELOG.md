@@ -7,6 +7,9 @@ still moving).
 
 ## [Unreleased]
 
+- usage: the 5-hour ceiling is now flat at 50% for the first half of the window, then ramps to 100% at the reset
+  (new `five_hour_ramp_start`, default 0.5). By default campaigns no longer hold back while the owner is active
+  (`owner_active.reserve` 0, `run_share` 0.5), `min_run_usd` is 1.5, and a grant never exceeds the headroom.
 - campaign: fix rounds now give the engineer the check path and output tail of failing visible acceptance cases; cases
   under `protected/hidden/` still give only the behaviour.
 - sandbox: `/results` is writable when the results directory is on NFS with root squash (that directory alone gets

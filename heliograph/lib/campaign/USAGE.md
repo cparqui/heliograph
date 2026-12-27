@@ -23,8 +23,9 @@ the weekly baseline (the weekly share counts all runs together), the live **leas
 
 A grant is `run_share` (0.5) of the headroom `ceiling(t) - usage - outstanding`, where *outstanding* is what
 live leases were granted minus how far usage has risen since the oldest of them started. It is turned into
-dollars with the learned `$ per window` and clamped to `[min_run_usd, call_guard_usd]`. Below `min_run_pct`
-(2% of the window) the run waits instead of launching. Two campaigns started together therefore split one
+dollars with the learned `$ per window` and clamped to `[min_run_usd, call_guard_usd]`; a grant never exceeds the
+headroom itself. Below `min_run_pct` (2% of the window), or with less than `min_run_usd` of headroom, the run
+waits instead of launching (if even an empty window could not grant `min_run_usd`, that largest grant is enough). Two campaigns started together therefore split one
 budget instead of each spending up to the ceiling.
 
 A lease ends when its run ends: the experiment driver releases it with the call's cost; a dispatched worker
@@ -49,11 +50,12 @@ failures.
 
 ## Rules
 
-- **5-hour window:** the ceiling rises linearly from `five_hour_ceiling` (30% when the window opens) to
-  `five_hour_ceiling_at_reset` (100% when it resets), so early in a window runs leave most of it alone and by
-  its end they may use all that is left. Usage plus outstanding grants at or above it: the gate sleeps until
-  the ceiling passes them, a lease ends or the window resets (at most 5 minutes while leases are live or the
-  owner is active), then re-probes.
+- **5-hour window:** the ceiling stays at `five_hour_ceiling` (50%) until `five_hour_ramp_start` of the window
+  has passed (0.5: the first 2.5 hours), then rises linearly to `five_hour_ceiling_at_reset` (100% when it
+  resets), so by the end runs may use all that is left. The ceiling applies to total window usage, yours and
+  the campaigns' together. Usage plus outstanding grants at or above it: the gate sleeps until the ceiling
+  passes them, a lease ends or the window resets (at most 5 minutes while leases are live or the owner is
+  active), then re-probes.
 - **Weekly ceiling:** utilization >= `weekly_ceiling` raises `UsageHalt`.
 - **Weekly share:** once all runs together have used `weekly_share` of the weekly limit (utilization minus the
   shared baseline; renewed when a new week begins) the gate waits for the weekly reset (halts if the reset is
@@ -64,10 +66,11 @@ failures.
 A `UsageHalt` becomes a parked result with reason `usage ceiling: ...` and `retry=True`: the item
 is stored as `paused`, the campaign halts as paused, and a later `run` retries it.
 
-## Owner activity: hold back while you work
+## Owner activity: optionally hold back while you work
 
-While the owner counts as active, the ceiling is lowered by `owner_active.reserve` (20 points) and runs are
-granted `owner_active.run_share` (0.25) of the headroom instead of 0.5. Running workers are never stopped. Active
+By default campaigns keep running under the same ceiling and share while you work, so background work goes on,
+slowly, during interactive sessions. To hold back, set `owner_active.reserve` (lowers the ceiling while the owner
+counts as active) or a smaller `owner_active.run_share`. Running workers are never stopped. Active
 means any of:
 
 - **Busy flag:** `python3 -m usage busy 2h` (from `heliograph/lib`); `python3 -m usage idle` ends it.
@@ -84,7 +87,8 @@ $ per window and whether (and why) the owner counts as active.
 
 | key | default | meaning |
 |---|---|---|
-| `five_hour_ceiling` | 0.30 | ceiling when the 5-hour window opens |
+| `five_hour_ceiling` | 0.50 | flat ceiling from the start of the 5-hour window |
+| `five_hour_ramp_start` | 0.5 | fraction of the window after which the ceiling starts to rise |
 | `five_hour_ceiling_at_reset` | 1.00 | ceiling when it resets |
 | `weekly_ceiling` | 0.70 | halt at this weekly utilization |
 | `weekly_share` | 0.30 | share of the weekly limit all runs may use before waiting for the reset |
@@ -93,11 +97,11 @@ $ per window and whether (and why) the owner counts as active.
 | `grant_max_age_s` | 120 | re-probe before a grant when the reading is older |
 | `run_share` | 0.5 | share of the current headroom one run may be granted |
 | `min_run_pct` | 0.02 | wait rather than launch a run with less than this fraction of the window |
-| `min_run_usd` | 0.5 | smallest `--max-budget-usd` granted |
+| `min_run_usd` | 1.5 | smallest `--max-budget-usd` granted (less only if an empty window could not grant it) |
 | `usd_per_window` | 100 | seed for "$ that fill the 5-hour window" until runs have calibrated it |
 | `lease_ttl_s` | 7200 | a lease whose run never reports back is dropped after this |
-| `owner_active.reserve` | 0.20 | ceiling is lowered by this while the owner is active |
-| `owner_active.run_share` | 0.25 | `run_share` while the owner is active |
+| `owner_active.reserve` | 0 | ceiling is lowered by this while the owner is active |
+| `owner_active.run_share` | 0.5 | `run_share` while the owner is active |
 | `owner_active.hold_s` | 1200 | unexplained usage counts as activity for this long |
 | `owner_active.local_idle_s` | 600 | a local session counts if its transcript changed this recently |
 | `owner_active.foreign_min_rise` | 0.01 | smallest unexplained rise that counts |
