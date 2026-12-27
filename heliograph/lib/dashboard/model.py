@@ -151,6 +151,29 @@ class Project:
                 out.setdefault(did, {"dispatch_id": did, "files": f.name})
         return out
 
+    def mentions(self) -> dict[str, list[str]]:
+        """Dispatch ids quoted in beads, campaign files or identities, each with where. Their logs may be gone,
+        but an id shown on a page still needs a page."""
+        out: dict[str, list[str]] = {}
+
+        def add(where: str, text: str) -> None:
+            for did in DISPATCH_ID.findall(text):
+                if where not in out.setdefault(did, []):
+                    out[did].append(where)
+
+        def beads():
+            f = self.meta / ".beads" / "issues.jsonl"
+            for line in f.read_text(errors="replace").splitlines() if f.exists() else []:
+                found = DISPATCH_ID.search(line)
+                if found:
+                    add(str(json.loads(line).get("id")), line)
+        self._try("beads mentions", beads, None)
+        files = [*self.campaigns_root().glob("*/campaign.yaml"), *self.campaigns_root().glob("*/state.json"),
+                 *self.campaigns_root().glob("*/decisions.jsonl"), *(self.meta / ".claude" / "agents").glob("*/identity.md")]
+        for f in files:
+            self._try(f.name, lambda: add(f.parent.name, f.read_text(errors="replace")), None)
+        return out
+
     def todo(self) -> list[dict]:
         """Same items, same order and fields as `campaign todo --json`."""
         def load():
