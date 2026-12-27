@@ -20,6 +20,7 @@ from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 
+from . import gateway
 from .config import ConfigError, Profile
 
 WORKDIR = "/work"
@@ -115,7 +116,8 @@ class Instance:
     state_dir: str
     results_dir: str
     env: dict = field(default_factory=dict)
-    unenforced: list = field(default_factory=list)  # limits this host could not apply
+    unenforced: list = field(default_factory=list)  # limits this host could not apply, or "network" if unrestricted
+    lifetime: int = 0  # seconds after which the containers end themselves
 
     @property
     def container(self) -> str:
@@ -141,6 +143,9 @@ class Backend(ABC):
     @abstractmethod
     def destroy(self, instance: Instance) -> None: ...
 
+    def phase(self, instance: Instance, profile: Profile, building: bool) -> None:
+        """Switch what the sandbox can reach between building and everything else."""
+
     @abstractmethod
     def ssh_command(self, instance: Instance) -> list[str]: ...
 
@@ -158,6 +163,8 @@ RUN set -e; \\
 
 
 class ContainerBackend(Backend):
+    error = SandboxError
+
     def __init__(self, runner=run_process, spawner=run_detached):
         self.runner, self.spawner = runner, spawner
 
@@ -170,11 +177,11 @@ class ContainerBackend(Backend):
     @staticmethod
     def _network(profile: Profile) -> str:
         if not profile.allow:
-            return "none"
+            return "none"  # create() replaces this when anything is listed
         if profile.allow == ("*",):
             return "bridge"
-        # Docker cannot filter by destination; refuse rather than open more than was asked for.
-        raise ConfigError(f"the container backend supports network.allow [] or ['*'], not {list(profile.allow)}")
+        # Destinations are listed in network.hosts; refuse rather than open more than was asked for.
+        raise ConfigError(f"the container backend supports network.allow [] or ['*'], not {list(profile.allow)}; list destinations in network.hosts")
 
     @staticmethod
     def _env_sources(profile: Profile, repo: Path) -> list[tuple]:
@@ -280,6 +287,8 @@ class ContainerBackend(Backend):
 
     def create(self, instance, profile, repo, keep=False):
         network = self._network(profile)
+        networks = gateway.inspect_networks(self, profile.docker)
+        fenced = gateway.restricted(profile)
         env_files = self._env_sources(profile, repo)
         data = self._data_sources(profile, repo)
         results = Path(instance.results_dir).resolve()
@@ -312,11 +321,22 @@ class ContainerBackend(Backend):
         lim = profile.limits
         # The container ends itself after `minutes`, in case nothing else does. Owner-started ones stay up.
         lifetime = 2**31 - 1 if keep else max(1, int(lim["minutes"] * 60))
+        instance.lifetime = lifetime
+        if network == "bridge":
+            print("sandbox: network.allow ['*'] is UNRESTRICTED: the internet and services on this host are reachable",
+                  file=sys.stderr)
+            instance.unenforced.append("network")
+        if fenced:
+            network = gateway.network_name(instance)
+            self._check(["docker", "network", "create", "--internal", "--label",
+                         f"{gateway.LABEL}={instance.name}", network])
         argv = ["docker", "run", "-d", "--init", "--name", instance.container,
                 "--label", f"heliograph.sandbox={instance.name}", "--network", network,
                 "--cpus", str(lim["cpus"]), "--memory", lim["memory"], "--memory-swap", lim["memory"],
                 "--pids-limit", "4096", "--mount", f"type=bind,src={results},dst={RESULTS}", *mounts,
-                "--entrypoint", "sleep"]
+                *(gateway.RUN_OPTIONS if fenced else []), "--entrypoint", "sleep"]
+        if profile.gpus:  # only this container: the image builds and volume helpers never get a GPU
+            argv[2:2] = ["--gpus", profile.gpus]
         tail = [image, str(lifetime)]
         disk = ["--storage-opt", f"size={lim['disk']}"] if lim["disk"] else []
         p = self.runner([*argv, *disk, *tail])
@@ -328,6 +348,9 @@ class ContainerBackend(Backend):
             self._check([*argv, *tail])
         elif p.returncode != 0:
             raise SandboxError(f"docker run failed: {p.stderr.strip()[-2000:]}")
+        if fenced:  # before anything from the repo is in the container
+            gateway.fence(self, instance, networks)
+            gateway.open_(self, instance, profile.hosts)
         self._check(["docker", "exec", "-i", instance.container, "sh", "-c", "cat > /root/.ssh/authorized_keys"],
                     input=Path(f"{key}.pub").read_bytes())
         self._open_results(instance, results)
@@ -351,6 +374,10 @@ class ContainerBackend(Backend):
             target, entries = ((dst, [(child, child.name) for child in sorted(src.iterdir())]) if src.is_dir()
                                else (dst.parent, [(src, dst.name)]))
             self._unpack([*into, "sh", "-c", 'mkdir -p "$1" && tar -xf - -C "$1"', "sh", str(target)], entries)
+
+    def phase(self, instance, profile, building):
+        if profile.hosts or profile.build_hosts:
+            gateway.open_(self, instance, profile.build_hosts if building else profile.hosts)
 
     def forward(self, instance, ports):
         """Publish ports on the host's 127.0.0.1 by SSH forwarding, so the sandbox's network stays as it was.
@@ -410,6 +437,7 @@ class ContainerBackend(Backend):
         p = self.runner(["docker", "rm", "-f", "-v", instance.container], timeout=120)
         if p.returncode != 0 and "No such container" not in p.stderr:
             raise SandboxError(f"could not remove {instance.container}: {p.stderr.strip()}")
+        gateway.remove(self, instance)
         if image.returncode == 0 and image.stdout.strip():  # after removal, so nothing is still writing
             self._return_results(instance, image.stdout.strip())
         left = self.runner(["docker", "volume", "ls", "-q", "--filter", f"label=heliograph.sandbox={instance.name}"])
