@@ -21,3 +21,7 @@ that quoted ids stay linked, but are left out of lists and search.
 
 br reads a throwaway copy of `.beads/`, so an `issues.jsonl` updated by `git pull` shows up without the
 dashboard rewriting the project's database.
+
+A running server rebuilds a snapshot of the project in the background. Todo (also the front page) and the waiting
+badge and counts come from it, so they load quickly and can be a few seconds behind; Todo says how old it is.
+`/api/todo` is always read on request. A worker in a timed budget wait is not listed, because it resumes by itself.

@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ sys.path[:0] = [str(LIB), str(HERE)]
 from fastapi.testclient import TestClient  # noqa: E402
 
 from dashboard.app import create_app, find_ids  # noqa: E402
+from dashboard.model import Project  # noqa: E402
 from seed_project import seed  # noqa: E402
 
 
@@ -272,3 +274,136 @@ def test_a5_a6_a9_issue_links_use_i_and_top_bar_is_quoted(proj):
     for url in (f"/i/{ids['task']}", f"/dispatches/{ids['dispatch']}", "/agents/brave-otter"):
         text = c.get(url).text
         assert f'href="/i/{ids["task"]}"' in text and 'href="/beads/' not in text
+
+
+# pl-heliograph-2fwg.14.1: the round 9 findings
+
+def meta_file(root):
+    return next((root / ".claude" / "dispatch-logs").glob("*.meta.json"))
+
+
+def test_r9_date_like_keys_do_not_crash_snapshot(fresh_proj):
+    root = fresh_proj[0]
+    with open(root / "campaigns" / "c-demo-1" / "campaign.yaml", "a") as f:
+        f.write("history: {2026-01-01: extended}\n")
+    out = subprocess.run([sys.executable, "-m", "dashboard", "--project", str(root), "snapshot", "--json"],
+                         env={**os.environ, "PYTHONPATH": str(LIB)}, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout)["campaigns"]["c-demo-1"]["campaign"]["history"] == {"2026-01-01": "extended"}
+    assert TestClient(create_app(root)).get("/api/snapshot").status_code == 200
+
+
+def test_r9_surrogate_in_a_meta_file_does_not_break_pages(fresh_proj):
+    root = fresh_proj[0]
+    meta_file(root).write_text('{"dispatch_id":"2026-01-01T000000Z-abcd","worker":"\\ud800","\\udc00":1}')
+    c = TestClient(create_app(root))
+    for url in ("/todo", "/campaigns", "/epics", "/issues", "/dispatches/2026-01-01T000000Z-abcd", "/api/snapshot"):
+        assert c.get(url).status_code == 200, url
+
+
+def test_r9_id_right_after_a_line_break_is_linked(fresh_proj):
+    root, ids, _ = fresh_proj
+    task = ids["task"]
+    # a real newline once decoded, and a literal backslash-n that stays in the text
+    for text in (f'{{"why": "blocked\\n{task} needs it"}}', f"blocked\\n{task} needs it", f"blocked\\r\\n{task}"):
+        (root / "campaigns" / "c-demo-1" / "decisions.jsonl").write_text(text + "\n")
+        page = TestClient(create_app(root)).get("/campaigns/c-demo-1").text
+        assert f'href="/i/{task}"' in page.split("<h2>Decisions</h2>")[1], text
+
+
+def test_r9_campaign_holding_a_longer_id_is_not_listed(fresh_proj):
+    root, ids, _ = fresh_proj
+    short = ids["task"]                                   # <epic>.1
+    long = f"{short}0"                                    # <epic>.10, which br does not know
+    (root / "campaigns" / "c-other").mkdir()
+    (root / "campaigns" / "c-other" / "campaign.yaml").write_text(f"id: c-other\nitems:\n- id: {long}\n  epic: {long}\n")
+    c = TestClient(create_app(root))
+    assert "/campaigns/c-other" not in c.get(f"/i/{short}").text
+    (root / "campaigns" / "c-other" / "campaign.yaml").write_text(f"id: c-other\nitems:\n- id: {short}\n  epic: {short}\n")
+    assert "/campaigns/c-other" in c.get(f"/i/{short}").text
+
+
+def test_r9_background_snapshot_serves_todo_and_stays_fresh(fresh_proj, monkeypatch):
+    root, ids, _ = fresh_proj
+    monkeypatch.setattr("dashboard.app.REFRESH_S", 0.2)
+    monkeypatch.setattr("dashboard.app.PAUSE_S", 0.1)
+    with TestClient(create_app(root)) as c:
+        def badge():
+            return int(re.search(r"Todo <b>(\d+)</b>", c.get("/campaigns").text)[1])
+        before = badge()
+        assert "as of " not in c.get("/issues").text
+        gate = br(root, "create", "Second gate", "--type", "gate", "--assignee", "owner", "--parent", ids["epic"],
+                  "--labels", "initiative:demo,gate:plan", "--json")
+        gid = json.loads(gate)["id"]
+        deadline = time.monotonic() + 10
+        while badge() == before and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert badge() == before + 1
+        assert f'href="/i/{gid}"' in c.get("/").text
+
+
+def test_r9_todo_is_not_rebuilt_per_request(fresh_proj, monkeypatch):
+    root = fresh_proj[0]
+    calls = []
+    real = Project.todo
+    monkeypatch.setattr(Project, "todo", lambda self: calls.append(1) or real(self))
+    monkeypatch.setattr("dashboard.app.REFRESH_S", 600)
+    with TestClient(create_app(root)) as c:
+        for url in ("/", "/todo", "/todo", "/campaigns"):
+            assert c.get(url).status_code == 200
+    assert len(calls) == 1
+
+
+def test_r9_removed_beads_copy_is_made_again(fresh_proj, tmp_path, monkeypatch):
+    root, ids, _ = fresh_proj
+    (tmp_path / "t").mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "t"))
+    c = TestClient(create_app(root))
+    url = f"/i/{ids['task']}"
+    assert c.get(url).status_code == 200
+    copy = next((tmp_path / "t").glob("heliograph-dashboard-*"))
+    shutil.rmtree(copy)                                   # the whole copy
+    assert c.get(url).status_code == 200
+    copy = next((tmp_path / "t").glob("heliograph-dashboard-*"))
+    (copy / ".beads" / "issues.jsonl").unlink()           # one file of it
+    assert c.get(url).status_code == 200
+    assert (copy / ".beads" / "issues.jsonl").exists()
+
+
+def test_r9_only_waits_that_need_the_owner_are_listed(fresh_proj):
+    root = fresh_proj[0]
+    mark = meta_file(root).with_name("2026-01-01T000000Z-abcd-brave-otter-x.result.waiting")
+
+    def waiting(text):
+        mark.write_text(text)
+        return [t for t in Project(root).todo() if t["kind"] == "waiting"]
+
+    def at(seconds):
+        return f"waiting for budget until {datetime.fromtimestamp(time.time() + seconds):%F %T}\n"
+
+    assert waiting(at(1800)) == []                        # resumes by itself
+    assert waiting(at(-3600))                             # the worker did not come back
+    assert waiting("OWNER ACTION: worker ran out of budget 3 times; waiting until x is deleted\n")
+    assert waiting("waiting for budget until soon\n")
+
+
+def test_r9_expired_busy_is_not_shown(fresh_proj, tmp_path, monkeypatch):
+    root = fresh_proj[0]
+    monkeypatch.setenv("HELIOGRAPH_USAGE_DIR", str(tmp_path))
+    (tmp_path / "ledger.json").write_text(json.dumps({"busy_until": time.time() - 5}))
+    assert "busy" not in Project(root).usage()
+    until = time.time() + 3600
+    (tmp_path / "ledger.json").write_text(json.dumps({"busy_until": until}))
+    assert f"busy until {datetime.fromtimestamp(until):%a %d %b %H:%M}" in Project(root).usage()
+
+
+def test_r9_urls_are_clickable(fresh_proj):
+    root, ids, _ = fresh_proj
+    pr = "https://github.com/o/r/pull/59"
+    br(root, "comments", "add", ids["task"], "--actor", "a", "--message",
+       f'PR {pr}. (see http://x.test/a_(b)) <b> https://x.test/?q=1&r="z {ids["epic"]}')
+    page = TestClient(create_app(root)).get(f"/i/{ids['task']}").text
+    for url in (pr, "http://x.test/a_(b)", "https://x.test/?q=1&amp;r="):
+        assert f'<a href="{url}" rel="noreferrer">{url}</a>' in page, url
+    assert "&lt;b&gt;" in page and f'href="/i/{ids["epic"]}"' in page
+    assert 'href="javascript' not in page
