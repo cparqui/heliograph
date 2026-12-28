@@ -3,11 +3,17 @@
 Minor choice: no hx-boost. A boosted click is a background request: leaving while a slow page (/todo) is still
 loading aborts it and shows as a failed request, and the browser never sees a page load. Plain links do neither.
 
-Minor choices: no initiative filter yet (not in the D1 list of the design); pages are rebuilt per request, no cache.
+Minor choice: no initiative filter yet (not in the D1 list of the design).
+
+A running server rebuilds a snapshot of the project in the background. Todo (also the front page) is served from it,
+and every page takes its waiting badge and counts from it, so those are a few seconds old at most on a project whose
+snapshot takes a few seconds to build. Other pages read the project per request, and so do the /api views. Without
+the server's lifespan (tests) there is no background thread and everything is read per request.
 """
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 import time
@@ -15,6 +21,7 @@ import unicodedata
 from bisect import bisect_right
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import quote
 
 from fastapi import FastAPI
@@ -25,13 +32,19 @@ from markupsafe import Markup, escape
 from campaign import guide
 from ops import dry_run
 
-from .model import Project, close_mirrors
+from .model import Project, clean, close_mirrors
 
+log = logging.getLogger(__name__)
 # any letter, not only ASCII: identity names are multilingual, and a project prefix may hold "_"
 TOKEN = re.compile(r"[\w.#-]+")
 CHILD = re.compile(r"\.\d")
 SEP = "-._#"
-REFRESH_S = 10
+# minor choice: a new snapshot starts this long after the last one started, or PAUSE_S after it finished if that is
+# later. A copy is then at most REFRESH_S or so plus two builds old: under 10s while a build takes up to 4s. The
+# price on a large project is a build running most of the time.
+REFRESH_S = 4
+PAUSE_S = 1
+URL = re.compile(r"""(https?://[^\s<>"'`\\]+)""")
 HTMX = Path(__file__).with_name("static") / "htmx.min.js"
 
 PAGE = Environment(autoescape=True).from_string("""<!doctype html><meta charset="utf-8"><title>{{name}}</title>
@@ -44,7 +57,7 @@ PAGE = Environment(autoescape=True).from_string("""<!doctype html><meta charset=
 <form action="/search"><input name="q" placeholder="id or title"></form> <small>{{usage}}</small></nav>
 {% if dry %}<p class=banner>DRY RUN: nothing will be changed</p>{% endif %}
 {% for e in errors %}<p class=error>{{e}}</p>{% endfor %}
-<h1>{{title}}</h1>{% for head, rows in sections %}
+<h1>{{title}}</h1>{% if age %}<p><small>as of {{age}}s ago</small></p>{% endif %}{% for head, rows in sections %}
 {% if head == "Earlier" %}<details><summary>Earlier</summary>{% else %}<h2>{{head}}</h2>{% endif %}
 <ul>{% for r in rows %}<li>{{r}}</li>{% else %}<li>none</li>{% endfor %}</ul>
 {% if head == "Earlier" %}</details>{% endif %}{% endfor %}""")
@@ -58,8 +71,18 @@ def as_json(data, status=200) -> Response:
     return Response(json.dumps(data, default=str), status, media_type="application/json")
 
 
-def clean(text) -> str:
-    return str(text).encode("utf-8", "replace").decode()
+def split_url(url: str) -> tuple[str, str]:
+    """A matched URL and the punctuation after it that belongs to the sentence."""
+    end = len(url)
+    extra = {c: url.count(c) - url.count(o) for o, c in ("()", "[]", "{}")}
+    while end:
+        c = url[end - 1]
+        if c in extra and extra[c] > 0:
+            extra[c] -= 1
+        elif c not in ".,;:!?*_":
+            break
+        end -= 1
+    return url[:end], url[end:]
 
 
 def fold(text: str) -> str:
@@ -115,37 +138,50 @@ def decision(line: str) -> str:
         return line
 
 
+class Snap(NamedTuple):
+    view: object
+    todo: list
+    at: float
+
+
 def create_app(meta) -> FastAPI:
+    latest: dict = {"snap": None}
+    stop, ready = threading.Event(), threading.Event()
+    worker: list[threading.Thread] = []
+
+    def refresh():
+        while not stop.is_set():
+            began = time.monotonic()
+            try:
+                v = View()
+                latest["snap"] = Snap(v, v.p.todo(), began)
+            except Exception:  # noqa: BLE001 - keep refreshing; requests fall back to reading the project
+                log.exception("snapshot refresh failed")
+                latest["snap"] = None
+            ready.set()
+            stop.wait(max(REFRESH_S - (time.monotonic() - began), PAUSE_S))
+
     # on SIGTERM uvicorn runs this but not atexit, so the copy of .beads is removed here too
     @asynccontextmanager
     async def lifespan(_app):
+        stop.clear()
+        ready.clear()
+        worker.append(threading.Thread(target=refresh, daemon=True))
+        worker[-1].start()
         yield
+        stop.set()
+        worker.pop().join(timeout=60)
+        latest["snap"] = None
         close_mirrors()
 
+    def snapshot() -> Snap | None:
+        """The background copy, or None when there is no thread to keep one fresh."""
+        if not worker:
+            return None
+        ready.wait(timeout=60)
+        return latest["snap"]
+
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
-
-    # build_todo takes seconds on a large project, so the badge and campaign counts use a copy at most about
-    # REFRESH_S old, refreshed in the background (minor choice). /todo and /api/todo are always computed fresh.
-    cache: dict = {"at": 0.0, "todo": None, "busy": False}
-
-    def fresh(p: Project) -> list[dict]:
-        items = p.todo()
-        cache.update(at=time.monotonic(), todo=items)
-        return items
-
-    def refresh():
-        try:
-            fresh(Project(meta))
-        finally:
-            cache["busy"] = False
-
-    def recent(p: Project) -> list[dict]:
-        if cache["todo"] is None:
-            return fresh(p)
-        if time.monotonic() - cache["at"] > REFRESH_S and not cache["busy"]:
-            cache["busy"] = True
-            threading.Thread(target=refresh, daemon=True).start()
-        return cache["todo"]
 
     class View:
         """One request's data plus the id -> URL index used to link every id shown."""
@@ -169,7 +205,18 @@ def create_app(meta) -> FastAPI:
             self.longest = max(map(len, self.urls), default=0)
 
         def link(self, text) -> Markup:
-            text, out, last = clean(text), [], 0
+            """Escaped text with URLs and known ids linked. An id inside a URL stays part of the URL's link."""
+            out = []
+            for n, part in enumerate(URL.split(clean(text))):
+                if n % 2:
+                    url, rest = split_url(part)
+                    out += [Markup('<a href="{0}" rel="noreferrer">{0}</a>').format(url), self.link_ids(rest)]
+                else:
+                    out.append(self.link_ids(part))
+            return Markup("").join(out)
+
+        def link_ids(self, text: str) -> Markup:
+            out, last = [], 0
             for m in TOKEN.finditer(text):
                 escaped = text[m.start() - 1:m.start()] == "\\"
                 for a, b in find_ids(m.group(), self.urls, self.longest, escaped):
@@ -182,12 +229,23 @@ def create_app(meta) -> FastAPI:
             it = self.issues.get(i, {})
             return f"{i} [{it.get('status', '?')}] {it.get('title', '')}"
 
-        def page(self, title, sections, status=200, todo=None):
-            todo = recent(self.p) if todo is None else todo
-            html = PAGE.render(title=self.link(title), name=clean(title), dry=dry_run(), usage=self.p.usage(),
+        def holds(self, camp: dict, iid: str) -> bool:
+            """Whether the campaign names this id itself, not only a longer one such as <iid>0."""
+            return any(m.group()[a:b] == iid for m in TOKEN.finditer(readable(camp))
+                       for a, b in find_ids(m.group(), self.urls, self.longest))
+
+        def waiting_todo(self) -> list[dict]:
+            s = snapshot()
+            return s.todo if s else self.p.todo()
+
+        def page(self, title, sections, status=200, todo=None, age=0):
+            todo = self.waiting_todo() if todo is None else todo
+            now = Project(meta)      # this view may be the shared snapshot: collect new errors apart from it
+            usage = now.usage()
+            html = PAGE.render(title=self.link(title), name=clean(title), dry=dry_run(), usage=usage, age=age,
                                waiting=sum(t["section"] != "earlier" for t in todo),
                                sections=[(h, [self.link(r) for r in rows]) for h, rows in sections],
-                               errors=[self.link(e) for e in dict.fromkeys(self.p.errors)])
+                               errors=[self.link(e) for e in dict.fromkeys(self.p.errors + now.errors)])
             return HTMLResponse(html, status, headers={"Content-Security-Policy": "default-src 'self'; img-src data:"})
 
         def missing(self, what):
@@ -251,15 +309,17 @@ def create_app(meta) -> FastAPI:
     @app.get("/")
     @app.get("/todo")
     def todo():
-        v = View()
-        items = fresh(v.p)
+        s = snapshot()
+        v = s.view if s else View()
+        items = s.todo if s else v.p.todo()
         return v.page("Todo", [(name, [v.card(t) for t in items if t["section"] == key]) for key, name in
-                               (("needs", "Needs you now"), ("stopped", "Stopped"), ("earlier", "Earlier"))], todo=items)
+                               (("needs", "Needs you now"), ("stopped", "Stopped"), ("earlier", "Earlier"))], todo=items,
+                      age=int(time.monotonic() - s.at) if s else 0)
 
     @app.get("/campaigns")
     def campaigns():
         v = View()
-        t = recent(v.p)
+        t = v.waiting_todo()
         return v.page("Campaigns", [(head, [v.camp_row(c, t) for c, d in v.camps.items() if d["run"] == run])
                                     for head, run in (("All", False), ("Fix runs (run-epic)", True))], todo=t)
 
@@ -312,7 +372,7 @@ def create_app(meta) -> FastAPI:
         kids = [v.row(i) for i in v.issues if i.startswith(iid + ".")]
         links = [(h, [f"{x.get('id')} ({x.get('dependency_type')}) {x.get('title', '')}" if isinstance(x, dict) else str(x)
                       for x in rows or []]) for h, rows in deps]
-        refs = [c for c, x in v.camps.items() if iid in readable(x["campaign"])]
+        refs = [c for c, x in v.camps.items() if v.holds(x["campaign"], iid)]
         runs = [f"{k} {x.get('worker', '')} {x.get('action', '')}" for k, x in v.runs.items() if x.get("task_id") == iid]
         said = [f"{c.get('author')} {c.get('created_at')}\n{c.get('text')}" for c in comments if isinstance(c, dict)]
         return v.page(iid, [("Issue", fields(d)), *links, ("Children", kids), ("Comments", said),

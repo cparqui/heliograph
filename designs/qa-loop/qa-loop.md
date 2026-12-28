@@ -80,6 +80,7 @@ stop:
   max_rounds: 6
   plateau_rounds: 2        # rounds without fewer open serious findings
   quiet_rounds: 1          # exploration rounds with no new serious finding
+  minor_rounds: 2          # optional: fix rounds for minor findings alone (default 2)
 explore:
   max_probes: 40           # per round
   patience: 15             # end exploration after this many probes in a row with nothing new
@@ -130,9 +131,17 @@ finding. This keeps QA from expanding the scope.
 |---|---|---|
 | blocker | acceptance case fails, crash, data loss, security hole | yes |
 | major | wrong result in a realistic use | yes |
-| minor | cosmetic or unlikely | no, listed in the handback |
+| minor | cosmetic or unlikely | no, but fixed too (see [Fix rounds](#fix-rounds)) |
 
 Confirmed reproductions are added to `protected/found/` and rerun in every later round.
+
+**Each bug is recorded once.** The QA agent is given the recorded findings (and the ids of failing acceptance cases)
+and told not to report them again, or to name one with `same_as`. The handler treats a confirmed report as an existing
+record of the same repo when `same_as`, the id without its `rNN-` prefix, or the script matches: nothing new is filed,
+and a higher severity is taken over. If the recorded reproduction passed this round, it is first rerun 3 times; only if
+it passes every time is the report filed, since the old check does not catch it. The open list holds one entry per bug,
+also for duplicates recorded by earlier versions. A bug reported under a different id and script, without `same_as`,
+is not recognised.
 
 ### Running a round by hand
 
@@ -165,10 +174,22 @@ hidden cases it gets a description of the failing behaviour, not the case. A cas
 when its check is under `protected/hidden/`; for any other acceptance case the engineer gets the check's path and the
 last 2000 characters of its output. Each fix should add a test.
 
+Confirmed minor findings go into the fix round together with the serious ones. The engineer may defer one only when it
+is both minor in effect and large in effort, by commenting `DEFER <finding-id> <hours>h: <reason>` on the engineer
+task. The handler accepts it only for a minor finding of that round, with a reason and an estimate of at least 1 h;
+blocker and major findings (including failed metric limits) cannot be deferred. A deferred finding is not sent again,
+and is listed with its estimate and reason at the merge gate. If it is later rated blocker or major, it is fixed.
+
+Once no serious finding is open, minor findings alone get at most `minor_rounds` (default 2) further fix rounds per
+feature; the count restarts only on `revise:`. These rounds do not count towards `max_rounds`. After them the loop goes
+to the merge gate with what is left.
+
 ### Stopping
 
 - **Success:** every acceptance case passes, every metric limit holds, no open blocker or major finding, and
-  `quiet_rounds` exploration rounds found nothing new that is serious.
+  `quiet_rounds` exploration rounds found nothing new that is serious. Minor findings do not affect whether a round
+  passes; they only delay the gate while a minor fix round is still allowed.
+- **Plateau** counts open serious findings only. A round with none resets the count, so minor findings never cause it.
 - **Give up:** `max_rounds`, plateau, budget exhausted, or a question the charter cannot answer. The feature is parked
   with the report. No PR is opened and no merge gate is filed. The report gives the command to view the changes in
   each repo (`git diff main...feature/<feature-id>`). The owner can raise limits, re-charter, or drop it.
@@ -202,7 +223,7 @@ After success, one integrator task:
 1. merges current `main` into the feature branch;
 2. if that changed anything, redeploys and reruns all cases;
 3. opens one PR to `main` per repo and files a single `gate:build-to-deploy` for the feature, with the PRs and their
-   merge order, the QA report, metrics, open minor findings, the agents' recorded choices, any change to sandbox
+   merge order, the QA report, metrics, open and deferred minor findings, the agents' recorded choices, any change to sandbox
    config, and the command to start the sandbox.
 
 Closing the gate `approved:` merges the PRs in the stated order through the existing devops path. The merges are not

@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
+from datetime import datetime
 from pathlib import Path
 
 from campaign import config, guide, store
@@ -16,6 +18,28 @@ from ledger import default_dir
 
 
 DISPATCH_ID = re.compile(r"\d{4}-\d\d-\d\dT\d{6}Z-[0-9a-f]+")
+
+
+# the mark run_worker.sh writes for a wait that ends by itself
+TIMED_WAIT = re.compile(r"waiting for budget until (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
+# minor choice: how long past its end a timed mark may linger before it is taken for a dead worker's
+WAIT_GRACE_S = 60
+
+
+def clean(text) -> str:
+    """Text safe to encode: a lone surrogate from a project file becomes "?"."""
+    return str(text).encode("utf-8", "replace").decode()
+
+
+def tidy(v):
+    """Loaded project data with string keys (YAML makes dates of date-like keys) and encodable text."""
+    if isinstance(v, str):
+        return clean(v)
+    if isinstance(v, dict):
+        return {clean(k): tidy(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [tidy(x) for x in v]
+    return v
 
 
 class Mirror:
@@ -36,9 +60,10 @@ class Mirror:
     def sync(self) -> Path:
         files = sorted(f for pat in self.FILES for f in self.src.glob(pat) if f.is_file())
         sig = [(f.name, s.st_mtime_ns, s.st_size) for f in files for s in [f.stat()]]
-        if self.dir is None:
+        if self.dir is None or not self.dir.is_dir():     # a tmp cleaner may take it from a long-running server
             self.dir = Path(tempfile.mkdtemp(prefix="heliograph-dashboard-"))
-        if sig != self.seen:
+            self.seen = None
+        if sig != self.seen or not all((self.dir / ".beads" / f.name).exists() for f in files):
             shutil.rmtree(self.dir / ".beads", ignore_errors=True)
             (self.dir / ".beads").mkdir()
             for f in files:
@@ -112,7 +137,7 @@ class Project:
                 if "tombstone" in line:
                     d = json.loads(line)
                     if d.get("status") == "tombstone":
-                        out[str(d["id"])] = d
+                        out[clean(d["id"])] = tidy(d)
             return out
         return self._try("deleted issues", load, {})
 
@@ -138,13 +163,13 @@ class Project:
             run = cid in runs
             # a run has no campaign.yaml: its one epic is in the directory name
             camp = ({"items": [{"epic": cid[len("epic-"):]}]} if run else
-                    self._try(f"{cid}/campaign", lambda: store.load_campaign(root / cid), {}))
-            state = self._try(f"{cid}/state", lambda: store.load_state(root / cid), {})
+                    self._try(f"{cid}/campaign", lambda: tidy(store.load_campaign(root / cid)), {}))
+            state = self._try(f"{cid}/state", lambda: tidy(store.load_state(root / cid)), {})
             if isinstance(camp, dict) and not isinstance(camp.get("items", []), list):
                 self.errors.append(f"{cid}/campaign: items is not a list")
                 camp = {**camp, "items": []}
             log = root / cid / "decisions.jsonl"
-            out[cid] = {"run": run, "campaign": camp if isinstance(camp, dict) else {}, "state": state if isinstance(state, dict) else {},
+            out[clean(cid)] = {"run": run, "campaign": camp if isinstance(camp, dict) else {}, "state": state if isinstance(state, dict) else {},
                         # last 50 lines only, so a long campaign stays readable (minor choice)
                         "decisions": self._try(f"{cid}/decisions", lambda: log.read_text(errors="replace").splitlines()[-50:]
                                                if log.exists() else [], [])}
@@ -154,24 +179,24 @@ class Project:
         out = {}
         for d in sorted((self.meta / ".claude" / "agents").glob("*/")):
             f = d / "identity.md"
-            out[d.name] = self._try(f"{d.name}/identity.md", lambda: f.read_text(errors="replace")
+            out[clean(d.name)] = self._try(f"{d.name}/identity.md", lambda: f.read_text(errors="replace")
                                     if f.exists() else "no identity.md", "")
         return out
 
     def dispatches(self) -> dict[str, dict]:
         out = {}
         for f in sorted((self.meta / ".claude" / "dispatch-logs").glob("*.meta.json")):
-            d = self._try(f.name, lambda: json.loads(f.read_text()), None)
+            d = self._try(f.name, lambda: tidy(json.loads(f.read_text())), None)
             if isinstance(d, dict):
                 # file name is <dispatch_id>-<worker>-<task>; the id is the first 4 dash fields (date + hex)
                 did = d.get("dispatch_id") or "-".join(f.name.split("-")[:4])
-                out[str(did)] = d
+                out[clean(did)] = d
         # a log or .waiting mark without a meta file still names a dispatch, which needs a page
         logs = self.meta / ".claude" / "dispatch-logs"
         for f in sorted(logs.glob("*")):
             did = "-".join(f.name.split("-")[:4])
             if DISPATCH_ID.fullmatch(did):
-                out.setdefault(did, {"dispatch_id": did, "files": f.name})
+                out.setdefault(did, {"dispatch_id": did, "files": clean(f.name)})
         return out
 
     def mentions(self) -> dict[str, list[str]]:
@@ -189,12 +214,12 @@ class Project:
             for line in f.read_text(errors="replace").splitlines() if f.exists() else []:
                 found = DISPATCH_ID.search(line)
                 if found:
-                    add(str(json.loads(line).get("id")), line)
+                    add(clean(json.loads(line).get("id")), line)
         self._try("beads mentions", beads, None)
         files = [*self.campaigns_root().glob("*/campaign.yaml"), *self.campaigns_root().glob("*/state.json"),
                  *self.campaigns_root().glob("*/decisions.jsonl"), *(self.meta / ".claude" / "agents").glob("*/identity.md")]
         for f in files:
-            self._try(f.name, lambda: add(f.parent.name, f.read_text(errors="replace")), None)
+            self._try(f.name, lambda: add(clean(f.parent.name), f.read_text(errors="replace")), None)
         return out
 
     def todo(self) -> list[dict]:
@@ -205,12 +230,23 @@ class Project:
                                  guide.scope_initiatives(self.meta, cfg), cfg["retry_parked"])
             return [{**i.to_dict(), "section": sec} for sec, its in
                     (("needs", t.needs), ("stopped", t.stopped), ("earlier", t.old)) for i in its]
-        return self._try("todo", load, []) + self.waiting()
+        return tidy(self._try("todo", load, []) + self.waiting())
 
     def waiting(self) -> list[dict]:
-        """Workers stopped out of budget: run_worker.sh leaves <log>.result.waiting until the owner deletes it."""
+        """Workers stopped out of budget: run_worker.sh leaves <log>.result.waiting until the owner deletes it.
+
+        It also leaves one while it sleeps before resuming by itself; that one is not waiting on the owner, so it
+        is not listed (minor choice).
+        """
         out = []
+
+        def resumes_by_itself(f: Path) -> bool:
+            m = TIMED_WAIT.match(f.read_text(errors="replace"))
+            return bool(m) and datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S").timestamp() + WAIT_GRACE_S > time.time()
+
         for f in sorted((self.meta / ".claude" / "dispatch-logs").glob("*.waiting")):
+            if self._try(f.name, lambda: resumes_by_itself(f), False):
+                continue
             did = "-".join(f.name.split("-")[:4])
             out.append({"section": "needs", "kind": "waiting", "ref": did, "title": f"worker out of budget: {f.name}",
                         "unblocks": 0, "steps": [f"delete .claude/dispatch-logs/{f.name} to let it run again"]})
@@ -224,7 +260,8 @@ class Project:
                 return "usage: no reading"
             led = json.loads((d / "ledger.json").read_text())
             r = led.get("reading") or {}
-            busy = f", busy until {led['busy_until']}" if led.get("busy_until") else ""
+            until = float(led.get("busy_until") or 0)
+            busy = f", busy until {datetime.fromtimestamp(until):%a %d %b %H:%M}" if until > time.time() else ""
             return (f"5h {(r.get('five_hour') or 0):.0%}, week {(r.get('seven_day') or 0):.0%}, "
                     f"live leases {len(led.get('leases') or {})}{busy}")
         return self._try("usage ledger", load, "usage: unreadable")
