@@ -11,7 +11,8 @@ import yaml
 from sandbox import config as sandbox_config
 
 REQUIRED = {"goal", "repos", "acceptance", "stop"}
-KEYS = REQUIRED | {"metrics", "off_limits", "decisions", "explore", "usage"}
+KEYS = REQUIRED | {"metrics", "off_limits", "decisions", "explore", "usage", "coverage", "design"}
+NOT_BUILT = "not in this build"
 _REPO = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
 
 
@@ -68,10 +69,50 @@ def _repos(doc: dict, meta: Path) -> dict[str, list[str]]:
     for name, spec in repos.items():
         _need(isinstance(name, str) and _REPO.match(name), f"repos: bad repo name {name!r}")
         _need((meta / name / ".git").exists(), f"repos: {meta / name} is not a git repo")
-        names = profiles(spec) if isinstance(spec, dict) and set(spec) == {"sandbox"} else None
+        names = profiles(spec) if isinstance(spec, dict) and {"sandbox"} <= set(spec) <= {"sandbox", "real"} else None
         _need(isinstance(names, list) and names and all(isinstance(n, str) and n for n in names),
-              f"repos.{name} must be {{sandbox: <profile> or [<profile>, ...]}}")
+              f"repos.{name} must be {{sandbox: <profile> or [<profile>, ...]}} (and may set real)")
+        _need("real" not in spec or spec["real"] in names, f"repos.{name}.real must be one of its sandbox profiles")
     return {name: profiles(spec) for name, spec in repos.items()}
+
+
+def real_profiles(doc: dict) -> dict[str, str]:
+    """repo -> its profile with real data, for the repos that declare one."""
+    return {name: spec["real"] for name, spec in doc["repos"].items() if "real" in spec}
+
+
+def items(doc: dict) -> list[dict]:
+    """The coverage table, numbered from 1: {n, item, cases}; `cases` is empty for an item not in this build."""
+    out = []
+    for n, c in enumerate(doc.get("coverage", []), 1):
+        cases = [] if c["case"] == NOT_BUILT else c["case"] if isinstance(c["case"], list) else [c["case"]]
+        out.append({"n": n, "item": c["item"].strip(), "cases": cases})
+    return out
+
+
+def _coverage(doc: dict, meta: Path, ids: set[str]) -> None:
+    if "coverage" in doc:
+        _need(isinstance(doc["coverage"], list) and doc["coverage"], "coverage must be a non-empty list")
+    for c in doc.get("coverage", []):
+        _need(isinstance(c, dict) and set(c) == {"item", "case"} and isinstance(c["item"], str) and c["item"].strip(),
+              f"coverage entries need a text item and a case: {c!r}")
+        case = c["case"]
+        if case == NOT_BUILT:
+            continue
+        case = case if isinstance(case, list) else [case]
+        _need(case and all(isinstance(i, str) and i in ids for i in case),
+              f"coverage {c['item']!r}: case must be acceptance ids or {NOT_BUILT!r}, got {c['case']!r}")
+    design = doc.get("design", [])
+    _need(isinstance(design, list), "design must be a list")
+    for d in design:
+        p = PurePosixPath(str(d))
+        _need(not p.is_absolute() and ".." not in p.parts and (meta / p).is_file(),
+              f"design: not a file in the meta repo: {d!r}")
+
+
+def cell(text: str) -> str:
+    """Text made safe for one cell of a markdown table."""
+    return " ".join(str(text).split()).replace("|", "\\|")
 
 
 def target(case: dict, repos: dict[str, list[str]]) -> tuple[str | None, str | None]:
@@ -114,6 +155,8 @@ def validate(feature: Path, meta: Path) -> dict:
         _need(p.parts[:1] == ("protected",) and ".." not in p.parts and (feature / p).is_file(),
               f"acceptance {c['id']}: check must be a file under protected/, got {c['check']!r}")
 
+    _coverage(doc, meta, seen)
+
     stop = doc["stop"]
     keys = {"max_rounds", "plateau_rounds", "quiet_rounds"}
     _need(isinstance(stop, dict) and keys <= set(stop) <= keys | {"minor_rounds"} and all(map(_count, stop.values())),
@@ -124,9 +167,13 @@ def validate(feature: Path, meta: Path) -> dict:
     for key in ("metrics", "off_limits", "decisions"):
         _need(isinstance(doc.get(key, []), list), f"{key} must be a list")
     for m in doc.get("metrics", []):
-        _need(isinstance(m, dict) and {"name", "by", "values"} <= set(m) <= {"name", "by", "values", "max"}
+        _need(isinstance(m, dict) and {"name", "by", "values"} <= set(m) <= {"name", "by", "values", "max", "measured_on"}
               and isinstance(m["name"], str) and isinstance(m["by"], list) and isinstance(m["values"], list)
-              and isinstance(m.get("max", {}), dict), f"metrics entries need name, by, values (and max): {m!r}")
+              and isinstance(m.get("max", {}), dict), f"metrics entries need name, by, values (and max, measured_on): {m!r}")
+        if "measured_on" in m:
+            real = real_profiles(doc)
+            _need(m["measured_on"] == "real" and any(real.get(r) == p for r, p in (target(c, repos) for c in cases)),
+                  f"metrics {m['name']}: `measured_on: real` needs a repo with `real:` and an acceptance case in that profile")
     _need(isinstance(doc.get("usage", {}), dict), "usage must be a mapping")
     return doc
 

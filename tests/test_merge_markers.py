@@ -14,3 +14,12 @@ def test_no_conflict_markers_in_tracked_files():
     )
     assert found.returncode == 1, found.stdout + found.stderr
 
+
+
+def test_changelog_keeps_both_sides_of_the_round_12_merge():
+    # pl-heliograph-2fwg round 12: main and the feature both added at the top of Unreleased.
+    # Reads the whole file, so cutting a release does not break it.
+    text = (ROOT / "CHANGELOG.md").read_text()
+    assert "- dashboard: a local read-only web view" in text
+    assert "- ops: the Telegram bot's owner actions moved to `lib/ops/`" in text
+    assert "- campaign: the feature QA loop checks the result against the design" in text
