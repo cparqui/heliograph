@@ -20,6 +20,7 @@ sys.path[:0] = [str(HERE.parents[1] / "heliograph" / "lib"), str(HERE)]
 from fastapi.testclient import TestClient  # noqa: E402
 
 import ops  # noqa: E402
+from dashboard import ghview  # noqa: E402
 from channels.base import FileChannel  # noqa: E402
 from channels.bridge import Bridge, default_br  # noqa: E402
 from dashboard.app import create_app  # noqa: E402
@@ -335,11 +336,12 @@ def test_revise_closes_with_the_bots_reason(proj):
     root, ids, _ = proj
     c = client(root)
     press(c, forms(c.get("/todo").text)["revise", ids["gate"]], text="split it")
-    assert show(root, ids["gate"])["close_reason"] == "revise: split it (via dashboard)"
+    assert show(root, ids["gate"])["close_reason"] == "revise: split it"
+    assert any(x["text"].startswith("[via dashboard] closed") for x in show(root, ids["gate"])["comments"])
 
 
 # Round 4 changed this on purpose: Check merged now does what the bot's button does (it used to close nothing).
-def test_check_merged_closes_a_merged_gate_like_the_bot(proj):
+def test_check_merged_only_checks_and_approve_closes(proj):
     root, ids, _ = proj
     gid = ids["build_gate"]
     gh = Gh("OPEN")
@@ -349,9 +351,9 @@ def test_check_merged_closes_a_merged_gate_like_the_bot(proj):
     assert "still OPEN" in r.text and show(root, gid)["status"] == "open" and not audit(root)[-1]["cleared"]
     gh.state = "MERGED"
     r = press(c, f["check-merged", gid])
-    g = show(root, gid)
-    assert r.status_code == 200 and "Cleared today" in r.text and g["status"] == "closed"
-    assert g["close_reason"] == "approved: merged PR https://github.com/example/demo/pull/1 (via dashboard)"
+    assert r.status_code == 200 and "is merged; nothing was closed" in r.text and show(root, gid)["status"] == "open"
+    press(c, forms(c.get("/todo").text)["approve", gid])
+    assert show(root, gid)["close_reason"] == "approved: via dashboard"
 
 
 def test_a_running_campaign_can_be_paused_before_it_is_approved(proj):
@@ -404,7 +406,7 @@ def test_hostile_text_is_recorded_and_shown_safely(proj, text):
     c = client(root)
     r = press(c, forms(c.get("/todo").text)["revise", ids["gate"]], text=text)
     assert r.status_code == 200 and "<script>alert" not in r.text
-    assert show(root, ids["gate"])["close_reason"] == "revise: " + text.replace("\r\n", "\n") + " (via dashboard)"
+    assert show(root, ids["gate"])["close_reason"] == "revise: " + text.replace("\r\n", "\n")
 
 
 def test_bad_text_fields_change_nothing(proj):
@@ -703,8 +705,8 @@ def test_check_merged_and_links_cover_every_pr(proj):
     c = client(root, Gh("MERGED"))
     page = c.get("/todo").text
     assert "Open PR #1 (example/demo)" in page and "Open PR #2 (example/lib)" in page
-    press(c, forms(page)["check-merged", gid])
-    assert show(root, gid)["close_reason"].startswith("approved: merged PR https://github.com/example/demo/pull/1, ")
+    r = press(c, forms(page)["check-merged", gid])
+    assert "PR #1 is merged, PR #2 is merged" in r.text and show(root, gid)["status"] == "open"
 
 
 def test_the_bot_says_a_web_revision_came_from_the_dashboard(proj, tmp_path):
@@ -715,3 +717,56 @@ def test_the_bot_says_a_web_revision_came_from_the_dashboard(proj, tmp_path):
     press(c, forms(c.get("/todo").text)["revise", ids["gate"]], text="add tests")
     bot.push_gates()
     assert bot.ch.edits[-1][1].endswith("closed via dashboard: sent back for revision")
+
+
+def test_an_item_stopped_again_with_the_same_words_refuses_the_old_button(proj):
+    root, ids, _ = proj
+    c = client(root)
+    old = forms(c.get("/todo").text)["retry", ids["stuck"]]
+    set_record(root, ids["stuck"], parked_at="2030-01-01T00:00:00+00:00", summary="it failed again")
+    assert press(c, old).status_code == 409
+
+
+def test_retry_in_a_paused_campaign_says_it_waits(proj):
+    root, ids, _ = proj
+    (root / "campaigns" / "c-demo-2" / "PAUSE").write_text("x\n")
+    c = client(root)
+    r = press(c, forms(c.get("/todo").text)["retry", ids["stuck"]])
+    assert "until the paused campaign is resumed" in r.text and "within a minute" not in r.text
+
+
+def test_a_command_usage_message_is_not_shown_as_a_claude_usage_stop(proj):
+    root, ids, _ = proj
+    set_record(root, ids["stuck"], kind="other", reason="br create: error: unexpected argument '--design' found\n\n"
+               "Usage: br create [OPTIONS] [TITLE]\n\nFor more information, try '--help'.")
+    page = client(root).get("/todo").text
+    assert "error: unexpected argument" in page and "usage ceiling" not in page
+    assert ": For more information" not in page
+
+
+def test_a_gh_that_times_out_is_not_asked_again_for_a_while():
+    now, calls = [0.0], []
+
+    def hangs(args, cwd=None):
+        calls.append(args)
+        now[0] += ghview.TIMEOUT_S
+
+    gh = ghview.ViewGh(hangs, lambda: now[0])
+    for n in range(9):
+        assert gh(["pr", "view", str(n)]) is None
+    gh.forget()                       # a press
+    assert gh(["pr", "view", "1"]) is None and len(calls) == 1
+    now[0] += ghview.DOWN_S + 1
+    gh(["pr", "view", "1"])
+    assert len(calls) == 2
+
+
+def test_a_gh_answer_is_reused_until_a_press():
+    calls = []
+    gh = ghview.ViewGh(lambda args, cwd=None: calls.append(args) or "{}")
+    gh(["pr", "view", "1"])
+    gh(["pr", "view", "1"])
+    assert len(calls) == 1
+    gh.forget()
+    gh(["pr", "view", "1"])
+    assert len(calls) == 2
