@@ -1,4 +1,5 @@
 """Round loop, stop rules, resume and final integration; the build handler and QA round are faked."""
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -185,3 +186,89 @@ def test_engineer_sees_output_of_visible_cases_only(loop, monkeypatch):
     monkeypatch.setattr(feature_loop.Loop, "build_round", rebuild)
     run(loop)
     assert "assert seen-output" in resumed[0] and "secret-" not in resumed[0]
+
+
+def minor(n=1):
+    return {"id": f"r{n:02d}-m", "severity": "minor", "repo": "service-a", "expected": "tidy", "observed": "untidy"}
+
+
+def state(w):
+    return json.loads((w.dir / "state.json").read_text())["loop"]
+
+
+@pytest.fixture
+def briefs(monkeypatch):
+    seen = []
+    brief = feature_loop.Loop.brief
+
+    def record(self, repo):
+        seen.append(brief(self, repo))
+        return seen[-1]
+
+    monkeypatch.setattr(feature_loop.Loop, "brief", record)
+    return seen
+
+
+def engineer_says(w, monkeypatch, text):
+    """The engineer of each fix round comments `text` on their task."""
+    fake = build.run
+
+    def commenting(epic, ctx):
+        for i in list(w.issues.values()):
+            if i["title"].startswith("build ") and "Open findings" in i["description"]:
+                w.br("comments", "add", i["id"], "--message", text)
+        return fake(epic, ctx)
+
+    monkeypatch.setattr(build, "run", commenting)
+
+
+def test_minor_finding_gets_a_fix_round(loop, briefs):
+    loop.rounds = [(True, [minor()]), GOOD]
+    run(loop)
+    assert len(loop.built) == 2 and "[minor] r01-m" in briefs[1] and "DEFER" in briefs[1]
+    assert final_gates(loop) and state(loop)["minor"] == []
+
+
+def test_minor_findings_go_with_serious_ones(loop, briefs):
+    loop.rounds = [(False, [BUG, minor(2)]), GOOD]
+    run(loop)
+    assert "[major] r01-x" in briefs[1] and "[minor] r02-m" in briefs[1]
+    assert state(loop)["minor_rounds"] == 0
+
+
+def test_minor_findings_alone_are_bounded(loop):
+    loop.rounds = [(True, [minor(n)]) for n in (1, 2, 3)]
+    run(loop)
+    (g,) = final_gates(loop)
+    assert len(loop.built) == 3 and "r03-m" in g["description"] and not loop.rounds
+
+
+def test_minor_rounds_do_not_use_up_max_rounds_or_count_as_plateau(loop):
+    six = [(False, [BUG] * n) for n in (5, 4, 3)]
+    loop.rounds = [(True, [minor()]), (True, [minor()]), *six, (False, [BUG] * 2), (False, [BUG]), GOOD]
+    r = run(loop)  # charter: max_rounds 6, plateau_rounds 2; two of the eight rounds were for minor findings only
+    assert final_gates(loop), r.reason
+
+
+@pytest.mark.parametrize("line,refused", [
+    ("DEFER r01-m 3h: needs a new layout engine", None),
+    ("DEFER r01-m 0.5h: fiddly", "not a large effort"),
+    ("DEFER r01-m 3h: ", "no reason"),
+])
+def test_deferring_a_minor_finding(loop, monkeypatch, line, refused):
+    engineer_says(loop, monkeypatch, line)
+    loop.rounds = [(True, [minor()])] * 3
+    run(loop)
+    (g,) = final_gates(loop)
+    if refused:
+        assert refused in g["description"] and "Deferred minor findings: none" in g["description"]
+    else:  # not sent again, and listed at the gate with estimate and reason
+        assert len(loop.built) == 2 and "r01-m: 3 h, needs a new layout engine" in g["description"]
+
+
+def test_serious_findings_cannot_be_deferred(loop, monkeypatch):
+    engineer_says(loop, monkeypatch, "DEFER r01-x 9h: too hard")
+    loop.rounds = [BAD, BAD, GOOD]
+    run(loop)
+    assert len(loop.built) == 3 and not state(loop)["deferred"]
+    assert "only minor findings can be deferred" in final_gates(loop)[0]["description"]

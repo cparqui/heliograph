@@ -35,6 +35,15 @@ _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,60}$")
 ROLE = Path(__file__).resolve().parents[2] / "roles" / "qa.yaml"
 
 
+def slug(finding_id: str) -> str:
+    """The id without the rNN- prefix it was recorded under."""
+    return re.sub(r"^(r\d+-)+", "", finding_id)
+
+
+def rank(severity: str) -> int:
+    return len(SEVERITIES) - SEVERITIES.index(severity)
+
+
 class RoundError(RuntimeError):
     """The round could not be run; it does not count."""
 
@@ -174,7 +183,7 @@ class Round:
 Each probe runs one command in a sandbox, from /work:
     {probe} <repo:profile> -- <command...>
 Targets: {', '.join(f'{r}:{p}' for r, p in self.targets())}. Stdin is passed through.
-Limits: at most {limits['max_probes']} probes; stop after {limits['patience']} in a row with nothing new.
+{self.recorded()}Limits: at most {limits['max_probes']} probes; stop after {limits['patience']} in a row with nothing new.
 Try empty, malformed and very large inputs, repeated and concurrent use, restarts, failing dependencies and
 upgrade from existing data. Screenshots and logs appear under {self.dir}/results/explore/; read them.
 Browser scripts use `from hg_browser import page` (profiles with image heliograph/browser).
@@ -183,8 +192,82 @@ Browser scripts use `from hg_browser import page` (profiles with image heliograp
 Put reproduction scripts (.sh or .py) in {self.dir}/repro/. Keep {self.dir}/findings.json up to date:
 {{"findings": [{{"id": "short-slug", "severity": "blocker|major|minor", "repo": "...", "profile": "...",
   "script": "name in repro/", "expected": "...", "observed": "...", "why": "charter line or defect",
-  "probe": <number of the probe that found it>}}], "notes": ["debatable things, choices you made"]}}
+  "probe": <number of the probe that found it>, "same_as": "only for an already recorded bug: its id"}}],
+ "notes": ["debatable things, choices you made"]}}
 """
+
+    def records(self) -> list[dict]:
+        """Sidecars of the reproductions in protected/found/."""
+        return [json.loads(p.read_text()) for p in sorted((self.feature / "protected" / "found").glob("*.json"))]
+
+    def recorded(self) -> str:
+        """The prompt section naming the bugs already on record. Acceptance checks are named by id only."""
+        lines = [f"- {c['id']}: acceptance case, fails now" for c in self.results
+                 if c["kind"] == "acceptance" and c["exit"] != 0]
+        fails = {c["id"] for c in self.results if c["exit"] != 0}
+        lines += [f"- {r['id']} [{r['severity']}] {r['repo']}:{r['profile']}, "
+                  f"{'fails now' if r['id'] in fails else 'passes now'}: expected {str(r.get('expected'))[:200]}; "
+                  f"observed {str(r.get('observed'))[:200]}" for r in self.records()]
+        if not lines:
+            return ""
+        return ("## Already recorded\nDo not report these again. Report one only if it is more severe than recorded, or "
+                "passes now and you can still\nreproduce it; then set \"same_as\" to its id. Give a different bug a "
+                "different id.\n" + "\n".join(lines) + "\n")
+
+    def merge(self, confirmed: list[dict], state: dict) -> tuple[list[dict], list[dict], list[dict]]:
+        """(new, recurred, repeats): each bug is recorded once.
+
+        A report is the same bug as a record of its repo when `same_as`, its slug or its script matches. A matching
+        record whose reproduction passed this round is rerun first: if it still fails now and then, it is the same bug
+        come back (`recurred`); if it passes every time, it does not cover the report, which is then recorded."""
+        results = {c["id"]: c for c in self.results}
+        found = self.feature / "protected" / "found"
+        records, new, recurred, repeats = self.records(), [], [], []
+
+        def same(f, ref, body, other, script):
+            return f["repo"] == other["repo"] and (ref == other["id"] or slug(f["id"]) == slug(other["id"])
+                                                   or script.read_bytes() == body)
+
+        for f in confirmed:
+            f = dict(f)
+            ref = f.pop("same_as", None)
+            body = (self.dir / "repro" / f["script"]).read_bytes()
+            case = next((c for c in self.results if c["kind"] == "acceptance" and c["exit"] != 0
+                         and c["repo"] == f["repo"] and c["id"] in (ref, f["id"])), None)
+            if case:
+                repeats.append({"finding": f, "reason": f"already recorded as {case['id']}"})
+                continue
+            twin = next((n for n in new if same(f, ref, body, n, self.dir / "repro" / n["script"])), None)
+            if twin:
+                twin["severity"] = max(twin["severity"], f["severity"], key=rank)
+                repeats.append({"finding": f, "reason": f"reported twice, as {twin['id']}"})
+                continue
+            matches = [r for r in records if same(f, ref, body, r, found / r["script"])]
+            old = next((r for r in matches if results.get(r["id"], {}).get("exit", 0) != 0), None)
+            for r in matches if old is None else []:
+                with self.open(r["repo"], r["profile"], f"recheck/{r['id']}") as sb:
+                    sb.deploy()
+                    runs = [run_check(sb, found / r["script"]) for _ in range(CONFIRM_RUNS)]
+                failing = [x for x in runs if x["exit"] != 0]
+                if failing:
+                    old = r
+                    recurred.append({**{k: r[k] for k in ("id", "severity", "repo", "profile")},
+                                     "observed": failing[-1]["output"][-2000:],
+                                     "failure_rate": round(len(failing) / len(runs), 2)})
+                    break
+            if old is None:
+                new.append(f)
+                continue
+            repeats.append({"finding": f, "reason": f"already recorded as {old['id']}"})
+            if rank(f["severity"]) > rank(old["severity"]):
+                old["severity"] = f["severity"]
+                side = found / f"{old['id']}.json"
+                _save(side, old)
+                state.setdefault("found", {})[side.relative_to(self.feature).as_posix()] = _sha(side)
+                for x in [results.get(old["id"]), *recurred]:
+                    if x and x["id"] == old["id"]:
+                        x["severity"] = f["severity"]
+        return new, recurred, repeats
 
     def confirm(self, reported: list[dict]) -> tuple[list[dict], list[dict]]:
         """Rerun each reproduction on a fresh sandbox of the current commits."""
@@ -263,14 +346,22 @@ Put reproduction scripts (.sh or .py) in {self.dir}/repro/. Keep {self.dir}/find
         self.n = 1 + max((int(d.name) for d in rounds.iterdir() if d.name.isdigit()), default=0)
         self.dir = rounds / f"{self.n:02d}"
         self.dir.mkdir()
-        cases = self.run_cases()
+        cases = self.results = self.run_cases()
         explored = self.explore()
         confirmed, rejected = self.confirm(explored.pop("findings"))
+        confirmed, recurred, repeats = self.merge(confirmed, state)
+        rejected += repeats
         self.keep(confirmed, state)
         failed = [{"id": c["id"], "severity": c["severity"], "repo": c["repo"], "profile": c["profile"],
                    "observed": c["output"][-2000:]} for c in cases if c["exit"] != 0]
         metrics = self.score(cases)
-        open_ = failed + confirmed
+        once = {}  # one entry per bug, also where earlier rounds recorded one several times; the most severe stays
+        found = {c["id"] for c in cases if c["kind"] == "found"} | {f["id"] for f in recurred}
+        for f in failed + recurred:
+            key = (f["repo"], slug(f["id"])) if f["id"] in found else f["id"]
+            if key not in once or rank(f["severity"]) > rank(once[key]["severity"]):
+                once[key] = f
+        open_ = list(once.values()) + confirmed
         result = {"round": self.n, "commits": self.commits, "host": platform.node(), "metrics": metrics,
                   "cases": cases, "open": open_, "new": confirmed, "rejected": rejected, "explore": explored,
                   "passed": not any(f["severity"] != "minor" for f in open_) and all(m["ok"] for m in metrics)}
