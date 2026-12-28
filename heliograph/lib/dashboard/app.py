@@ -41,6 +41,12 @@ log = logging.getLogger(__name__)
 JOINERS = "\u200c\u200d" + "".join(c for c in map(chr, [*range(0x300, 0x20000), *range(0xE0100, 0xE01F0)])
                                    if unicodedata.category(c)[0] == "M")
 TOKEN = re.compile(rf"[\w.#\-{JOINERS}]+")
+# Characters that show as nothing: the two joiners, the grapheme joiner and the variation selectors. An id or name
+# may end or start next to one (Persian writes a suffix after a zero-width non-joiner). Minor choice: a name that
+# holds one itself still wins, because the longest known match is tried first. Accents are not here: they change
+# the letter.
+INVISIBLE = frozenset(map(chr, [0x200C, 0x200D, 0x34F, 0x180B, 0x180C, 0x180D, 0x180F,
+                                *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)]))
 CHILD = re.compile(r"\.\d")
 SEP = "-._#"
 # minor choice: a new snapshot starts this long after the last one started, or PAUSE_S after it finished if that is
@@ -113,8 +119,9 @@ def find_ids(token: str, known, longest: int | None = None, escaped: bool = Fals
             if token[i] not in JOINERS and token[i].isascii() != ascii_:
                 edges.append(i)
                 ascii_ = not ascii_
-        starts = sorted({*starts, *edges})
-        ends = sorted({*ends, *edges})
+        unseen = [i for i, c in enumerate(token) if c in INVISIBLE]
+        starts = sorted({*starts, *edges, *(i + 1 for i in unseen)})
+        ends = sorted({*ends, *edges, *unseen})
     ends.append(len(token))
     out, last = [], 0
     for a in starts:
