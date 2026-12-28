@@ -9,7 +9,7 @@ from typing import Any
 import yaml
 
 DEFAULTS: dict[str, Any] = {
-    "initiative": None,            # only epics labelled initiative:<slug>; None = any
+    "initiative": None,            # slug or list of slugs: pull only epics labelled initiative:<slug>; required by pull
     "retry_parked": False,         # pull epics again after they parked or failed in an earlier campaign
     # Epics carrying one of these labels are never pulled. needs:plan / needs:charter are NOT here: such epics are
     # pulled with plan / charter stage nodes in front of them (see USAGE.md, "Campaign subgraph").
@@ -67,6 +67,13 @@ def _merge(base: dict, over: dict) -> dict:
         else:
             out[k] = v
     return out
+
+
+def initiatives(cfg: dict | None) -> list[str]:
+    """The `initiative` setting as a list: one slug, a list of slugs, or unset (empty list)."""
+    v = (cfg or {}).get("initiative")
+    vals = v if isinstance(v, (list, tuple)) else [v]
+    return list(dict.fromkeys(str(x) for x in vals if x))
 
 
 def load(meta_repo: Path, overrides: dict | None = None) -> dict:

@@ -67,11 +67,12 @@ def resolve_initiatives(cfg: dict, project: Path) -> list[str]:
         import yaml
         for p in sorted((project / ".heliograph").glob("campaign*.yaml")):
             try:
-                i = (yaml.safe_load(p.read_text()) or {}).get("initiative")
+                v = (yaml.safe_load(p.read_text()) or {}).get("initiative")
             except Exception:  # noqa: BLE001
                 continue
-            if i and str(i) not in found:
-                found.append(str(i))
+            for i in v if isinstance(v, list) else [v]:
+                if i and str(i) not in found:
+                    found.append(str(i))
     except ImportError:
         pass
     if not found:

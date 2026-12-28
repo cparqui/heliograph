@@ -72,6 +72,7 @@ class Candidate:
     unblocks: int
     labels: list[str] = field(default_factory=list)
     series: str | None = None
+    priority: int = 2  # beads priority, 0 = most urgent
 
 
 def candidate(issue: dict, weights: dict) -> Candidate:
@@ -88,4 +89,5 @@ def candidate(issue: dict, weights: dict) -> Candidate:
         track=label(labels, "track:"), rphase=rphase, roadmap=label(labels, "roadmap:"),
         work=work, estimated=est, unblocks=int(issue.get("_unblocks", issue.get("dependent_count") or 0)),
         labels=labels, series=block.get("series"),
+        priority=int(2 if issue.get("priority") is None else issue["priority"]),
     )

@@ -228,6 +228,19 @@ task. Progress is in `features/<id>/state.json` (`loop`), so a resume continues 
 - `python3 -m sandbox up <id> --meta DIR` starts the tested commits; `python3 -m sandbox down <id> --meta DIR`.
 
 
+## Several initiatives
+
+`initiative:` in `.heliograph/campaign.yaml` takes one slug or a list:
+
+```yaml
+initiative: [tooling, research]
+```
+
+With a list, `pull` ranks the epics of all of them in one queue: beads priority first (P0 before P1), then the usual
+order (phase, track balance, unblocks, work). The order of the list does not matter. `target_hours` and `max_items`
+cap the whole campaign, not each initiative. A single slug ranks as before, without looking at priority.
+
+
 ## Campaign size in hours
 
 A campaign is sized to finish in about a day. In `.heliograph/campaign.yaml`:
