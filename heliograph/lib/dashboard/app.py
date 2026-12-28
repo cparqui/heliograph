@@ -35,6 +35,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, Response
 from jinja2 import Environment
 from markupsafe import Markup, escape
+from starlette.requests import ClientDisconnect
 
 from campaign import guide
 from ops import dry_run
@@ -365,6 +366,10 @@ def create_app(meta, gh=None) -> FastAPI:
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
+        # The access log prints the address: take the login token out of it, also for a request that is refused.
+        if "t" in request.query_params:
+            request.state.token = request.query_params["t"]
+            request.scope["query_string"] = b"t=hidden"
         if not settings.host_allowed(request.headers.get("host", "")):
             return refuse(400, "this Host name is not allowed")
         if settings.login and request.url.path != "/login" and not settings.cookie_ok(request.cookies.get(settings.COOKIE)):
@@ -372,7 +377,8 @@ def create_app(meta, gh=None) -> FastAPI:
         return await call_next(request)
 
     @app.get("/login")
-    def login(t: str = ""):
+    def login(request: Request):
+        t = getattr(request.state, "token", "")
         if not settings.login:
             return Response(status_code=303, headers={"Location": "/todo"})
         if not settings.token_ok(t):
@@ -412,10 +418,13 @@ def create_app(meta, gh=None) -> FastAPI:
         if verb not in LABELS:
             return refuse(404, "no such action")
         body = b""
-        async for chunk in request.stream():
-            body += chunk
-            if len(body) > MAX_BODY:
-                return refuse(413, f"nothing was done: far too large (a text may have {MAX_TEXT} characters)")
+        try:
+            async for chunk in request.stream():
+                body += chunk
+                if len(body) > MAX_BODY:
+                    return refuse(413, f"nothing was done: far too large (a text may have {MAX_TEXT} characters)")
+        except ClientDisconnect:     # a body cut short: there is nobody to answer, and nothing to report
+            return refuse(400, "nothing was done: the request was cut short")
         try:
             form = {k: v[0] for k, v in parse_qs(body.decode("utf-8", "replace"), max_num_fields=20).items()}
         except ValueError:
