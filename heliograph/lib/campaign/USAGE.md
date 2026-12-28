@@ -210,7 +210,8 @@ gate") and the nodes it unblocks.
 **Feature epics** (`kind:feature`, `designs/qa-loop/qa-loop.md`). The charter step comes first; then the build loop (below). The epic's
 `role:researcher` task drafts `features/<epic>/` (see `feature_charter_template/README.md`); the handler validates it,
 files `gate:charter` and pauses the item. Resume the campaign after closing the gate. After `approved:` it creates
-`feature/<epic>` in each repo and parks, since rounds are not implemented. A change to any approved file parks it.
+`feature/<epic>` in each repo and starts the rounds. A change to any approved file parks it. A new charter needs a
+`coverage` table mapping the design to cases; a design review checks it once the cases pass, and both gates show it.
 
 After approval the handler files one `kind:round` build epic per repo per round (one engineer and one integrator
 task, feature mode, no `gate:plan`), runs it with the build handler, then runs a QA round. Open findings, minor ones

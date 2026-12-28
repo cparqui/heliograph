@@ -139,12 +139,17 @@ class Loop:
         lines += [f"- {c['id']}: {c['behaviour']}" for c in d["acceptance"] if c.get("repo") in (None, repo)]
         lines += ["", f"Off limits: {d.get('off_limits', [])}", f"Already decided: {d.get('decisions', [])}",
                   "Write tests. Pick minor choices yourself and record each in a comment."]
+        built = [i["item"] for i in fc.items(d) if i["cases"]]
+        if built:
+            lines += ["", "## Design items in this build (a design review checks each one)"] + [f"- {i}" for i in built]
         mine = [x for x in self.st["findings"] if x.get("repo") in (None, repo)]
         if mine:
             lines += ["", "## Open findings to fix (add a test for each)"]
         for x in mine:
             lines.append(f"- [{x['severity']}] {x['id']}: expected {x.get('expected', 'the behaviour above')}"
                          + (f"; observed {x['observed']}" if x.get("observed") else ""))
+            if x.get("screenshot"):
+                lines.append(f"  Screenshot: {x['screenshot']}")
             if x.get("check"):  # a visible acceptance case
                 lines.append(f"  Check: {self.f.dir / x['check']}\n  Output (tail):\n```\n{x.get('output', '')}\n```")
             script = self.f.dir / "protected" / "found" / str(x.get("script"))
@@ -250,6 +255,10 @@ class Loop:
             else:
                 fix = []
         findings = serious + fix
+        if r.get("review"):
+            if "coverage" not in self.st:  # the first review widens the set: start the plateau count again
+                self.st["since"] = len(self.st["history"])
+            self.st["coverage"] = r["review"]["items"]
         self.st["commits"] = r["commits"]  # what `sandbox up <feature-id>` deploys
         self.st.update(findings=findings, quiet=0 if new else self.st["quiet"] + 1, epics={},
                        report=str(round_.dir / "report.md"),
@@ -310,6 +319,19 @@ class Loop:
             raise self.f.park(f"{tid} recorded no PR for: {', '.join(missing)}", kind="review")
         return prs
 
+    def coverage(self) -> str:
+        """The charter's coverage table with each item's status from the last design review."""
+        marks = {i["n"]: i for i in self.st.get("coverage", [])}
+        rows = []
+        for i in fc.items(self.doc):
+            m = marks.get(i["n"], {})
+            status = m.get("status", "not reviewed") if i["cases"] else fc.NOT_BUILT
+            rows.append(f"| {i['n']} | {fc.cell(i['item'])} | {', '.join(i['cases']) or '-'} | {status} | "
+                        f"{fc.cell(m.get('reason') or '')} |")
+        if not rows:
+            return "none (the charter has no coverage table)"
+        return "\n".join(["| # | Design item | Case | Status | Note |", "|---|---|---|---|---|", *rows])
+
     def file_gate(self, prs: dict[str, str]) -> str:
         report = Path(self.st["report"])
         sandbox = [f"### {r}\n```diff\n{d}\n```" for r in self.doc["repos"] if (d := self.git(
@@ -318,7 +340,7 @@ class Loop:
         deferred = "".join(f"\n- {i}: {d['hours']:g} h, {d['reason']}" for i, d in self.st["deferred"].items()
                            if i in self.st.get("minor", []))
         text = (f"## What's being approved\n\nMerge feature {self.id} into main, in this order (not atomic: stop at "
-                f"the first failure and tell the owner):\n{order}\n\n## QA report and metrics\n\n"
+                f"the first failure and tell the owner):\n{order}\n\n## Design coverage\n\n{self.coverage()}\n\n## QA report and metrics\n\n"
                 f"{report.read_text() if report.is_file() else report}\n"
                 f"Open minor findings: {self.st.get('minor') or 'none'}\n"
                 f"Deferred minor findings: {deferred or 'none'}\n"
