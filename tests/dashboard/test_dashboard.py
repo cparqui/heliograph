@@ -27,7 +27,7 @@ from seed_project import seed  # noqa: E402
 @pytest.fixture(scope="module")
 def proj(tmp_path_factory):
     root = tmp_path_factory.mktemp("p")
-    return root, seed(root), TestClient(create_app(root))
+    return root, seed(root), TestClient(create_app(root), base_url="http://127.0.0.1:7340")
 
 
 def files(root):
@@ -99,7 +99,7 @@ def test_bad_items_do_not_take_pages_down(proj):
 @pytest.fixture
 def fresh_proj(tmp_path):
     ids = seed(tmp_path / "p")
-    return tmp_path / "p", ids, TestClient(create_app(tmp_path / "p"))
+    return tmp_path / "p", ids, TestClient(create_app(tmp_path / "p"), base_url="http://127.0.0.1:7340")
 
 
 def br(root, *args):
@@ -257,7 +257,7 @@ def test_damaged_campaign_is_listed_and_search_ignores_case(tmp_path):
     d = tmp_path / "campaigns" / "c-20200101-1"
     d.mkdir(parents=True)
     (d / "state.json").write_text("{}")
-    c = TestClient(create_app(tmp_path))
+    c = TestClient(create_app(tmp_path), base_url="http://127.0.0.1:7340")
     assert '<a href="/campaigns/c-20200101-1">' in c.get("/campaigns").text
     assert c.get("/campaigns/c-20200101-1").status_code == 200
     subprocess.run(["br", "create", "Straße check"], cwd=tmp_path, check=True, capture_output=True)
@@ -292,13 +292,13 @@ def test_r9_date_like_keys_do_not_crash_snapshot(fresh_proj):
                          env={**os.environ, "PYTHONPATH": str(LIB)}, capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
     assert json.loads(out.stdout)["campaigns"]["c-demo-1"]["campaign"]["history"] == {"2026-01-01": "extended"}
-    assert TestClient(create_app(root)).get("/api/snapshot").status_code == 200
+    assert TestClient(create_app(root), base_url="http://127.0.0.1:7340").get("/api/snapshot").status_code == 200
 
 
 def test_r9_surrogate_in_a_meta_file_does_not_break_pages(fresh_proj):
     root = fresh_proj[0]
     meta_file(root).write_text('{"dispatch_id":"2026-01-01T000000Z-abcd","worker":"\\ud800","\\udc00":1}')
-    c = TestClient(create_app(root))
+    c = TestClient(create_app(root), base_url="http://127.0.0.1:7340")
     for url in ("/todo", "/campaigns", "/epics", "/issues", "/dispatches/2026-01-01T000000Z-abcd", "/api/snapshot"):
         assert c.get(url).status_code == 200, url
 
@@ -309,7 +309,7 @@ def test_r9_id_right_after_a_line_break_is_linked(fresh_proj):
     # a real newline once decoded, and a literal backslash-n that stays in the text
     for text in (f'{{"why": "blocked\\n{task} needs it"}}', f"blocked\\n{task} needs it", f"blocked\\r\\n{task}"):
         (root / "campaigns" / "c-demo-1" / "decisions.jsonl").write_text(text + "\n")
-        page = TestClient(create_app(root)).get("/campaigns/c-demo-1").text
+        page = TestClient(create_app(root), base_url="http://127.0.0.1:7340").get("/campaigns/c-demo-1").text
         assert f'href="/i/{task}"' in page.split("<h2>Decisions</h2>")[1], text
 
 
@@ -319,7 +319,7 @@ def test_r9_campaign_holding_a_longer_id_is_not_listed(fresh_proj):
     long = f"{short}0"                                    # <epic>.10, which br does not know
     (root / "campaigns" / "c-other").mkdir()
     (root / "campaigns" / "c-other" / "campaign.yaml").write_text(f"id: c-other\nitems:\n- id: {long}\n  epic: {long}\n")
-    c = TestClient(create_app(root))
+    c = TestClient(create_app(root), base_url="http://127.0.0.1:7340")
     assert "/campaigns/c-other" not in c.get(f"/i/{short}").text
     (root / "campaigns" / "c-other" / "campaign.yaml").write_text(f"id: c-other\nitems:\n- id: {short}\n  epic: {short}\n")
     assert "/campaigns/c-other" in c.get(f"/i/{short}").text
@@ -329,7 +329,7 @@ def test_r9_background_snapshot_serves_todo_and_stays_fresh(fresh_proj, monkeypa
     root, ids, _ = fresh_proj
     monkeypatch.setattr("dashboard.app.REFRESH_S", 0.2)
     monkeypatch.setattr("dashboard.app.PAUSE_S", 0.1)
-    with TestClient(create_app(root)) as c:
+    with TestClient(create_app(root), base_url="http://127.0.0.1:7340") as c:
         def badge():
             return int(re.search(r"Todo <b>(\d+)</b>", c.get("/campaigns").text)[1])
         before = badge()
@@ -350,7 +350,7 @@ def test_r9_todo_is_not_rebuilt_per_request(fresh_proj, monkeypatch):
     real = Project.todo
     monkeypatch.setattr(Project, "todo", lambda self: calls.append(1) or real(self))
     monkeypatch.setattr("dashboard.app.REFRESH_S", 600)
-    with TestClient(create_app(root)) as c:
+    with TestClient(create_app(root), base_url="http://127.0.0.1:7340") as c:
         for url in ("/", "/todo", "/todo", "/campaigns"):
             assert c.get(url).status_code == 200
     assert len(calls) == 1
@@ -360,7 +360,7 @@ def test_r9_removed_beads_copy_is_made_again(fresh_proj, tmp_path, monkeypatch):
     root, ids, _ = fresh_proj
     (tmp_path / "t").mkdir()
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "t"))
-    c = TestClient(create_app(root))
+    c = TestClient(create_app(root), base_url="http://127.0.0.1:7340")
     url = f"/i/{ids['task']}"
     assert c.get(url).status_code == 200
     copy = next((tmp_path / "t").glob("heliograph-dashboard-*"))
@@ -404,7 +404,7 @@ def test_r9_urls_are_clickable(fresh_proj):
     pr = "https://github.com/o/r/pull/59"
     br(root, "comments", "add", ids["task"], "--actor", "a", "--message",
        f'PR {pr}. (see http://x.test/a_(b)) <b> https://x.test/?q=1&r="z {ids["epic"]}')
-    page = TestClient(create_app(root)).get(f"/i/{ids['task']}").text
+    page = TestClient(create_app(root), base_url="http://127.0.0.1:7340").get(f"/i/{ids['task']}").text
     for url in (pr, "http://x.test/a_(b)", "https://x.test/?q=1&amp;r="):
         assert f'<a href="{url}" rel="noreferrer">{url}</a>' in page, url
     assert "&lt;b&gt;" in page and f'href="/i/{ids["epic"]}"' in page
@@ -419,7 +419,7 @@ def test_r02_ids_after_a_newline_in_campaign_and_state_values_are_linked(fresh_p
     with open(camp / "campaign.yaml", "a") as f:
         f.write(f'notes: {{why: "blocked\\n{task}"}}\n')
     (camp / "state.json").write_text(json.dumps({"log": [f"blocked\n{task}"]}))
-    page = TestClient(create_app(root)).get("/campaigns/c-demo-1").text
+    page = TestClient(create_app(root), base_url="http://127.0.0.1:7340").get("/campaigns/c-demo-1").text
     fields_ = page.split("<h2>Campaign</h2>")[1].split("<h2>Decisions</h2>")[0]
     for part in fields_.split("<h2>State</h2>"):
         assert f'href="/i/{task}"' in part
@@ -435,7 +435,7 @@ def test_r10_identity_name_with_combining_marks_is_linked(fresh_proj, name):
     (root / ".claude" / "agents" / name).mkdir(parents=True)
     (root / ".claude" / "agents" / name / "identity.md").write_text("identity\n")
     meta_file(root).write_text(json.dumps({"dispatch_id": ids["dispatch"], "worker": name}))
-    c = TestClient(create_app(root))
+    c = TestClient(create_app(root), base_url="http://127.0.0.1:7340")
     url = f"/agents/{quote(name)}"
     assert c.get(url).status_code == 200
     assert f'href="{url}">{name}</a>' in c.get(f"/dispatches/{ids['dispatch']}").text
@@ -454,7 +454,7 @@ def test_r02_id_after_a_newline_in_a_decision_entry_is_linked(fresh_proj):
     task = ids["task"]
     (root / "campaigns" / "c-demo-1" / "decisions.jsonl").write_text(
         json.dumps({"why": f"blocked\n{task} needs it", "also": [f"x\n{task}"]}) + "\n")
-    page = TestClient(create_app(root)).get("/campaigns/c-demo-1").text
+    page = TestClient(create_app(root), base_url="http://127.0.0.1:7340").get("/campaigns/c-demo-1").text
     assert page.split("<h2>Decisions</h2>")[1].count(f'href="/i/{task}">{task}</a>') == 2
 
 
@@ -464,7 +464,7 @@ def test_r11_id_next_to_an_invisible_character_is_linked(fresh_proj, mark):
     root, ids, _ = fresh_proj
     task = ids["task"]
     br(root, "comments", "add", task, "--actor", "a", "--message", f"see {task}{mark} end, and x{mark}{task} too")
-    page = TestClient(create_app(root)).get(f"/i/{task}").text
+    page = TestClient(create_app(root), base_url="http://127.0.0.1:7340").get(f"/i/{task}").text
     said = page.split("<h2>Comments</h2>")[1].split("<h2>")[0]
     assert said.count(f'href="/i/{task}">{task}</a>') == 2
 
