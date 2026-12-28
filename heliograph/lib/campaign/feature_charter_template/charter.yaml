@@ -1,12 +1,18 @@
 goal: >
   What the feature is and what it must do, in the owner's terms.
 repos:                     # directory names under the meta repo; sandbox = a profile in that repo's sandbox.yaml
-  service-a: {sandbox: default}
+  service-a: {sandbox: default}   # add `real: <profile>` to name the one with real data
 acceptance:                # each must pass; some may live only in protected/
   - id: A1
     behaviour: Uploading a CSV produces one record per row.
     check: protected/cases/a1.sh
-metrics: []                # - {name: import_seconds, by: [rows], values: [10, 1000], max: {"1000": 60}}
+coverage:                  # every in-scope design item: the case(s) that test it, or "not in this build"
+  - item: Uploading a CSV produces one record per row.
+    case: A1
+  - item: Uploading spreadsheets other than CSV.
+    case: not in this build
+design: []                 # meta-repo paths of the design documents, given to the design reviewer
+metrics: []                # - {name: import_seconds, by: [rows], values: [10, 1000], max: {"1000": 60}, measured_on: real}
 off_limits: []             # paths, APIs, behaviours that must not change
 decisions: []              # choices already made, so agents do not ask again
 stop:

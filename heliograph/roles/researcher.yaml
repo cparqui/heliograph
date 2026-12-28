@@ -61,6 +61,8 @@ default_directives:
       charter, and the series rules above (lab repo, series folder, goals.yaml, scorer) do not apply.
       Write only `features/<epic-id>/charter.yaml` and `features/<epic-id>/protected/` in the meta repo, starting
       from the template in heliograph's lib/campaign/feature_charter_template/ (its README has the format).
+      The `coverage` table lists every in-scope item of the design, taken from the design documents item by item,
+      each with its acceptance case(s) or `not in this build`.
       Limits and stop rules come only from the epic description. Ask every question before you mark the task
       ready_for_merge: the gate approves these files and nothing may change them afterwards.
   - name: clarification-via-br-comment

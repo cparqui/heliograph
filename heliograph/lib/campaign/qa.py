@@ -29,6 +29,7 @@ from . import charter as fc
 
 SEVERITIES = ("blocker", "major", "minor")
 CONFIRM_RUNS = 3
+STATUSES = ("met", "partial", "missing")
 CASE_DIR = "/tmp/hg-qa"
 _METRIC = re.compile(r"^METRIC (\S+) (\S+) (-?\d+(?:\.\d+)?)\s*$", re.M)
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,60}$")
@@ -142,57 +143,147 @@ class Round:
                         self.logs(sb, "cases", repo, profile)
         return results
 
-    def explore(self) -> dict:
-        limits = {"max_probes": 40, "patience": 15, **self.doc.get("explore", {})}
-        (self.dir / "repro").mkdir()
-        _save(self.dir / "findings.json", {"findings": [], "notes": []})
+    def session(self, stage: str, work: Path, limits: dict, prompt: str) -> float | None:
+        """Run an agent against a fresh sandbox of every target; it probes through `work`/probe.json."""
         open_ = []
         try:
             ssh = {}
             for repo, profile in self.targets():
-                sb = self.open(repo, profile, "explore")
+                sb = self.open(repo, profile, stage)
                 sb.__enter__()
                 open_.append((sb, repo, profile))
                 sb.deploy()
                 ssh[f"{repo}:{profile}"] = {"ssh": sb.backend.ssh_command(sb.instance), "env": sb.instance.env}
-            _save(self.dir / "probe.json", {**limits, "count": 0, "targets": ssh})
-            cost = self.agent(self.prompt(limits), self.dir)
+            _save(work / "probe.json", {**limits, "count": 0, "targets": ssh})
+            cost = self.agent(prompt, work)
             for sb, repo, profile in open_:
-                self.logs(sb, "explore", repo, profile)
+                self.logs(sb, stage, repo, profile)
         finally:
             for sb, _, _ in reversed(open_):
                 sb.__exit__(None, None, None)
+        return cost
+
+    def limits(self) -> dict:
+        return {"max_probes": 40, "patience": 15, **self.doc.get("explore", {})}
+
+    def review(self) -> dict | None:
+        """The design review: an agent marks every in-scope coverage item met, partial or missing."""
+        todo = [i for i in fc.items(self.doc) if i["cases"]]
+        if not todo or any(c["kind"] == "acceptance" and c["exit"] != 0 for c in self.results):
+            return None
+        work = self.dir / "review"
+        work.mkdir()
+        limits = self.limits()
+        limits["patience"] = limits["max_probes"]  # there are no findings to restart the count
+        design = "".join(f"\n## Design document {d}\n{(self.meta / d).read_text(errors='replace')}\n" for d in self.doc.get("design", []))
+        table = "\n".join(f"{i['n']}. {i['item']} (cases: {', '.join(i['cases'])})" for i in todo)
+        prompt = f"""You are the design reviewer for feature {self.id}. Its acceptance cases pass. Compare what was built
+with the design: a passing case does not show that an item is complete.
+
+{self.rules("sandbox-only", "fix-nothing")}
+## Goal
+{self.doc['goal'].strip()}
+{design}
+## Items to mark
+{table}
+
+## How to look
+Each probe runs one command in a sandbox, from /work (the deployed code and the running system):
+    {self.probe_command(work)} <repo:profile> -- <command...>
+Targets: {self.target_names()}. At most {limits['max_probes']} probes.
+
+## What to write
+{work}/review.json, with one entry for every item above:
+{{"items": [{{"n": <item number>, "status": "met|partial|missing", "reason": "what you checked; what is lacking",
+  "repo": "the repo that lacks it, if only one"}}]}}
+"""
+        cost = self.session("review", work, limits, prompt)
+        try:
+            marks = {m["n"]: m for m in json.loads((work / "review.json").read_text())["items"]}
+            rows = []
+            for i in todo:
+                m = marks[i["n"]]
+                status, reason = m["status"], str(m.get("reason") or "").strip()
+                if status not in STATUSES or (status != "met" and not reason):
+                    raise ValueError(f"item {i['n']} needs a status of {STATUSES} and, unless met, a reason")
+                repo = m.get("repo") if m.get("repo") in self.doc["repos"] else None
+                rows.append({**i, "status": status, "reason": reason, "repo": repo})
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise RoundError(f"the design review did not mark every item: {e!r}") from e
+        return {"items": rows, "cost_usd": cost}
+
+    def usability(self, reported: list) -> tuple[list[dict], list[dict]]:
+        """(accepted, rejected): judgements, so no reproduction; each needs a screenshot from this round."""
+        real, accepted, rejected, seen = fc.real_profiles(self.doc), [], [], set()
+        for f in reported:
+            ok = (isinstance(f, dict) and isinstance(f.get("id"), str) and _ID.match(f["id"]) and f["id"] not in seen
+                  and f.get("severity") in SEVERITIES and str(f.get("observed") or "").strip()
+                  and (f.get("repo"), f.get("profile")) in self.targets()
+                  and real.get(f["repo"], f["profile"]) == f["profile"] and isinstance(f.get("screenshot"), str))
+            shot = (self.dir / f["screenshot"]).resolve() if ok else None
+            if ok and shot.is_file() and shot.is_relative_to(self.dir / "results" / "explore"):
+                seen.add(f["id"])
+                accepted.append({"id": f"ux-{f['id']}", "repo": f["repo"], "profile": f["profile"],
+                                 "severity": "minor" if f["severity"] == "minor" else "major",
+                                 "expected": "a usable screen (navigation, readability)",
+                                 "observed": str(f["observed"])[:2000], "screenshot": str(shot)})
+            else:
+                rejected.append({"finding": f, "reason": "usability: needs a screenshot from a real-data profile "
+                                                         "where the repo has one"})
+        return accepted, rejected
+
+    def explore(self) -> dict:
+        limits = self.limits()
+        (self.dir / "repro").mkdir()
+        _save(self.dir / "findings.json", {"findings": [], "notes": []})
+        cost = self.session("explore", self.dir, limits, self.prompt(limits))
         try:
             report = json.loads((self.dir / "findings.json").read_text())
             findings, notes = list(report["findings"]), list(report.get("notes", []))
+            usability = list(report.get("usability", []))
         except (ValueError, KeyError, TypeError) as e:
             raise RoundError(f"the QA agent left an unreadable findings.json: {e}") from e
-        return {"findings": findings, "notes": notes, "cost_usd": cost,
+        return {"findings": findings, "usability": usability, "notes": notes, "cost_usd": cost,
                 "probes": _load(self.dir / "probe.json", {}).get("count", 0), **limits}
 
-    def prompt(self, limits: dict) -> str:
+    def rules(self, *names: str) -> str:
         role = yaml.safe_load(ROLE.read_text())
-        rules = "\n".join(f"### {d['name']}\n{d['content']}" for d in role["directives"])
-        probe = f"PYTHONPATH={shlex.quote(str(ROLE.parents[1] / 'lib'))} python3 -m campaign.qa probe {shlex.quote(str(self.dir))}"
+        return "\n".join(f"### {d['name']}\n{d['content']}" for d in role["directives"] if not names or d["name"] in names)
+
+    def probe_command(self, work: Path) -> str:
+        return f"PYTHONPATH={shlex.quote(str(ROLE.parents[1] / 'lib'))} python3 -m campaign.qa probe {shlex.quote(str(work))}"
+
+    def target_names(self) -> str:
+        return ", ".join(f"{r}:{p}" for r, p in self.targets())
+
+    def prompt(self, limits: dict) -> str:
+        real = ", ".join(f"{r}:{p}" for r, p in fc.real_profiles(self.doc).items())
         return f"""You are the QA agent for feature {self.id}. Try to break the deployed system.
 
-{rules}
+{self.rules()}
 ## Charter
 {(self.feature / 'charter.yaml').read_text()}
 ## How to probe
 Each probe runs one command in a sandbox, from /work:
-    {probe} <repo:profile> -- <command...>
-Targets: {', '.join(f'{r}:{p}' for r, p in self.targets())}. Stdin is passed through.
+    {self.probe_command(self.dir)} <repo:profile> -- <command...>
+Targets: {self.target_names()}. Stdin is passed through.
 {self.recorded()}Limits: at most {limits['max_probes']} probes; stop after {limits['patience']} in a row with nothing new.
 Try empty, malformed and very large inputs, repeated and concurrent use, restarts, failing dependencies and
 upgrade from existing data. Screenshots and logs appear under {self.dir}/results/explore/; read them.
 Browser scripts use `from hg_browser import page` (profiles with image heliograph/browser).
+
+## Usability
+Where there is a user interface, also judge it as its user would: take screenshots and read them, follow the
+navigation to each thing the goal names, check that text and data are readable and not cut off or overlapping.
+Real data: {real or "no repo declares a real-data profile; use what there is"}. Judge a repo with a real-data profile there.
 
 ## What to write
 Put reproduction scripts (.sh or .py) in {self.dir}/repro/. Keep {self.dir}/findings.json up to date:
 {{"findings": [{{"id": "short-slug", "severity": "blocker|major|minor", "repo": "...", "profile": "...",
   "script": "name in repro/", "expected": "...", "observed": "...", "why": "charter line or defect",
   "probe": <number of the probe that found it>, "same_as": "only for an already recorded bug: its id"}}],
+ "usability": [{{"id": "short-slug", "severity": "major|minor", "repo": "...", "profile": "...",
+  "screenshot": "path under {self.dir}/results/explore/", "observed": "what a user cannot find or read"}}],
  "notes": ["debatable things, choices you made"]}}
 """
 
@@ -315,10 +406,14 @@ Put reproduction scripts (.sh or .py) in {self.dir}/repro/. Keep {self.dir}/find
         before = _load(rounds / f"{self.n - 1:02d}" / "metrics.json", {}).get("metrics", [])
         previous = {(m["name"], m["input"], m["profile"], m["host"]): m["value"] for m in before}
         limits = {m["name"]: m.get("max", {}) for m in self.doc.get("metrics", [])}
+        on_real = {m["name"] for m in self.doc.get("metrics", []) if m.get("measured_on") == "real"}
+        real = fc.real_profiles(self.doc)
         out = []
         for c in cases:
             for name, cls, value in _METRIC.findall(c["output"]):
                 top = {str(k): v for k, v in limits.get(name, {}).items()}.get(cls)
+                if name in on_real and real.get(c["repo"]) != c["profile"]:
+                    top = None  # reported, but the limit is for the real profile
                 m = {"name": name, "input": cls, "value": float(value), "repo": c["repo"],
                      "profile": c["profile"], "host": platform.node(), "max": top}
                 m["ok"] = top is None or m["value"] <= top
@@ -327,7 +422,7 @@ Put reproduction scripts (.sh or .py) in {self.dir}/repro/. Keep {self.dir}/find
         # A limit with no measurement has not been shown to hold.
         for name, tops in limits.items():
             for cls, top in tops.items():
-                if not any((m["name"], m["input"]) == (name, str(cls)) for m in out):
+                if not any((m["name"], m["input"]) == (name, str(cls)) and m["max"] is not None for m in out):
                     out.append({"name": name, "input": str(cls), "value": None, "max": top, "ok": False,
                                 "profile": None, "host": platform.node()})
         return out
@@ -347,10 +442,12 @@ Put reproduction scripts (.sh or .py) in {self.dir}/repro/. Keep {self.dir}/find
         self.dir = rounds / f"{self.n:02d}"
         self.dir.mkdir()
         cases = self.results = self.run_cases()
+        review = self.review()
         explored = self.explore()
+        usability, unusable = self.usability(explored.pop("usability"))
         confirmed, rejected = self.confirm(explored.pop("findings"))
         confirmed, recurred, repeats = self.merge(confirmed, state)
-        rejected += repeats
+        rejected += repeats + unusable
         self.keep(confirmed, state)
         failed = [{"id": c["id"], "severity": c["severity"], "repo": c["repo"], "profile": c["profile"],
                    "observed": c["output"][-2000:]} for c in cases if c["exit"] != 0]
@@ -361,9 +458,12 @@ Put reproduction scripts (.sh or .py) in {self.dir}/repro/. Keep {self.dir}/find
             key = (f["repo"], slug(f["id"])) if f["id"] in found else f["id"]
             if key not in once or rank(f["severity"]) > rank(once[key]["severity"]):
                 once[key] = f
-        open_ = list(once.values()) + confirmed
+        gaps = [{"id": f"design-{i['n']}", "severity": "major", "expected": f"design item: {i['item']}",
+                 "observed": f"{i['status']}: {i['reason']}", **({"repo": i["repo"]} if i["repo"] else {})}
+                for i in (review or {}).get("items", []) if i["status"] != "met"]
+        open_ = list(once.values()) + confirmed + usability + gaps
         result = {"round": self.n, "commits": self.commits, "host": platform.node(), "metrics": metrics,
-                  "cases": cases, "open": open_, "new": confirmed, "rejected": rejected, "explore": explored,
+                  "cases": cases, "open": open_, "new": confirmed + usability, "review": review, "rejected": rejected, "explore": explored,
                   "passed": not any(f["severity"] != "minor" for f in open_) and all(m["ok"] for m in metrics)}
         _save(self.dir / "metrics.json", result)
         (self.dir / "report.md").write_text(report(self.id, result))
@@ -377,9 +477,14 @@ def report(feature_id: str, r: dict) -> str:
              f"Exploration: {r['explore']['probes']} probes, cost ${r['explore']['cost_usd']}", "", "## Open"]
     for f in r["open"]:
         rate = f.get("failure_rate", 1)
-        lines.append(f"- [{f['severity']}] {f['id']} ({f['repo']}:{f['profile']})"
+        where = f"{f.get('repo') or 'any repo'}" + (f":{f['profile']}" if f.get("profile") else "")
+        lines.append(f"- [{f['severity']}] {f['id']} ({where})"
                      + (f", intermittent: fails {rate:.0%}" if rate < 1 else "")
                      + (f", found at probe {f['probe']}" if f.get("probe") else ""))
+    review = r.get("review")
+    lines += ["", "## Design review"] + ([f"- {i['n']}. {i['status']}: {i['item']}"
+                                          + (f" ({i['reason']})" if i["reason"] else "") for i in review["items"]]
+                                         + [f"Cost ${review['cost_usd']}"] if review else ["- not run"])
     lines += ["", "## Metrics"] + [f"- {m['name']} {m['input']} [{m['profile']}]: {m['value']} "
                                    f"(previous {m.get('previous')}, max {m['max']})" for m in r["metrics"]]
     lines += ["", "## Notes"] + [f"- {n}" for n in r["explore"]["notes"]]

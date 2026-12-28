@@ -10,6 +10,10 @@ still moving).
 - dashboard: a local read-only web view of campaigns, epics, issues and what is waiting on the owner
   (`python3 -m dashboard --project . serve [--dry-run]`, see `heliograph/lib/dashboard/README.md`).
 - ops: the Telegram bot's owner actions moved to `lib/ops/`, shared with the dashboard, with a dry-run switch.
+- campaign: the feature QA loop checks the result against the design. A new charter needs a `coverage` table (each
+  design item: its cases, or `not in this build`), shown at both gates; once the cases pass, a reviewer marks each item
+  met, partial or missing, and gaps go to the fix rounds. QA also judges usability on the profile named `real`, and a
+  metric can be `measured_on: real`.
 - campaign: the feature QA loop fixes minor findings too, in at most `stop.minor_rounds` (default 2) rounds of their
   own; the engineer may defer a minor finding of 1 h or more, listed at the merge gate. A bug found again is no longer
   recorded again.
