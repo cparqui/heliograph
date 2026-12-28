@@ -2,9 +2,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import re
 from typing import Any, Callable
 
 from . import STALE, Outcome, act
+
+log = logging.getLogger(__name__)
+BUILD_GATE = "gate:build-to-deploy"
+PR_URL_RE = re.compile(r"https?://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 
 
 def gate_hash(g: dict) -> str:
@@ -53,3 +59,49 @@ def revise(br: Callable[..., Any], gid: str, h: str, text: str) -> Outcome:
     if is_stale(current(br, gid), h):
         return STALE
     return close(br, gid, f"revise: {text}")
+
+
+def covered_prs(g: dict) -> list[tuple[str, str]]:
+    """(repo, number) of the PRs a merge gate covers: the URLs in its description/design and in `PR ... <url>` comment
+    lines. Other mentions (bare "PR #N", links in discussion) are cross-references. Empty when that cannot be told:
+    no URL, a PR number in the title with no URL, or fewer PRs than the gate has `repo:` labels."""
+    texts = [g.get("description") or "", g.get("design") or ""]
+    texts += [line for c in g.get("comments") or [] if isinstance(c, dict)
+              for line in (c.get("text") or "").splitlines() if re.match(r"\s*PR\b", line)]
+    prs = list(dict.fromkeys(m for t in texts for m in PR_URL_RE.findall(t)))
+    titled = set(re.findall(r"\bPR\s*#(\d+)", g.get("title") or "", re.I))
+    repos = sum(str(lb).startswith("repo:") for lb in g.get("labels") or [])
+    return prs if titled <= {n for _, n in prs} and len(prs) >= repos else []
+
+
+def approve_merged(br: Callable[..., Any], gh: Callable[[list], str | None],
+                   wanted: Callable[[dict], bool] = lambda g: True) -> list[tuple[dict, str]]:
+    """Close every open build/feature merge gate whose PRs are all merged, as `approved: merged PR <url>`.
+
+    Only ever approves: an open or closed-unmerged PR (or one `gh` cannot read) leaves its gate as it is, and nothing
+    is merged here. A gate br refuses to close (open blocker) is retried next time. Never raises.
+    Returns (gate, close reason) for each gate closed.
+    """
+    try:
+        res = br("list", "--type", "gate", "--status", "open", "--label", BUILD_GATE, "--limit", "0")
+        listed = list((res.get("issues") if isinstance(res, dict) else res) or [])
+    except Exception:  # noqa: BLE001
+        log.warning("cannot list merge gates", exc_info=True)
+        return []
+    done: list[tuple[dict, str]] = []
+    for row in listed:
+        try:
+            g = current(br, row["id"])
+            if not g or g.get("status") != "open" or BUILD_GATE not in (g.get("labels") or []) or not wanted(g):
+                continue
+            prs = covered_prs(g)
+            if not prs or not all(check_merged(gh, n, repo).ok for repo, n in prs):
+                continue
+            if is_stale(current(br, g["id"]), gate_hash(g)):     # changed or answered while we asked GitHub
+                continue
+            reason = "approved: merged PR " + ", ".join(f"https://github.com/{repo}/pull/{n}" for repo, n in prs)
+            if not close(br, g["id"], reason).would:
+                done.append((g, reason))
+        except Exception:  # noqa: BLE001
+            log.warning("could not approve merge gate %s", row.get("id"), exc_info=True)
+    return done

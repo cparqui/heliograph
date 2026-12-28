@@ -26,9 +26,11 @@ class FakeBr:
     def __call__(self, *args, json=True):
         self.calls.append(args)
         if args[0] == "list":
-            who = args[args.index("--assignee") + 1]
+            who = args[args.index("--assignee") + 1] if "--assignee" in args else None
+            label = args[args.index("--label") + 1] if "--label" in args else None
             return [dict(i) for i in self.issues.values()
-                    if i["issue_type"] == "gate" and i["status"] == "open" and i["assignee"] == who]
+                    if i["issue_type"] == "gate" and i["status"] == "open" and who in (None, i["assignee"])
+                    and (label is None or label in i.get("labels", []))]
         if args[0] == "show":
             if args[1] not in self.issues:
                 raise BrError("not found")

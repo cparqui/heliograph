@@ -428,6 +428,8 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
             closed_cache.clear()
             if last_poll[0] is None or now() - last_poll[0] >= poll_s:
                 last_poll[0] = now()
+                if not dry_run:
+                    approve_merges(br, cfg, log)
                 poll_stopped()
             for n in nodes:            # a done node at its gate may have been sent back for revision
                 if rec_of(n).get("status") == "done" and n["kind"] != "gate" and not n.get("stage") and rec_of(n).get("awaiting") \
@@ -658,6 +660,13 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
         return st
 
 
+def approve_merges(br: Callable[..., Any], cfg: dict, log: DecisionLog) -> None:
+    """The owner merging a gate's PR(s) approves it; record each gate closed that way."""
+    from .guide import approve_merged_gates
+    for g, reason in approve_merged_gates(br, (cfg.get("budget") or {}).get("gh")):
+        log.decision("gate_merged", f"gate {g['id']} {reason}", "its pull request(s) are merged", authority=g["id"])
+
+
 EXIT = {"done": 0, "failed": 1, "parked": 2}
 
 
@@ -673,13 +682,15 @@ def run_epic(epic_id: str, cdir_root: Path, meta_repo: Path, cfg: dict, br: Call
     pushes. Returns (exit code, result): 0 done, 2 parked (retryable), 1 failed.
     """
     from .pull import assess
+    cdir = Path(cdir_root) / f"epic-{epic_id}"
+    if not dry_run:
+        approve_merges(br, cfg, DecisionLog(cdir, now=now))
     full = _one(br("show", epic_id))
     if not full:
         raise SystemExit(f"{epic_id}: cannot read epic")
     needs = sorted(lb for lb in full.get("labels") or [] if lb.startswith("needs:"))
     if needs:   # a plan/charter stage is still owed: say so and park, never expand stages
         why = f"not ready ({', '.join(needs)}): a plan/charter stage is owed; run it via a campaign"
-        cdir = Path(cdir_root) / f"epic-{epic_id}"
         DecisionLog(cdir, now=now).decision("item_parked", f"{epic_id}: {why}", "run-epic does not expand stages")
         print(f"{epic_id}: parked, {why}")
         return EXIT["parked"], Result("parked", why, reason=why)
@@ -689,7 +700,6 @@ def run_epic(epic_id: str, cdir_root: Path, meta_repo: Path, cfg: dict, br: Call
     handler = registry.get(cand.kind)
     if handler is None:
         raise SystemExit(f"{epic_id}: refused, no handler registered for kind {cand.kind!r}")
-    cdir = Path(cdir_root) / f"epic-{epic_id}"
     log = DecisionLog(cdir, now=now)
     actor = cfg.get("actor", "campaign")
     sleep_fn = sleep or time.sleep
