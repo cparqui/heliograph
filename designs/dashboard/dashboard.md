@@ -1,6 +1,7 @@
 # Dashboard
 
-Status: proposed. Nothing described here is implemented.
+Status: D0 and D1 (shared actions, read-only views) are implemented; D2 to D4 are not all built. The
+[control plane](#control-plane-v2) section is proposed for heliograph v2.
 
 ## Summary
 
@@ -21,7 +22,8 @@ Goals:
 - **Labels:** human title and description first, beads id beside it as a copyable chip.
 
 Non-goals for v1: dispatching workers, drafting campaigns, merging, pushing, deleting. Those stay in Claude Code and
-the `campaign` CLI.
+the `campaign` CLI. Heliograph v2 lifts the first two (see [Control plane](#control-plane-v2)); merging, pushing and
+deleting stay out.
 
 ## Data sources already in heliograph
 
@@ -259,6 +261,22 @@ D0 puts the switch in `ops/`; D3's buttons display the result.
 |---|---|---|
 | `fake` | invented | run for real |
 | `real` | a copy of the owner's project | dry run |
+
+## Control plane (v2)
+
+Proposed. It keeps every view and action above and adds the following. The design of record is in the meta repo,
+`designs/heliograph-v2/`.
+
+| Addition | What the owner can do |
+|---|---|
+| Messages | Send a note, an interrupt or a standing directive to an agent, a team or the whole factory; read replies |
+| Priorities | Reorder the queue; set which lanes run and their budgets |
+| Planning | Draft goals, tasks and campaigns, and accept or drop proposals from idle agents |
+| Delegated gates | See the approver's verdict and evidence, reopen a decision, read the daily digest, hand over a gate type |
+| Factory controls | Pause or stop one agent, one lane or everything |
+
+The dashboard stays a front end: in v2 it reads and writes through the coordination service, not `br` or control files,
+and only its authenticated owner can decide owner-tier gates.
 
 ## Changes outside the dashboard
 
