@@ -335,18 +335,23 @@ def test_revise_closes_with_the_bots_reason(proj):
     root, ids, _ = proj
     c = client(root)
     press(c, forms(c.get("/todo").text)["revise", ids["gate"]], text="split it")
-    assert show(root, ids["gate"])["close_reason"] == "revise: split it"
+    assert show(root, ids["gate"])["close_reason"] == "revise: split it (via dashboard)"
 
 
-def test_check_merged_stays_and_closes_nothing(proj):
+# Round 4 changed this on purpose: Check merged now does what the bot's button does (it used to close nothing).
+def test_check_merged_closes_a_merged_gate_like_the_bot(proj):
     root, ids, _ = proj
     gid = ids["build_gate"]
-    c = client(root, Gh("MERGED"))
+    gh = Gh("OPEN")
+    c = client(root, gh)
     f = forms(c.get("/todo").text)
-    assert ("approve", gid) in f
     r = press(c, f["check-merged", gid])
-    assert r.status_code == 200 and "is merged; nothing was closed" in r.text
-    assert show(root, gid)["status"] == "open" and not audit(root)[-1]["cleared"]
+    assert "still OPEN" in r.text and show(root, gid)["status"] == "open" and not audit(root)[-1]["cleared"]
+    gh.state = "MERGED"
+    r = press(c, f["check-merged", gid])
+    g = show(root, gid)
+    assert r.status_code == 200 and "Cleared today" in r.text and g["status"] == "closed"
+    assert g["close_reason"] == "approved: merged PR https://github.com/example/demo/pull/1 (via dashboard)"
 
 
 def test_a_running_campaign_can_be_paused_before_it_is_approved(proj):
@@ -399,7 +404,7 @@ def test_hostile_text_is_recorded_and_shown_safely(proj, text):
     c = client(root)
     r = press(c, forms(c.get("/todo").text)["revise", ids["gate"]], text=text)
     assert r.status_code == 200 and "<script>alert" not in r.text
-    assert show(root, ids["gate"])["close_reason"] == "revise: " + text.replace("\r\n", "\n")
+    assert show(root, ids["gate"])["close_reason"] == "revise: " + text.replace("\r\n", "\n") + " (via dashboard)"
 
 
 def test_bad_text_fields_change_nothing(proj):
@@ -595,3 +600,118 @@ def test_forged_requests_change_nothing_and_get_an_answer(proj):
     after = files(root)
     assert {k for k in after if after[k] != before.get(k)} == {str(root / ".heliograph" / "dashboard-actions.jsonl")}
     assert launched == []
+
+
+# -- QA round 4 -------------------------------------------------------------
+def bot_for(root, tmp_path, runs):
+    class Keeper(Recorder):
+        def __init__(self):
+            super().__init__()
+            self.sent, self.acks = [], []
+
+        def send(self, text, actions=None, ref=None, force_reply=False):
+            self.sent.append((text, actions or []))
+            return super().send(text)
+
+        def ack(self, reply, text=""):
+            self.acks.append(text)
+
+    return Bridge(Keeper(), default_br(root), "owner", tmp_path / "state.json", campaigns_dir=root / "campaigns",
+                  meta=root, initiatives=["*"], gh=lambda args, cwd=None: None, run=lambda a: runs.append(a) or "",
+                  launch=lambda cid: None)
+
+
+@pytest.mark.parametrize("web,old", [("accept-defaults", "K"), ("answer", "K"), ("answer", "W"), ("retry", "D")])
+def test_a_stopped_item_settled_on_the_web_is_refused_by_the_old_telegram_button(proj, tmp_path, monkeypatch, web, old):
+    from channels.base import Reply
+    from dashboard import actions as dact
+    root, ids, _ = proj
+    dispatched, runs = [], []
+    monkeypatch.setattr(dact.Actions, "_dispatch", lambda self, argv: dispatched.append(argv) or "")
+    bot = bot_for(root, tmp_path, runs)
+    ref, issue = ((ids["stuck"], ids["stuck"]) if web == "retry" else (ids["asking"], ids["question"]))
+    payload = f"g:{ref}:{old}:{opcamp.item_hash(root / 'campaigns', ref, old)}"
+    c = client(root)
+    assert press(c, forms(c.get('/campaigns/c-demo-2').text)[web, ref], **({"text": "blue"} if web == "answer" else {})).status_code == 200
+    before = [x["text"] for x in show(root, issue)["comments"]]
+    bot.handle(Reply("action", payload, ref="1"))
+    assert [x["text"] for x in show(root, issue)["comments"]] == before and not runs
+    assert not bot.state["prompts"] and "Nothing was recorded" in bot.ch.sent[-1][0]
+
+
+def test_a_telegram_answer_typed_after_the_web_answer_is_refused(proj, tmp_path, monkeypatch):
+    from channels.base import Reply
+    from dashboard import actions as dact
+    root, ids, _ = proj
+    runs = []
+    monkeypatch.setattr(dact.Actions, "_dispatch", lambda self, argv: "")
+    bot = bot_for(root, tmp_path, runs)
+    ref = ids["asking"]
+    bot.handle(Reply("action", f"g:{ref}:W:{opcamp.item_hash(root / 'campaigns', ref, 'W')}", ref="1"))
+    (prompt,) = bot.state["prompts"]
+    c = client(root)
+    press(c, forms(c.get("/campaigns/c-demo-2").text)["answer", ref], text="blue")
+    bot.handle(Reply("text", "green", ref=prompt))
+    assert [x["text"] for x in show(root, ids["question"])["comments"]] == ["blue"] and not runs
+
+
+def test_an_answer_the_campaign_would_ignore_is_refused(proj):
+    root, ids, _ = proj
+    c = client(root)
+    r = press(c, forms(c.get("/campaigns/c-demo-2").text)["answer", ids["asking"]], text="campaign colours: use blue")
+    assert "nothing recorded" in r.text and not show(root, ids["question"]).get("comments")
+
+
+def test_the_newest_comment_and_the_whole_plan_are_on_the_card(proj):
+    root, ids, _ = proj
+    br = default_br(root)
+    plan = "a long line of the plan\n" * 800 + "THE LAST LINE"
+    br("update", ids["gate"], "--description", "## What's being approved\n\nShip the thing.\n\n" + plan, json=False)
+    for text in ("early " * 800, "later " * 800, "STOP: do not approve"):
+        br("comments", "add", ids["gate"], "--actor", "owner", "--message", text, json=False)
+    page = client(root).get("/todo").text
+    assert "STOP: do not approve" in page and "THE LAST LINE" in page and "(cut;" not in page
+    assert "<p>Ship the thing.</p>" in page and "<p>## What" not in page
+
+
+def test_a_parked_card_reads_the_question_with_its_hash(proj):
+    from dashboard.app import create_app as app_  # noqa: F401 - same module the client uses
+    from dashboard.actions import Actions
+    from dashboard.cards import Builder
+    root, ids, _ = proj
+    set_record(root, ids["asking"], reason="QUESTION: round or square?")
+
+    class View:     # what a page holds: an issue list and dispatches, and a Todo item read earlier
+        class p:
+            br = default_br(root)
+        issues, runs, camps = {}, {}, {}
+
+        def row(self, i):
+            return i
+
+    old = {"ref": ids["asking"], "kind": "parked", "title": "t", "meaning": "old", "question": "blue or green?",
+           "steps": ["The agent asks:\nblue or green?"]}
+    card = Builder(View(), Actions(root, gh=Gh())).card(old)
+    assert card["buttons"] and "blue or green" not in str(card) and "round or square?" in str(card["blocks"])
+
+
+def test_check_merged_and_links_cover_every_pr(proj):
+    root, ids, _ = proj
+    gid = ids["build_gate"]
+    default_br(root)("update", gid, "--description", "PR https://github.com/example/demo/pull/1 and "
+                     "https://github.com/example/lib/pull/2", json=False)
+    c = client(root, Gh("MERGED"))
+    page = c.get("/todo").text
+    assert "Open PR #1 (example/demo)" in page and "Open PR #2 (example/lib)" in page
+    press(c, forms(page)["check-merged", gid])
+    assert show(root, gid)["close_reason"].startswith("approved: merged PR https://github.com/example/demo/pull/1, ")
+
+
+def test_the_bot_says_a_web_revision_came_from_the_dashboard(proj, tmp_path):
+    root, ids, _ = proj
+    bot = bot_for(root, tmp_path, [])
+    bot.push_gates()
+    c = client(root)
+    press(c, forms(c.get("/todo").text)["revise", ids["gate"]], text="add tests")
+    bot.push_gates()
+    assert bot.ch.edits[-1][1].endswith("closed via dashboard: sent back for revision")

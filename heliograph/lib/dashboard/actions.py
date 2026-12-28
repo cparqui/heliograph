@@ -28,6 +28,8 @@ log = logging.getLogger(__name__)
 AUDIT = Path(".heliograph") / "dashboard-actions.jsonl"
 # minor choice: a longer text is refused rather than cut (one command line argument holds about 128k bytes)
 MAX_TEXT = 10000
+# minor choice: added to close reasons after the text, so "approved..." / "revise: ..." still read the same
+VIA = " (via dashboard)"
 # minor choice: a second Start within this long of one is refused; the campaign's state has not moved yet
 START_GUARD_S = 60
 
@@ -44,7 +46,7 @@ GATE_VERBS = ("approve", "revise", "comment", "check-merged")
 CAMPAIGN_VERBS = ("campaign-approve", "start", "pause", "resume", "stop")
 PARK_VERBS = ("retry", "drop", "answer", "accept-defaults")
 # verbs that settle an item: they appear under "Cleared today"
-CLEARING = ("approve", "revise", "campaign-approve", "resume-worker", *PARK_VERBS)
+CLEARING = ("approve", "revise", "check-merged", "campaign-approve", "resume-worker", *PARK_VERBS)
 
 
 TITLE_PRS = re.compile(r"\bPRs?\b\s*((?:#\d+(?:\s*(?:,|and|&|\+|/)\s*)?)+)", re.I)
@@ -324,58 +326,49 @@ class Actions:
         root = self.root()
         would: list = []
         if verb == "revise":
-            # the close reason is the bot's `revise: <text>`; the audit log says it came from here
-            reason = f"revise: {text}"
-            res.next_step = "Sent back for revision. The campaign picks it up."
-            res.cleared = True
-            if outcome.open_blockers(br, g):     # a blocked gate cannot be closed: a revise: comment is read too
-                res.out = opgates.comment(br, gid, self.owner(), f"{reason} (via dashboard)")
-                res.next_step = "The revision is recorded as a comment; the blocked gate stays open."
-                res.cleared = False
-            else:
-                res.out = opgates.close(br, gid, reason)
+            res.out = opgates.revise(br, gid, h, text, owner=self.owner(), mark=VIA)
+            if res.out.message == STALE.message:
+                return
+            blocked = res.out.state == "blocked"
+            res.next_step = ("The revision is recorded as a comment; the blocked gate stays open." if blocked else
+                             "Sent back for revision. The campaign picks it up.")
+            res.cleared = not blocked
             self._wake(would, root, gid=gid)
             res.out = self._with(res.out, would)
             return
         it = self.gate_item(g, br)
-        # Check merged only asks GitHub and closes nothing (the bot's button also approves; this page has Approve)
-        if it.extra.get("blocked") and verb == "approve":
-            res.out = no(outcome.blocked_words(it.extra["blocked"]))
+        ex, prs, reason = it.extra, [], None
+        if ex.get("blocked") and verb == "approve":
+            res.out = no(outcome.blocked_words(ex["blocked"]))
             return
-        reason, ex = "approved: via dashboard", it.extra
         if guide.gate_kind(g) == "build":
             prs = gate_prs(it, g, self.pr_hint(gid))
             if not prs:
                 res.out = no("not approved: no PR, or not every PR, is recorded on this gate, so the merge cannot be checked")
                 return
-            for repo, n in prs:
-                merged = opgates.check_merged(self._gh_out, n, repo)
-                if not merged.ok:
-                    info = guide.pr_info(self.gh, repo, n) or {}
-                    res.out = no(("not approved: " if verb == "approve" else "") + str(opgates.merge_refusal(n, repo, info.get("state"), info.get("mergeable"))
-                                                        or merged.message))
+            if verb == "check-merged":     # as the bot's button: merged PRs close the gate
+                refusal, _ = opgates.unmerged(self.gh, prs)
+                if refusal:
+                    res.out = no(refusal.message)
                     return
-            if verb == "check-merged":
-                said = ", ".join(f"PR #{n} is merged" for _, n in prs)
-                res.out = Outcome(True, f"dry run, nothing changed; {said}" if dry_run() else f"{said}; nothing was closed")
-                res.next_step = ("The gate is still blocked." if it.extra.get("blocked") else
-                                 "Press Approve to close the gate.")
-                return
-            if opgates.is_stale(opgates.current(br, gid), h):     # changed while we asked GitHub
-                res.out = STALE
-                return
+                if ex.get("blocked"):
+                    said = ", ".join(f"PR #{n} is merged" for _, n in prs)
+                    res.out = Outcome(True, f"{'dry run, nothing changed; ' if dry_run() else ''}{said}; nothing was closed")
+                    res.next_step = "The gate is still blocked."
+                    return
+                reason = "approved: merged PR " + ", ".join(f"https://github.com/{repo}/pull/{n}" for repo, n in prs) + VIA
         elif verb == "check-merged":
             res.out = no("this gate has no pull request to check")
             return
-        res.out = opgates.close(br, gid, reason)
+        out = opgates.approve(br, gid, h, "dashboard", self.gh, prs=prs, reason=reason)
+        if not out.ok:
+            res.out = out if out.message == STALE.message else no(f"not approved: {out.message}")
+            return
         self._wake(would, root, gid=gid)
-        res.out = self._with(res.out, would)
+        res.out = self._with(out, would)
         res.next_step = (f"Approved. Next: git -C {ex['local_repo']} pull --ff-only" if ex.get("pr") else
                          "Approved. The campaign carries on.")
         res.cleared = True
-
-    def _gh_out(self, args: list) -> str:
-        return self.gh(args) or ""
 
     def _campaign(self, res: Result, h: str) -> None:
         root, cid, verb = self.root(), res.ref, res.verb
@@ -425,15 +418,14 @@ class Actions:
             return
         if verb == "accept-defaults":
             text = ACCEPT_DEFAULTS
-        posted = opgates.comment(br, task, self.owner(), text)
-        self._wake(would, root, ref=ref)
-        try:
-            again = opparks.redispatch(self._dispatch, task)
-            would += again.would
-            res.next_step = "Answer posted and the worker started again. The campaign resumes this item."
-        except Exception as e:  # noqa: BLE001 - the answer is recorded
-            res.next_step = f"Answer posted, but starting the worker again failed: {str(e)[:200]}. The campaign still resumes this item."
-        res.out = self._with(posted, would)
+        if text.startswith("campaign "):     # the runner takes these for its own notes and never reads them
+            res.out, res.cleared = no("nothing recorded: the campaign ignores an answer beginning 'campaign '; "
+                                      "word it differently"), False
+            return
+        out = opparks.answer(br, self._dispatch, task, self.owner(), text, lambda: self._wake(would, root, ref=ref))
+        res.next_step = (f"Answer posted, but starting the worker again failed: {out.state}. The campaign still resumes this item."
+                         if out.state else "Answer posted and the worker started again. The campaign resumes this item.")
+        res.out = self._with(out, would)
 
     def _dispatch(self, argv: list) -> str:
         """Run dispatch.sh (`argv` starts with bash)."""

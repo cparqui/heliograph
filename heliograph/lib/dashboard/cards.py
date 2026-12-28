@@ -19,7 +19,7 @@ from .model import clean
 
 log = logging.getLogger(__name__)
 # minor choices: how much of a document or comment a card holds, and how many comments
-DOC_LIMIT = 6000
+DOC_LIMIT = 500_000     # the whole document is shown; this only guards against a runaway file
 COMMENTS = 3
 _titles: dict[str, tuple[float, str]] = {}
 
@@ -52,8 +52,10 @@ class Builder:
         ref = str(t["ref"])
         c = {"ref": ref, "kind": t["kind"], "badge": t["kind"], "head": f"{ref} [{t['kind']}] {t['title']} "
              f"(unblocks {t.get('unblocks') or 0})", "desc": "", "lines": [], "blocks": [], "buttons": [],
-             "pr": None, "steps": [str(s) for s in t.get("steps") or []]}
-        c["desc"] = str(self.v.issues.get(ref, {}).get("description") or "").strip().split("\n")[0]
+             "prs": [], "steps": [str(s) for s in t.get("steps") or []]}
+        lines = str(self.v.issues.get(ref, {}).get("description") or "").split("\n")
+        # the first line that says something: a markdown heading does not
+        c["desc"] = next((x.strip() for x in lines if x.strip() and not x.lstrip().startswith("#")), "")
         fill = {"gate": self._gate, "draft": self._campaign, "control": self._campaign, "running": self._campaign,
                 "parked": self._park, "waiting": self._worker}.get(t["kind"])
         try:
@@ -79,7 +81,7 @@ class Builder:
     def _comments(self, c: dict, issue: dict) -> None:
         said = [f"{x.get('author')}: {x.get('text')}" for x in issue.get("comments") or [] if isinstance(x, dict)]
         if said:
-            c["blocks"].append(("Recent comments", cut("\n\n".join(said[-COMMENTS:]), 3000)))
+            c["blocks"].append(("Recent comments, newest first", cut("\n\n".join(reversed(said[-COMMENTS:])))))
 
     def _title(self, repo: str, n: str) -> str:
         key = f"{repo}#{n}"
@@ -131,8 +133,9 @@ class Builder:
                 c["lines"].append(f"PR #{n}{': ' + title if title else ''} — state {info.get('state') or 'unknown (gh unavailable)'}, "
                                   f"mergeable {str(info.get('mergeable') or 'unknown').lower()}")
             merged = bool(prs) and all(s == "MERGED" for s in states)
-            if ex.get("pr"):
-                c["pr"] = (ex["pr_url"], f"Open PR #{ex['pr']}")
+            links = prs or opgates.covered_prs(g) or ([(ex["pr_repo"], ex["pr"])] if ex.get("pr") else [])
+            c["prs"] = [(f"https://github.com/{repo}/pull/{n}", f"Open PR #{n}" + (f" ({repo})" if len(links) > 1 else ""))
+                        for repo, n in links]
             if not prs:
                 c["lines"].append("The merge cannot be checked: link every PR on this gate (see Do it by hand).")
             else:
@@ -161,26 +164,36 @@ class Builder:
     def _park(self, c: dict, t: dict) -> None:
         root, ref = self.a.root(), c["ref"]
         c["badge"] = "parked item"
+        # hashes first, then the text from the record as it is now (the Todo item may be older than it): a change in
+        # between is refused on press
+        buttons = park_buttons(root, ref)
         found = opparks.stopped(root, ref)
         if not found:
             return
-        epic, task, _ = found
+        epic, task, kind = found
         rec = (guide.resolve_ref(root, ref) or ("", {}))[1]
+        reason = str(rec.get("reason") or rec.get("summary") or "").strip()
+        question = ((guide.question_of(rec) or reason or "The agent asked a question (no text recorded).")
+                    if kind == "question" else None)
+        meaning = ("a bug in the campaign code; retrying will not help until it is fixed" if kind == "crash" else
+                   guide.park_fix(rec.get("reason"), epic, self.a.owner(), False, rec.get("kind"))[0])
+        c["steps"] = [f"The agent asks:\n{question}" if s.startswith("The agent asks:") and question else
+                      f"Why: {meaning if kind == 'crash' else reason[:200]}" if s.startswith("Why:") else s
+                      for s in c["steps"]]
         c["lines"] += self._belonging(epic)
-        if t.get("meaning"):
-            c["lines"].append(f"Why it stopped: {t['meaning']}")
+        c["lines"].append(f"Why it stopped: {meaning}")
         runs = sorted(k for k, x in self.v.runs.items() if x.get("task_id") == task and task)
         c["lines"].append(describe.failure_text(rec.get("reason") or rec.get("summary"),
                                                 self.v.runs[runs[-1]].get("log") if runs else None))
-        if t.get("question"):
-            c["blocks"].append(("The agent asks", cut(t["question"])))
+        if question:
+            c["blocks"].append(("The agent asks", cut(question)))
         if task or epic:
             self._comments(c, opgates.current(self.br, task or epic) or {})
         did = self.a.acted(self.br, ref)
         if did:
             c["lines"].append(f"Already done: {did}. The campaign has not picked it up yet.")
         else:
-            c["buttons"] += park_buttons(root, ref)
+            c["buttons"] += buttons
 
     def _worker(self, c: dict, t: dict) -> None:
         c["badge"] = "waiting worker"
