@@ -39,7 +39,7 @@ from markupsafe import Markup, escape
 from campaign import guide
 from ops import dry_run
 
-from .actions import CLEARING, LABELS, TEXT_LABELS, Actions, Result
+from .actions import CLEARING, LABELS, MAX_TEXT, TEXT_LABELS, Actions, Result
 from .cards import Builder, campaign_buttons, park_buttons
 from .model import Project, clean, close_mirrors
 from .settings import Settings
@@ -185,8 +185,9 @@ class Snap(NamedTuple):
     at: float
 
 
-# minor choice: far more than any form of ours; a larger body is refused unread
-MAX_BODY = 64 * 1024
+# minor choice: room for MAX_TEXT characters at their largest once form-encoded (4 bytes of UTF-8, 3 characters
+# each), with as much again, so a too long text normally gets the page that says so; a larger body is refused unread
+MAX_BODY = 2 * 12 * MAX_TEXT
 CSP = "default-src 'self'; img-src data:; form-action 'self'; frame-ancestors 'none'"
 
 
@@ -301,7 +302,7 @@ def create_app(meta, gh=None) -> FastAPI:
 
         def todo_cards(self, items: list, built: dict, back: str) -> list:
             """(section, card) of every item not already settled from this page."""
-            settled = {(e.get("ref"), e.get("hash")) for e in actions.history() if e.get("ok") and e.get("cleared")}
+            settled = {(e.get("object"), e.get("hash")) for e in actions.history() if e.get("ok") and e.get("cleared")}
             builder, out = Builder(self, actions), []
             for t in items:
                 c = built.get((t["kind"], str(t["ref"]))) or builder.card(t)
@@ -414,7 +415,7 @@ def create_app(meta, gh=None) -> FastAPI:
         async for chunk in request.stream():
             body += chunk
             if len(body) > MAX_BODY:
-                return refuse(413, "too large")
+                return refuse(413, f"nothing was done: far too large (a text may have {MAX_TEXT} characters)")
         try:
             form = {k: v[0] for k, v in parse_qs(body.decode("utf-8", "replace"), max_num_fields=20).items()}
         except ValueError:
@@ -453,7 +454,13 @@ def create_app(meta, gh=None) -> FastAPI:
         cards = v.todo_cards(items, built, "todo")
         sections = [(name, [m for key_, m in cards if key_ == key]) for key, name in
                     (("needs", "Needs you now"), ("stopped", "Stopped"), ("earlier", "Earlier"))]
-        cleared = [f"{e.get('time', '')[11:16]} {LABELS.get(e.get('verb'), e.get('verb'))} {e.get('ref')}: {e.get('outcome')}"
+        def titled(ref) -> str:
+            """The id with its issue's title (a waiting worker: its task's)."""
+            ref = str(ref)
+            title = v.issues.get(ref, v.issues.get(str(v.runs.get(ref, {}).get("task_id")), {})).get("title")
+            return f"{ref} {clean(title)}" if title else ref
+
+        cleared = [f"{e.get('time', '')[11:16]} {LABELS.get(e.get('verb'), e.get('verb'))} {titled(e.get('object'))}: {e.get('outcome')}"
                    for e in actions.history() if e.get("ok") and e.get("cleared") and e.get("verb") in CLEARING]
         if cleared:
             sections.append(("Cleared today", cleared))

@@ -25,7 +25,8 @@ Allowed Host names are `127.0.0.1`, `localhost`, `[::1]`, the bind address and t
 Todo cards, campaign pages and issue pages have the Telegram bot's verbs, plus Resume for a worker that is out of
 budget. They go through `lib/ops/` as the bot's do. A press on something that changed since the page was made is
 refused. Every POST carries a CSRF token and GET never acts. With `--dry-run` each verb says what it would run and
-changes nothing. Actions are appended to `.heliograph/dashboard-actions.jsonl`, which feeds "Cleared today".
+changes nothing. Check merged only asks GitHub: unlike the bot's button it closes nothing, so
+press Approve. Actions are appended to `.heliograph/dashboard-actions.jsonl`, which feeds "Cleared today".
 Nothing here merges, pushes, deletes branches or drafts campaigns; the only dispatch is the one that follows an
 answered question.
 
