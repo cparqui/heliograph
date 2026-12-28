@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import estimate, store
+from .config import initiatives
 from .decisions import DecisionLog, iso
 from .epic import Candidate, candidate
 from .ranking import rank
@@ -71,18 +72,21 @@ def assess(full: dict, cfg: dict) -> tuple[Candidate | None, str | None]:
 
 def ready_candidates(br: Callable[..., Any], cfg: dict, exclude: set[str],
                      why: dict[str, str] | None = None) -> list[Candidate]:
-    """Open epics of the initiative that may be seeds. Unlike `br ready`, an epic whose blockers are still open IS a
+    """Open epics of the initiative(s) that may be seeds. Unlike `br ready`, an epic whose blockers are still open IS a
     candidate (its blockers are pulled with it), and so is one with open children. `why` collects the reason
     each other epic was left out."""
-    if not cfg.get("initiative"):
-        raise SystemExit("campaign: set `initiative: <slug>` in .heliograph/campaign.yaml "
+    slugs = initiatives(cfg)
+    if not slugs:
+        raise SystemExit("campaign: set `initiative: <slug>` (or a list of slugs) in .heliograph/campaign.yaml "
                          "(pulling from every initiative is refused for unattended runs)")
     why = why if why is not None else {}
-    args = ["list", "--type", "epic", "--status", "open", "--limit", "0",
-            "--label", f"initiative:{cfg['initiative']}"]
+    args = ["list", "--type", "epic", "--status", "open", "--limit", "0", "--label"]
+    found: dict[str, dict] = {}  # one query per initiative: repeated --label would mean "all of them"
+    for slug in slugs:
+        for issue in _issues(br(*args, f"initiative:{slug}")):
+            found.setdefault(issue.get("id"), issue)
     cands = []
-    for issue in _issues(br(*args)):
-        eid = issue.get("id")
+    for eid, issue in found.items():
         if eid in exclude:
             why[eid] = "already in an unfinished campaign, or done/parked/failed in an earlier one"
             continue
@@ -224,7 +228,8 @@ def pull(root: Path, cfg: dict, br: Callable[..., Any], now: float, save: bool =
     if not cands:
         return None
     history, alternate = store.history(root), cfg["ranking"].get("alternate_tracks", True)
-    ranked = rank(cands, history, alternate)
+    by_priority = len(initiatives(cfg)) > 1
+    ranked = rank(cands, history, alternate, by_priority)
     carried, past = store.carried_epics(root), estimate.records(root)
     size = cfg["campaign"]
     g = _Graph(br, cfg, exclude)
@@ -235,7 +240,7 @@ def pull(root: Path, cfg: dict, br: Callable[..., Any], now: float, save: bool =
     remaining, picked = list(cands), []
     while remaining:
         # re-ranked after each pick, counting what the draft already holds, so that tracks mix; carry-overs go first
-        r = min(rank(remaining, history + picked, alternate), key=lambda x: x.cand.id not in carried)
+        r = min(rank(remaining, history + picked, alternate, by_priority), key=lambda x: x.cand.id not in carried)
         c, idx = r.cand, len(cands) - len(remaining)
         remaining.remove(c)
         if c.id in carried:
@@ -272,7 +277,7 @@ def pull(root: Path, cfg: dict, br: Callable[..., Any], now: float, save: bool =
         store.save_state(cdir, {"status": "draft", "items": {}, "drafted": iso(now)})
         DecisionLog(cdir, now=lambda: now).decision(
             "pull", f"drafted {cid} with {len(items)} node(s) for {len(seeds)} seed(s), about {hours:g} h of {size['target_hours']:g}",
-            "Ranked epics by phase, track balance, unblock count and work; each seed was pulled with its whole open "
+            ("Ranked epics by beads priority, then " if by_priority else "Ranked epics by ") + "phase, track balance, unblock count and work; each seed was pulled with its whole open "
             "dependency closure and the plan/charter stages of every member.",
             candidates=[{"epic": r.cand.id, "kind": r.cand.kind, "key": list(r.key), "why": r.reasons}
                         for r in ranked],

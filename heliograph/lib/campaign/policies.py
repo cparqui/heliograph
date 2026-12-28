@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import store
+from .config import initiatives
 from .decisions import DecisionLog, iso
 
 
@@ -61,7 +62,7 @@ def _ensure_gate(env: Env) -> dict:
         return _one(env.br("show", st["gate_id"]))
     camp = store.load_campaign(env.cdir)
     lines = "\n".join(f"- {i['epic']} ({i.get('roadmap') or i.get('kind')}): {i['title']}" for i in camp["items"])
-    labels = ["gate:campaign-next"] + ([f"initiative:{env.cfg['initiative']}"] if env.cfg.get("initiative") else [])
+    labels = ["gate:campaign-next"] + [f"initiative:{s}" for s in initiatives(env.cfg)]
     g = _one(env.br("create", f"Approve campaign {camp['id']}", "--type", "gate", "--priority", "1",
                     "--assignee", env.cfg["continuation"]["gate_assignee"], "--labels", ",".join(labels),
                     "--description", f"## What's being approved\n\nCampaign {camp['id']} "
