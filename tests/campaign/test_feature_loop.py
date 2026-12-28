@@ -3,6 +3,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from campaign import qa
 from campaign.handlers import build, feature_loop
@@ -272,3 +273,31 @@ def test_serious_findings_cannot_be_deferred(loop, monkeypatch):
     run(loop)
     assert len(loop.built) == 3 and not state(loop)["deferred"]
     assert "only minor findings can be deferred" in final_gates(loop)[0]["description"]
+
+
+def test_merge_gate_shows_each_design_item(loop, monkeypatch):
+    run_once = qa.Round.run
+
+    def reviewed(self):
+        r = run_once(self)
+        status = "met" if r["passed"] else "missing"
+        return {**r, "review": {"items": [{"n": 1, "item": "x", "cases": ["A1"], "status": status, "reason": ""}]}}
+
+    monkeypatch.setattr(qa.Round, "run", reviewed)
+    loop.rounds = [BAD, GOOD]
+    run(loop)
+    (g,) = final_gates(loop)
+    text = g["description"]
+    assert "| 1 | Uploading a CSV produces one record per row. | A1 | met |" in text
+    assert "| not in this build |" in text
+
+
+def test_charter_gate_shows_coverage_and_is_required(w):
+    good = (w.dir / "charter.yaml").read_text()
+    doc = yaml.safe_load(good)
+    del doc["coverage"]
+    (w.dir / "charter.yaml").write_text(yaml.safe_dump(doc))
+    assert "no coverage table" in run(w).reason and not gates(w)
+    (w.dir / "charter.yaml").write_text(good)
+    run(w)
+    assert "| 2 | Uploading spreadsheets other than CSV. | not in this build |" in gates(w)[0]["description"]

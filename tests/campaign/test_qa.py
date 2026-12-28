@@ -230,3 +230,83 @@ def test_minor_rounds_is_an_optional_stop_key(meta):
     f.write_text(CHARTER.replace("quiet_rounds: 1", "quiet_rounds: 1, minor_rounds: 0"))
     with pytest.raises(fc.CharterError, match="minor_rounds"):
         fc.validate(meta / "features/f1", meta)
+
+
+COVERAGE = """coverage:
+  - {item: "a | b", case: A1}
+  - {item: second, case: [A1]}
+  - {item: later, case: not in this build}
+"""
+
+
+def recharter(meta, text):
+    feature = meta / "features/f1"
+    (feature / "charter.yaml").write_text(text)
+    (feature / "state.json").write_text(json.dumps({"charter": {"hashes": fc.hashes(feature, meta)}}))
+
+
+def reviewer(marks, usability=()):
+    def play(prompt, round_dir):
+        if round_dir.name == "review":
+            assert "second" in prompt and "later" not in prompt
+            (round_dir / "review.json").write_text(json.dumps({"items": marks}))
+            return 0.2
+        shot = round_dir / "results/explore/app-real/shot.png"
+        shot.parent.mkdir(parents=True, exist_ok=True)
+        shot.write_text("png")
+        (round_dir / "findings.json").write_text(json.dumps({"findings": [], "usability": list(usability)}))
+        return 0.1
+    return play
+
+
+def test_design_review_and_usability_become_findings(meta):
+    recharter(meta, CHARTER.replace("{sandbox: [real, fake]}", "{sandbox: [real, fake], real: real}") + COVERAGE)
+    ux = {"repo": "app", "profile": "real", "severity": "blocker", "observed": "cannot find export",
+          "screenshot": "results/explore/app-real/shot.png"}
+    r = run(meta, reviewer([{"n": 1, "status": "met"}, {"n": 2, "status": "partial", "reason": "no header"}],
+                           [{**ux, "id": "nav"}, {**ux, "id": "fake-data", "profile": "fake"},
+                            {**ux, "id": "no-shot", "screenshot": "../../charter.yaml"}]))
+    assert [(f["id"], f["severity"]) for f in r["open"]] == [("ux-nav", "major"), ("design-2", "major")]
+    assert not r["passed"] and len(r["rejected"]) == 2 and Fake.live == 0
+    assert "partial: second (no header)" in (meta / "features/f1/rounds/01/report.md").read_text()
+
+    r = run(meta, reviewer([{"n": 1, "status": "met"}, {"n": 2, "status": "met"}]))
+    assert r["passed"] and not r["open"]
+    with pytest.raises(qa.RoundError, match="every item"):
+        run(meta, reviewer([{"n": 1, "status": "met"}]))
+
+
+def test_no_design_review_while_a_case_fails(meta):
+    recharter(meta, CHARTER + COVERAGE)
+    (meta / "features/f1/protected/a1.sh").write_text("bug\n")
+    recharter(meta, CHARTER + COVERAGE)
+
+    def only_explore(prompt, round_dir):
+        assert round_dir.name != "review"
+        return 0
+
+    assert run(meta, only_explore)["review"] is None
+
+
+@pytest.mark.parametrize("real,ok", [("real", False), ("fake", True)])
+def test_speed_limit_holds_on_the_real_profile_only(meta, real, ok):
+    # the case runs in `real` and takes 3; with `fake` as the real profile there is no case to measure it
+    text = CHARTER.replace("{sandbox: [real, fake]}", f"{{sandbox: [real, fake], real: {real}}}")
+    text = text.replace('max: {"10": 5}', 'max: {"10": 2}, measured_on: real')
+    (meta / "features/f1/charter.yaml").write_text(text)
+    if ok:
+        with pytest.raises(fc.CharterError, match="measured_on: real"):
+            fc.validate(meta / "features/f1", meta)
+    else:
+        recharter(meta, text)
+        assert run(meta, lambda p, d: 0)["metrics"][0]["ok"] is ok
+
+
+@pytest.mark.parametrize("extra,why", [("coverage: [{item: x, case: A9}]", "acceptance ids"),
+                                       ("coverage: []", "non-empty"),
+                                       ("coverage: [{item: x}]", "text item and a case"),
+                                       ("design: [../x.md]", "design")])
+def test_bad_coverage_is_refused(meta, extra, why):
+    (meta / "features/f1/charter.yaml").write_text(CHARTER + extra + "\n")
+    with pytest.raises(fc.CharterError, match=why):
+        fc.validate(meta / "features/f1", meta)

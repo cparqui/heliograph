@@ -13,7 +13,7 @@ Two human gates, nothing in between:
 
 | Gate | When | What the owner approves |
 |---|---|---|
-| `gate:charter` | before any building | goal, acceptance cases, limits, sandbox profiles, stop rules, budget |
+| `gate:charter` | before any building | goal, design coverage, acceptance cases, limits, sandbox profiles, stop rules, budget |
 | `gate:build-to-deploy` | after QA passes | merging the feature branch into `main` |
 
 ```
@@ -63,7 +63,11 @@ goal: >
   What the feature is and what it must do, in the owner's terms.
 repos:
   service-a: {sandbox: default}
-  web: {sandbox: [real-data, fake-data]}  # one profile, or several
+  web: {sandbox: [real-data, fake-data], real: real-data}  # one profile, or several; `real` has real data
+design: [designs/import/import.md]   # optional: documents for the design reviewer
+coverage:                  # every in-scope design item
+  - {item: "Upload a CSV", case: A1}              # one id or a list
+  - {item: "Upload a spreadsheet", case: not in this build}
 acceptance:                # each must pass; some may live only in protected/
   - id: A1
     repo: service-a          # required when there is more than one repo
@@ -74,6 +78,7 @@ metrics:
     by: [rows]             # measured per input class
     values: [10, 1000, 100000]
     max: {"100000": 60}    # optional; without a limit the metric is only reported
+    measured_on: real      # optional: the limit holds for the real-data profile
 off_limits: []             # paths, APIs, behaviours that must not change
 decisions: []              # choices already made, so agents do not ask again
 stop:
@@ -86,6 +91,14 @@ explore:
   patience: 15             # end exploration after this many probes in a row with nothing new
 usage: {}                  # same keys as experiment goals.yaml
 ```
+
+### Coverage
+
+A loop meets exactly what its charter tests, so the charter lists what the design asks for. Every in-scope design item
+maps to acceptance ids or is marked `not in this build`. `gate:charter` shows the table; the owner checks that nothing
+is missing from it, which the handler cannot. A new charter without a table is refused. One approved before the table
+existed keeps running, without a design review. The engineer is given the items in scope. The `design` documents are
+not hashed: the approved contract is the table.
 
 A case names its `profile` when its repo has more than one. Every profile is covered by the sandbox config hash.
 
@@ -118,10 +131,18 @@ Each round:
 3. **Explore.** The QA agent tries to break the system: empty, malformed and very large inputs, repeated and
    concurrent use, restarts, failing dependencies, upgrade from existing data. It runs at most `max_probes` probes,
    and stops early after `patience` probes in a row find nothing new.
-4. **Confirm.** The handler reruns each reported reproduction. It counts only if it fails on the current commits.
+   **Usability.** Where there is a UI, the QA agent also judges screenshots, navigation and readability, on the
+   `real` profile of each repo that declares one. These are judgements, so they need a screenshot from the round
+   instead of a reproduction. A `major` one blocks success, a `minor` one gets the minor fix rounds; neither is
+   carried over, so it is closed by the next round not reporting it.
+4. **Design review.** Only in a round where every acceptance case passes, and before exploring: a separate agent, on
+   its own fresh sandboxes, marks every in-scope item `met`, `partial` or `missing`. Each `partial` or `missing` item
+   becomes a `major` finding (`design-<n>`) for the fix rounds. An unmarked item means the round could not run. The
+   first review restarts the plateau count, since it can add findings the cases never showed.
+5. **Confirm.** The handler reruns each reported reproduction. It counts only if it fails on the current commits.
    Intermittent failures are reported as such with their failure rate.
-5. **Score** into `metrics.json` and a short report, then apply the stop rules.
-6. **Tear down** the sandbox. This also happens when a round fails or is interrupted.
+6. **Score** into `metrics.json` and a short report, then apply the stop rules.
+7. **Tear down** the sandbox. This also happens when a round fails or is interrupted.
 
 A finding holds: id, severity, reproduction command, expected and observed behaviour, and the charter line or evident
 defect (crash, data loss, hang) that makes it wrong. Something that is merely debatable is a note for the owner, not a
@@ -222,8 +243,8 @@ After success, one integrator task:
 
 1. merges current `main` into the feature branch;
 2. if that changed anything, redeploys and reruns all cases;
-3. opens one PR to `main` per repo and files a single `gate:build-to-deploy` for the feature, with the PRs and their
-   merge order, the QA report, metrics, open and deferred minor findings, the agents' recorded choices, any change to sandbox
+3. opens one PR to `main` per repo and files a single `gate:build-to-deploy` for the feature, with the coverage table and
+   each item's status, the PRs and their merge order, the QA report, metrics, open and deferred minor findings, the agents' recorded choices, any change to sandbox
    config, and the command to start the sandbox.
 
 Closing the gate `approved:` merges the PRs in the stated order through the existing devops path. The merges are not
