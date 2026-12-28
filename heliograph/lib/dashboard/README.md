@@ -28,7 +28,9 @@ refused. Every POST carries a CSRF token and GET never acts. With `--dry-run` ea
 changes nothing. Check merged only asks GitHub: unlike the bot's button it closes nothing, so
 press Approve. Actions are appended to `.heliograph/dashboard-actions.jsonl`, which feeds "Cleared today".
 Nothing here merges, pushes, deletes branches or drafts campaigns; the only dispatch is the one that follows an
-answered question.
+answered question. A stopped item already answered, retried or dropped (here, in Telegram or by hand) is not offered
+again until the campaign moves it on. When the log cannot be written, nothing is done. The login token is hidden in
+the server's access log.
 
 Pages: `/todo`, `/campaigns`, `/epics`, `/issues`, `/search?q=`, `/i/<id>` (also `/beads/<id>`),
 `/campaigns/<id>`, `/agents/<name>`, `/dispatches/<id>`. JSON: `/api/todo`, `/api/snapshot`, `/i/<id>.json`.

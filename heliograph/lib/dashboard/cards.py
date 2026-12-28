@@ -172,7 +172,11 @@ class Builder:
             c["blocks"].append(("The agent asks", cut(t["question"])))
         if task or epic:
             self._comments(c, opgates.current(self.br, task or epic) or {})
-        c["buttons"] += park_buttons(root, ref)
+        did = self.a.acted(self.br, ref)
+        if did:
+            c["lines"].append(f"Already done: {did}. The campaign has not picked it up yet.")
+        else:
+            c["buttons"] += park_buttons(root, ref)
 
     def _worker(self, c: dict, t: dict) -> None:
         c["badge"] = "waiting worker"
