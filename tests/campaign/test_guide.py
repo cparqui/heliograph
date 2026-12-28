@@ -38,7 +38,7 @@ def test_build_gate_open_pr_golden(tmp_path):
         "Read what it delivers: Merge PR https://github.com/acme/heliograph/pull/6 for E1 (tests: 12 passed).",
         "Review the change: `gh pr view 6 -R acme/heliograph --web` (browser) or `gh pr diff 6 -R acme/heliograph` (terminal). "
         "Check the tests status in the description above.",
-        "Merge it yourself on GitHub (the agent never merges): `gh pr merge 6 -R acme/heliograph --merge` or press Merge on the PR page.",
+        "Merge it yourself on GitHub (the agent never merges; merging approves this gate): `gh pr merge 6 -R acme/heliograph --merge` or press Merge on the PR page.",
         "Update your checkout: `git -C heliograph pull --ff-only`",
         'Approve: `br close pl-g.1 --reason "approved: <note>" --actor tai`',
         'To request changes instead: `br comments add pl-g.1 --message "revise: <what to change>" --actor tai`. '

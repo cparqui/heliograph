@@ -237,7 +237,16 @@ class Bridge:
         self.state["blocked"] = sorted(blocked | ({g["id"]} if it.extra.get("blocked") else set()))
         self.state["refs"][ref] = g["id"]
 
+    def approve_merged(self) -> None:
+        """Approve merge gates whose PRs the owner has merged, tell them, and restart a runner waiting on one."""
+        for g, reason in guide.approve_merged_gates(self.br, self.gh, list(self.initiatives)):
+            title = guide.gate_title(g, guide._epic_of(g), guide.Beads(self.br))
+            self.state["gates"].pop(g["id"], None)
+            self._wake(g["id"])
+            self.ch.send(f"Approved: {title}. {reason.replace('approved: merged', 'Merged', 1)}")
+
     def push_gates(self, force: bool = False) -> int:
+        self.approve_merged()
         gates = self.open_gates()
         sent = 0
         for g in gates:
@@ -360,6 +369,11 @@ class Bridge:
                 self.ch.edit(r.ref, text, acts)
                 return
         if verb == "c":
+            self.approve_merged()
+            if (self._get(gid, scoped=False) or {}).get("status") == "closed":
+                self.ch.ack(r, "approved")
+                self.ch.edit(r.ref, f"Approved: {it.title}. Next: git -C {ex['local_repo']} pull --ff-only")
+                return
             self.ch.ack(r, "merged")
             text, acts = self._gate_ui(g, it, h, merged_now=True)
             self.ch.edit(r.ref, text + f"\n\nPR #{ex['pr']} is merged. Next: git -C {ex['local_repo']} pull --ff-only, then press Approve.", acts)
@@ -614,6 +628,7 @@ class Bridge:
 
     def todo(self) -> int:
         """One message listing what needs you and what stopped; each item is sent only when its button is pressed."""
+        self.approve_merged()
         t = self._todo_data()
         text, acts = self._menu(t)
         self.ch.send(text, acts or None)

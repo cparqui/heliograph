@@ -7,6 +7,8 @@ still moving).
 
 ## [Unreleased]
 
+- campaign: merging a build or feature gate's PR now approves the gate (`approved: merged PR <url>`), once all of its
+  PRs are merged. The driver, `run-epic`, `tick`, `todo` and the Telegram bot check it.
 - campaign: `initiative:` also takes a list; `pull` then ranks the epics of all of them in one queue, beads
   priority first, with one size cap in hours. A single slug works as before.
 - dashboard: a local read-only web view of campaigns, epics, issues and what is waiting on the owner

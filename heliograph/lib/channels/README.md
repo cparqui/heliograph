@@ -98,6 +98,8 @@ is re-checked on press via `gh pr view N --json state`; if `gh` is unavailable i
 `Approve campaign` then `Start campaign` (detached `campaign run`, log in `<campaign>/run.log`), running `Status`/`Pause`,
 paused `Resume`, parked `Retry next campaign`. After a press the message is edited to show the outcome and next step.
 Buttons never merge, push or delete, and no message contains the bot token.
+Each refresh (the gate scan, `/todo`, `Check merged`) also approves a `gate:build-to-deploy` gate whose PRs are all
+merged and says so; see "Merging approves" in `lib/campaign/USAGE.md`.
 
 ## View: read the deliverable before approving
 
