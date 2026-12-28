@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 
-from test_feature_mode import ROOT, dispatch, git
+from test_feature_mode import ROOT, dispatch, git, needs_jq
 
 SCRIPT = str(ROOT / "heliograph/skills/dispatch/dispatch.sh")
 
@@ -16,6 +16,7 @@ def rerun(tmp_path, meta, *args):
     return subprocess.run(["bash", SCRIPT, *args, "E1.1"], env=env, cwd=meta, capture_output=True, text=True)
 
 
+@needs_jq
 @pytest.mark.parametrize("action", ["revise", "resume"])
 def test_dispatch_reuses_worktree_among_many(tmp_path, action):
     p, meta = dispatch(tmp_path, "plain")
@@ -31,6 +32,7 @@ def test_dispatch_reuses_worktree_among_many(tmp_path, action):
         assert f"ACTION: {action}" in p.stdout
 
 
+@needs_jq
 def test_dispatch_reports_unexpected_exit(tmp_path):
     p, meta = dispatch(tmp_path, "plain")
     assert p.returncode == 0, p.stderr
@@ -49,6 +51,7 @@ def test_dispatch_expected_error_is_reported_once(tmp_path):
     assert "invalid --action" in p.stderr and "unexpected failure" not in p.stderr
 
 
+@needs_jq
 def test_budget_resume_is_marked_in_the_audit_comment(tmp_path, monkeypatch):
     p, meta = dispatch(tmp_path, "plain")
     assert p.returncode == 0, p.stderr

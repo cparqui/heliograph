@@ -43,7 +43,7 @@ GATE_VERBS = ("approve", "revise", "comment", "check-merged")
 CAMPAIGN_VERBS = ("campaign-approve", "start", "pause", "resume", "stop")
 PARK_VERBS = ("retry", "drop", "answer", "accept-defaults")
 # verbs that settle an item: they appear under "Cleared today"
-CLEARING = ("approve", "revise", "check-merged", "campaign-approve", "resume-worker", *PARK_VERBS)
+CLEARING = ("approve", "revise", "campaign-approve", "resume-worker", *PARK_VERBS)
 
 
 @dataclass
@@ -80,7 +80,7 @@ def campaign_verbs(root: Path, cid: str) -> list[str]:
         out.append("start")
     if ctl:
         out.append("resume")
-    elif approved:
+    elif approved or guide.runner_alive(st):     # whatever is running can be paused
         out.append("pause")
     if ctl != "stopped":
         out.append("stop")
@@ -193,14 +193,14 @@ class Actions:
         return out
 
     def done(self, ref: str, h: str, verbs: tuple, within: float | None = None) -> bool:
-        return any(e.get("ok") and e.get("ref") == ref and e.get("hash") == h and e.get("verb") in verbs
+        return any(e.get("ok") and e.get("object") == ref and e.get("hash") == h and e.get("verb") in verbs
                    and (within is None or time.time() - datetime.fromisoformat(e["time"]).timestamp() < within)
                    for e in self.history())
 
     def record(self, res: Result, h: str) -> None:
         f = self.meta / AUDIT
         f.parent.mkdir(parents=True, exist_ok=True)
-        entry = {"time": datetime.now().isoformat(timespec="seconds"), "verb": res.verb, "ref": res.ref, "hash": h,
+        entry = {"time": datetime.now().isoformat(timespec="seconds"), "verb": res.verb, "object": res.ref, "hash": h,
                  "ok": res.out.ok, "cleared": res.cleared, "outcome": res.out.message[:500]}
         fd = os.open(f, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
         try:
@@ -266,11 +266,12 @@ class Actions:
         root = self.root()
         would: list = []
         if verb == "revise":
-            reason = f"revise: {text} (via dashboard)"
+            # the close reason is the bot's `revise: <text>`; the audit log says it came from here
+            reason = f"revise: {text}"
             res.next_step = "Sent back for revision. The campaign picks it up."
             res.cleared = True
             if outcome.open_blockers(br, g):     # a blocked gate cannot be closed: a revise: comment is read too
-                res.out = opgates.comment(br, gid, self.owner(), reason)
+                res.out = opgates.comment(br, gid, self.owner(), f"{reason} (via dashboard)")
                 res.next_step = "The revision is recorded as a comment; the blocked gate stays open."
                 res.cleared = False
             else:
@@ -279,7 +280,8 @@ class Actions:
             res.out = self._with(res.out, would)
             return
         it = self.gate_item(g, br)
-        if it.extra.get("blocked"):
+        # Check merged only asks GitHub and closes nothing (the bot's button also approves; this page has Approve)
+        if it.extra.get("blocked") and verb == "approve":
             res.out = no(outcome.blocked_words(it.extra["blocked"]))
             return
         reason, ex = "approved: via dashboard", it.extra
@@ -292,11 +294,15 @@ class Actions:
                 merged = opgates.check_merged(self._gh_out, n, repo)
                 if not merged.ok:
                     info = guide.pr_info(self.gh, repo, n) or {}
-                    res.out = no("not approved: " + str(opgates.merge_refusal(n, repo, info.get("state"), info.get("mergeable"))
+                    res.out = no(("not approved: " if verb == "approve" else "") + str(opgates.merge_refusal(n, repo, info.get("state"), info.get("mergeable"))
                                                         or merged.message))
                     return
             if verb == "check-merged":
-                reason = "approved: merged PR " + ", ".join(f"https://github.com/{r}/pull/{n}" for r, n in prs) + " via dashboard"
+                said = ", ".join(f"PR #{n} is merged" for _, n in prs)
+                res.out = Outcome(True, f"dry run, nothing changed; {said}" if dry_run() else f"{said}; nothing was closed")
+                res.next_step = ("The gate is still blocked." if it.extra.get("blocked") else
+                                 "Press Approve to close the gate.")
+                return
             if opgates.is_stale(opgates.current(br, gid), h):     # changed while we asked GitHub
                 res.out = STALE
                 return

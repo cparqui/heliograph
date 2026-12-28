@@ -1,5 +1,6 @@
 """D3: the buttons. Real br on the seeded project; gh is faked; no worker or campaign runner is really started."""
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -235,7 +236,7 @@ def test_forged_requests_do_nothing(proj):
     before = files(root / "campaigns")
     assert c.post(url, content=urlencode({**data, "csrf": "é"})).status_code == 403
     assert c.post(url, content=b"\xff\xfe").status_code == 403
-    assert c.post(url, content=b"a" * 70000).status_code == 413
+    assert c.post(url, content=b"a" * 300_000).status_code == 413
     assert c.get(url, follow_redirects=False).status_code == 303
     for host in ("evil.example", "127.0.0.1.evil.example", "[::1]evil", "localhost:x"):
         assert c.post(url, content=urlencode(data), headers={"host": host}).status_code == 400, host
@@ -316,3 +317,109 @@ def test_issue_page_offers_actions_and_hostile_text_is_escaped(proj):
     r = press(c, forms(page)["revise", ids["gate"]], text="<b>no</b> $(touch x); `y`")
     assert "<b>no</b>" not in r.text and not (root / "x").exists()
     assert show(root, ids["gate"])["close_reason"].startswith("revise: <b>no</b> $(touch x); `y`")
+
+
+def test_cleared_today_names_the_item_and_the_audit_names_the_object(proj):
+    root, ids, _ = proj
+    c = client(root)
+    title = show(root, ids["gate"])["title"]
+    after = press(c, forms(c.get("/todo").text)["approve", ids["gate"]]).text
+    cleared = after.split("<h2>Cleared today</h2>")[1]
+    assert ids["gate"] in cleared and title in cleared
+    assert {"time", "verb", "object", "hash", "outcome"} <= set(audit(root)[-1])
+    assert audit(root)[-1]["object"] == ids["gate"]
+
+
+def test_revise_closes_with_the_bots_reason(proj):
+    root, ids, _ = proj
+    c = client(root)
+    press(c, forms(c.get("/todo").text)["revise", ids["gate"]], text="split it")
+    assert show(root, ids["gate"])["close_reason"] == "revise: split it"
+
+
+def test_check_merged_stays_and_closes_nothing(proj):
+    root, ids, _ = proj
+    gid = ids["build_gate"]
+    c = client(root, Gh("MERGED"))
+    f = forms(c.get("/todo").text)
+    assert ("approve", gid) in f
+    r = press(c, f["check-merged", gid])
+    assert r.status_code == 200 and "is merged; nothing was closed" in r.text
+    assert show(root, gid)["status"] == "open" and not audit(root)[-1]["cleared"]
+
+
+def test_a_running_campaign_can_be_paused_before_it_is_approved(proj):
+    root, _, _ = proj
+    (root / "campaigns" / "c-demo-1" / "state.json").write_text(
+        json.dumps({"status": "running", "pid": os.getpid(), "items": {}}))
+    c = client(root)
+    press(c, forms(c.get("/campaigns/c-demo-1").text)["pause", "c-demo-1"])
+    assert (root / "campaigns" / "c-demo-1" / "PAUSE").exists()
+
+
+def test_cards_show_child_epics_and_a_feature_charter(proj):
+    root, _, _ = proj
+    br = default_br(root)
+
+    def make(title, *args):
+        return br("create", title, *args)["id"]
+
+    epic = make("Context epic", "--type", "epic")
+    make("Child epic of the plan", "--type", "epic", "--parent", epic)
+    feature = make("Feature epic", "--type", "epic")
+    (root / "designs" / "x").mkdir(parents=True)
+    (root / "designs" / "x" / f"{epic}-plan.md").write_text("The walrus plan.\n")
+    (root / "features" / feature).mkdir(parents=True)
+    (root / "features" / feature / "charter.yaml").write_text("goal: the lighthouse keeper\n")
+    plan = make("Approve the plan", "--type", "gate", "--assignee", "owner", "--parent", epic, "--labels", "gate:plan",
+                "--description", f"Plan: designs/x/{epic}-plan.md")
+    charter = make("Approve the charter", "--type", "gate", "--assignee", "owner", "--parent", feature, "--labels",
+                   "gate:charter", "--description", f"Charter: features/{feature}/charter.yaml")
+    c = client(root)
+    text = c.get(f"/i/{plan}").text
+    assert "The walrus plan." in text and "Child epic of the plan" in text
+    assert "the lighthouse keeper" in c.get(f"/i/{charter}").text
+
+
+def test_a_long_text_under_the_limit_is_accepted(proj):
+    root, ids, _ = proj
+    c = client(root)
+    f = forms(c.get("/todo").text)["comment", ids["gate"]]
+    text = "\U0001F40B" * 10000      # the largest a text of MAX_TEXT characters can be once form-encoded
+    assert press(c, f, text=text).status_code == 200
+    assert show(root, ids["gate"])["comments"][-1]["text"] == f"[via dashboard] {text}"
+    f = forms(c.get("/todo").text)["comment", ids["gate"]]
+    assert "longer than 10000 characters" in press(c, f, text="a" * 10001).text
+
+
+@pytest.mark.parametrize("text", ["<script>alert(1)</script>", "--reason=x", "a\r\nb \"q\" 'r' $(id) `id`", "\u202e\u05d0 \U0001F40B"])
+def test_hostile_text_is_recorded_and_shown_safely(proj, text):
+    root, ids, _ = proj
+    c = client(root)
+    r = press(c, forms(c.get("/todo").text)["revise", ids["gate"]], text=text)
+    assert r.status_code == 200 and "<script>alert" not in r.text
+    assert show(root, ids["gate"])["close_reason"] == "revise: " + text.replace("\r\n", "\n")
+
+
+def test_bad_text_fields_change_nothing(proj):
+    root, ids, _ = proj
+    c = client(root)
+    url, data, *_ = forms(c.get("/todo").text)["revise", ids["gate"]]
+    for extra in ("", "&text=", "&text=%00%00", "&text=+%0D%0A+"):
+        r = c.post(url, content=urlencode(data) + extra)
+        assert r.status_code == 200 and "nothing recorded" in r.text, extra
+    assert c.post(url, content="&".join(f"a{n}=1" for n in range(50))).status_code == 400
+    assert c.post(url, content=urlencode({"h": data["h"], "text": "x"})).status_code == 403
+    assert show(root, ids["gate"])["status"] == "open"
+
+
+def test_approve_and_revise_at_once_close_the_gate_once(proj):
+    root, ids, _ = proj
+    c = client(root)
+    f = forms(c.get("/todo").text)
+    presses = [(f["approve", ids["gate"]], {}), (f["revise", ids["gate"]], {"text": "no"})] * 4
+    with ThreadPoolExecutor(8) as pool:
+        codes = sorted(r.status_code for r in pool.map(lambda p: press(c, p[0], **p[1]), presses))
+    assert codes == [200] + [409] * 7
+    log = audit(root)      # every line parses
+    assert len(log) == 8 and sum(e["ok"] for e in log) == 1
