@@ -107,7 +107,15 @@ class Builder:
             c["lines"].append(ex["note"])
         c["blocks"].append(("What is being decided", cut(view.decision_text({**g, "comments": []}))))
         docs, note = view.gate_docs(g, self.a.meta, lambda: opcamp.lab_root(self.a.root(), self.a.meta))
+        if kind == "charter" and (found := view.feature_docs(g, self.a.meta)):
+            docs, note = found, ""     # a feature's charter named on a gate the bot takes for a lab one
         c["blocks"] += [(d.name, cut(d.text)) for d in docs]
+        epic = g.get("parent") or guide._epic_of(g)
+        if kind in ("plan", "plan-to-design") and epic:
+            kids = [self.v.row(i) for i, x in self.v.issues.items()
+                    if i.startswith(f"{epic}.") and x.get("issue_type") == "epic"]
+            if kids:
+                c["blocks"].append(("Child epics", cut("\n".join(kids))))
         if note:
             c["lines"].append(note)
         self._comments(c, g)
@@ -126,7 +134,7 @@ class Builder:
                 c["pr"] = (ex["pr_url"], f"Open PR #{ex['pr']}")
             if not prs:
                 c["lines"].append("The merge cannot be checked: link every PR on this gate (see Do it by hand).")
-            elif not merged:
+            else:
                 c["buttons"].append(button("check-merged", gid, h))
         if ex.get("blocked"):
             from campaign import outcome

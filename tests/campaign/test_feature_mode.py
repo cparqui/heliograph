@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from campaign.handlers import build
 from fakes import World
 
 ROOT = Path(__file__).resolve().parents[2]
+needs_jq = pytest.mark.skipif(not shutil.which("jq"), reason="dispatch.sh and run_worker.sh need jq")
 FEATURE = "```campaign\nbase: feature/f1\nmode: feature\n```"
 
 
@@ -110,6 +112,7 @@ def dispatch(tmp_path, description, role="engineer", dry=True, base=True):
     return subprocess.run(cmd, env=env, cwd=meta, capture_output=True, text=True), meta
 
 
+@needs_jq
 def test_dispatch_default_base_unchanged(tmp_path):
     p, _ = dispatch(tmp_path, "plain", role="integrator")
     assert p.returncode == 0, p.stderr
@@ -117,6 +120,7 @@ def test_dispatch_default_base_unchanged(tmp_path):
     assert "BASE_BRANCH" not in p.stdout and "MODE:" not in p.stdout and "Feature mode" not in p.stdout
 
 
+@needs_jq
 @pytest.mark.parametrize("role", ["engineer", "integrator"])
 def test_dispatch_feature_envelope(tmp_path, role):
     p, _ = dispatch(tmp_path, FEATURE, role=role)
