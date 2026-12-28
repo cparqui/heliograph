@@ -100,7 +100,7 @@ def camp_in_scope(camp: dict, beads: "Beads", initiatives: list[str] | None) -> 
 
 def done_elsewhere(root: Path, epic: str, here: str) -> bool:
     """The epic's own node finished in another campaign."""
-    for cid in store.list_ids(root):
+    for cid in store.readable_ids(root):
         if cid == here:
             continue
         cdir = Path(root) / cid
@@ -451,7 +451,7 @@ def resolve_ref(root: Path, ref: str) -> tuple[str, dict] | None:
     """(campaign, record) that `ref` means now: the newest running/waiting/paused campaign holding it, else the newest
     campaign with a record of it. Older campaigns' leftovers never win. The record is {} if not started there yet."""
     newest = None
-    for cid in sorted(store.list_ids(root), key=_age, reverse=True):
+    for cid in sorted(store.readable_ids(root), key=_age, reverse=True):
         cdir = Path(root) / cid
         try:
             st = store.load_state(cdir)
@@ -514,7 +514,7 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
     gate_epic: dict[str, str] = {}
     awaited: dict[str, tuple[str, list[str]]] = {}
     cur_epics: dict[str, set[str]] = {}
-    cids = [c for c in store.list_ids(root) if campaign in (None, c)]
+    cids = [c for c in store.readable_ids(root) if campaign in (None, c)]
     for cid in cids:
         cdir = Path(root) / cid
         camp, st = store.load_campaign(cdir), store.load_state(cdir)
@@ -651,7 +651,7 @@ def current_campaigns(root: Path, br: Callable[..., Any], initiatives: list[str]
     """(campaign, state) of every running / waiting / paused / draft campaign in scope."""
     beads = Beads(br)
     out = []
-    for cid in store.list_ids(root):
+    for cid in store.readable_ids(root):
         try:
             camp, st = store.load_campaign(Path(root) / cid), store.load_state(Path(root) / cid)
         except Exception:  # noqa: BLE001 - one unreadable campaign must not hide the others
