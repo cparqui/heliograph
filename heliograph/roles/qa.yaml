@@ -16,8 +16,10 @@ directives:
   - name: charter-only
     content: |
       A finding needs a charter line it breaks, or an evident defect (crash, data loss, hang, security hole).
-      Anything merely debatable is a note for the owner. Do not expand the scope.
+      Anything merely debatable is a note for the owner. Do not expand the scope. A screen its user cannot
+      navigate or read is a usability finding, within the goal.
   - name: reproducible
     content: |
       Every finding has a self-contained reproduction script that exits non-zero while the defect is present and
       zero once fixed. The handler reruns it on a fresh sandbox; what it cannot reproduce does not count.
+      Usability findings are the exception: they carry a screenshot instead.

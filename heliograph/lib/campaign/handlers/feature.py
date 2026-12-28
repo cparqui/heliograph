@@ -50,15 +50,24 @@ class _Feature(_Charter):
         try:
             doc = fc.validate(self.dir, self.ctx.meta_repo)
             hashes = fc.hashes(self.dir, self.ctx.meta_repo)
+            if not doc.get("coverage"):  # required of new charters only; approved ones keep running
+                raise fc.CharterError("no coverage table (every in-scope design item: a case, or "
+                                      f"'{fc.NOT_BUILT}')")
         except fc.CharterError as e:
             raise self.park(f"feature {self.epic_id} cannot start: invalid charter: {e}", kind="review") from e
         slug = next((l.split(":", 1)[1] for l in self.epic.get("labels") or [] if l.startswith("initiative:")), "unknown")
         cases = "\n".join(f"- {c['id']}: {c['behaviour']}" for c in doc["acceptance"])
         repos = ", ".join(f"{n} ({', '.join(fc.profiles(s))})" for n, s in doc["repos"].items())
+        coverage = "\n".join(f"| {i['n']} | {fc.cell(i['item'])} | {', '.join(i['cases']) or fc.NOT_BUILT} |"
+                             for i in fc.items(doc))
+        real = ", ".join(f"{r} ({p})" for r, p in fc.real_profiles(doc).items()) or "none"
+        limits = "; ".join(f"{m['name']} {m['max']}" + (" on real data" if m.get("measured_on") else "")
+                           for m in doc.get("metrics", []) if m.get("max")) or "none"
         desc = (f"## What's being approved\n\nFeature charter in features/{self.epic_id}/ "
                 f"(charter.yaml and protected/), and the sandbox config on main of each repo.\n\n"
                 f"Goal: {doc['goal'].strip()}\n\nRepos (sandbox profile): {repos}\nStop: {doc['stop']}\n"
-                f"Acceptance:\n{cases}\n\nCharter hashes: {json.dumps(hashes, sort_keys=True)}\n\n"
+                f"Real data: {real}\nSpeed limits: {limits}\nAcceptance:\n{cases}\n\n"
+                f"Coverage (every in-scope design item):\n\n| # | Design item | Case |\n|---|---|---|\n{coverage}\n\nCharter hashes: {json.dumps(hashes, sort_keys=True)}\n\n"
                 f"## How to respond\n\nClose this task with --reason \"approved: ...\" to start building, "
                 f"or \"revise: <what to change>\" for one revision.")
         args = ["create", f"Gate: charter — {self.epic_id}", "--type", "gate", "--priority", "1",
