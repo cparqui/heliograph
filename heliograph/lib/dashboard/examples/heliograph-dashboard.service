@@ -1,0 +1,11 @@
+# ~/.config/systemd/user/heliograph-dashboard.service  (edit both paths)
+[Unit]
+Description=Heliograph dashboard
+
+[Service]
+Environment=PYTHONPATH=/path/to/heliograph/lib
+ExecStart=/usr/bin/env uv run --with fastapi --with uvicorn --with jinja2 --with pyyaml python3 -m dashboard --project /path/to/project serve
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
