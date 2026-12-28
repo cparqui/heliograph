@@ -35,8 +35,12 @@ from ops import dry_run
 from .model import Project, clean, close_mirrors
 
 log = logging.getLogger(__name__)
-# any letter, not only ASCII: identity names are multilingual, and a project prefix may hold "_"
-TOKEN = re.compile(r"[\w.#-]+")
+# any letter, not only ASCII: identity names are multilingual, and a project prefix may hold "_".
+# \w leaves out combining marks (Hindi vowel signs, decomposed accents) and the zero-width joiners some scripts
+# spell names with, so they are listed: without them such a name is cut apart and never matched.
+JOINERS = "\u200c\u200d" + "".join(c for c in map(chr, [*range(0x300, 0x20000), *range(0xE0100, 0xE01F0)])
+                                   if unicodedata.category(c)[0] == "M")
+TOKEN = re.compile(rf"[\w.#\-{JOINERS}]+")
 CHILD = re.compile(r"\.\d")
 SEP = "-._#"
 # minor choice: a new snapshot starts this long after the last one started, or PAUSE_S after it finished if that is
@@ -103,7 +107,12 @@ def find_ids(token: str, known, longest: int | None = None, escaped: bool = Fals
         starts.insert(1, 1)
     ends = [i for i, c in enumerate(token) if c in SEP]
     if not token.isascii():     # text written without spaces (e.g. Japanese) against an ASCII id
-        edges = [i for i in range(1, len(token)) if token[i].isascii() != token[i - 1].isascii()]
+        edges, ascii_ = [], token[0].isascii()
+        for i in range(1, len(token)):
+            # a mark or joiner belongs to the letter before it: "e" + combining accent is not such a boundary
+            if token[i] not in JOINERS and token[i].isascii() != ascii_:
+                edges.append(i)
+                ascii_ = not ascii_
         starts = sorted({*starts, *edges})
         ends = sorted({*ends, *edges})
     ends.append(len(token))
