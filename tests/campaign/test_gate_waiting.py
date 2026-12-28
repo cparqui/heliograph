@@ -1,7 +1,9 @@
 """An item held by a gate waits alone: the rest runs, and the owner's answer resumes it."""
 from __future__ import annotations
 
-from campaign import store
+import json
+
+from campaign import guide, store
 from campaign.tick import _gate_answered, _item_answered
 from campaign.types import Result
 from channels import describe
@@ -63,3 +65,18 @@ def test_answered_question_restarts_an_idle_campaign(tmp_path):
     assert not _item_answered(st, camp, b, {})
     b.issues["A.1"]["comments"].append({"text": "postgres", "author": "tai"})
     assert _item_answered(st, camp, b, {})
+
+
+def test_live_campaign_approves_a_merge_gate_once_its_pr_is_merged(tmp_path, monkeypatch):
+    b, cdir, rec = campaign(tmp_path)
+    b.issues["G"].update(labels=["gate:build-to-deploy"], description="Merge PR https://github.com/acme/app/pull/1")
+    pr = {"state": "OPEN"}
+    monkeypatch.setattr(guide, "default_gh", lambda args, cwd=None: json.dumps(pr))
+
+    def merge(c):
+        if c.polls == 2:
+            assert b.issues["G"]["status"] == "open"
+            pr["state"] = "MERGED"
+    st = drive(cdir, b, rec, Clock(merge))
+    assert st["status"] == "done" and rec.ran == ["A", "C", "A", "B"]
+    assert b.issues["G"]["close_reason"] == "approved: merged PR https://github.com/acme/app/pull/1"

@@ -17,8 +17,8 @@ from . import outcome, store
 from .config import initiatives
 from channels import describe
 from channels.view import HOW_TO_ANSWER, gate_kind
+from ops.gates import PR_URL_RE, approve_merged
 
-PR_URL_RE = re.compile(r"https?://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 BARE_PR_RE = re.compile(r"\bPR\s*#(\d+)", re.I)
 BUILD_GATE, CHARTER_GATE = "gate:build-to-deploy", "gate:charter"
 KIND_ORDER = {"gate": 0, "draft": 1, "parked": 2, "control": 3, "running": 4}
@@ -33,6 +33,11 @@ def default_gh(args: list[str], cwd: str | Path | None = None) -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return p.stdout if p.returncode == 0 else None
+
+
+def approve_merged_gates(br: Callable[..., Any], gh: GhFn | None = None, initiatives: Any = None) -> list[tuple[dict, str]]:
+    """`ops.gates.approve_merged` with this machine's `gh`, limited to `initiatives` when given."""
+    return approve_merged(br, gh or default_gh, lambda g: in_scope(g, initiatives))
 
 
 def gate_initiatives(g: dict) -> set[str]:
@@ -328,7 +333,7 @@ def build_gate(g: dict, meta: Path, owner: str, gh: GhFn, pr_hint: str | None = 
                      f"`/dispatch <integration task of {epic or '<epic-id>'}> --action resume` (find it with `br show {epic or '<epic-id>'}`), "
                      "then come back to this gate.")
     else:
-        steps.append(f"Merge it yourself on GitHub (the agent never merges): `gh pr merge {pr_n} -R {pr_repo} --merge` "
+        steps.append(f"Merge it yourself on GitHub (the agent never merges; merging approves this gate): `gh pr merge {pr_n} -R {pr_repo} --merge` "
                      f"or press Merge on the PR page." + ("" if info else " (gh is unavailable here, so its state could not be checked.)"))
     steps += [f"Update your checkout: `git -C {local} pull --ff-only`",
               f"Approve: `br close {gid} --reason \"approved: <note>\" --actor {owner}`",

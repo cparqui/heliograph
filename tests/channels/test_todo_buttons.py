@@ -2,6 +2,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "heliograph" / "lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "campaign"))
 
@@ -64,7 +66,7 @@ def test_gate_message_carries_guide_and_open_pr_has_no_approve(tmp_path):
     assert m["actions"][0]["url"] == PR and len(m["text"]) <= 3500
 
 
-def test_check_merged_open_refuses_then_merged_offers_approve(tmp_path):
+def test_check_merged_open_refuses_then_merged_approves(tmp_path):
     gh = Gh()
     b, ch, out, *_ = setup(tmp_path, gh)
     b.push_gates()
@@ -73,21 +75,16 @@ def test_check_merged_open_refuses_then_merged_offers_approve(tmp_path):
     assert "still OPEN" in msgs(out)[-2]["text"] or "still OPEN" in msgs(out)[-1]["text"]
     gh.state = "MERGED"
     press(b, out, 0, "Check merged")
-    edit = msgs(out)[-1]
-    assert edit["edit_of"] == "f1" and "pull --ff-only" in edit["text"]
-    assert "Approve" in [a["label"] for a in edit["actions"]]
-    press_id = next(a["id"] for a in edit["actions"] if a["label"] == "Approve")
-    b.handle(Reply("action", press_id, "42", "f1"))
-    assert b.br.issues["g1"]["status"] == "closed" and b.br.issues["g1"]["reason"] == "approved: via telegram"
+    assert b.br.issues["g1"]["status"] == "closed" and b.br.issues["g1"]["reason"] == f"approved: merged PR {PR}"
     last = msgs(out)[-1]
     assert last["edit_of"] == "f1" and last["text"].startswith("Approved: Approve X. Next: git -C heliograph pull --ff-only")
 
 
 def test_approve_refused_while_open_even_with_old_button(tmp_path):
-    gh = Gh("MERGED")
+    gh = Gh(fail=True)                      # an Approve button sent while the PR could not be checked
     b, ch, out, *_ = setup(tmp_path, gh)
     b.push_gates()
-    gh.state = "OPEN"                       # someone reverted / stale message: re-checked on press
+    gh.fail = False                         # re-checked on press
     press(b, out, 0, "Approve")
     assert b.br.issues["g1"]["status"] == "open"
     assert "merge PR #6 first" in ch.acks[-1][1]
@@ -278,3 +275,11 @@ def test_and_n_more_names_the_kinds(tmp_path):
            guide.Item("parked", "p", "t", [], extra={"question": "q"})]
     assert guide.kind_counts(its) == "2 gates, 1 question"
     assert "(+3 more, 2 gates, 1 question:" in guide.top([guide.Item("draft", "d", "t", ["s"])] + its, 1)
+
+
+@pytest.mark.parametrize("refresh", ["push_gates", "todo"])
+def test_merged_pr_approves_the_gate_on_refresh(tmp_path, refresh):
+    b, ch, out, *_ = setup(tmp_path, gh=Gh("MERGED"))
+    getattr(b, refresh)()
+    assert b.br.issues["g1"]["status"] == "closed" and b.br.issues["g1"]["reason"] == f"approved: merged PR {PR}"
+    assert msgs(out)[0]["text"].startswith("Approved: ") and f"Merged PR {PR}" in msgs(out)[0]["text"]

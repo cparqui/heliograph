@@ -138,6 +138,13 @@ reason means and the fix) and PAUSE/STOP files. A CONFLICTING PR is never presen
 prints a campaign. The digest (and so `notify_cmd`) starts with the top 3 items. The build handler also turns a bare
 "PR #N" in an integrator comment into the PR URL via `gh pr view N --json url`.
 
+**Merging approves.** Merging a `gate:build-to-deploy` gate's PR closes the gate as `approved: merged PR <url>`, so
+there is no second step. The campaign driver, `run-epic`, `campaign tick`, `campaign todo` and the Telegram bot's
+refresh check this, so it also works when no run is live. The gate's PRs are the URLs in its description or design
+and in comment lines starting `PR` (`PR <url>`); all of them must be merged. The gate stays open, for you to answer,
+if a PR is open, closed unmerged or unreadable by `gh`, if no URL is recorded, if the title names a `PR #N` with no
+URL, or if there are fewer PRs than the gate's `repo:` labels. The check never writes `revise:` and never merges.
+
 ## Campaign subgraph (closure pull, stage nodes, awaited gates)
 
 A campaign is a subgraph of nodes, listed topologically in `campaign.yaml`; each has `id`, `kind`, `epic`,
