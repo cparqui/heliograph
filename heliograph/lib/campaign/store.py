@@ -41,6 +41,23 @@ def list_ids(root: Path) -> list[str]:
     return sorted(p.name for p in Path(root).glob("c-*") if (p / "campaign.yaml").exists())
 
 
+def unreadable(cdir: Path) -> str | None:
+    """Why this campaign's files cannot be used (empty or half written, an item without an id); None when they can."""
+    try:
+        for i in load_campaign(cdir)["items"]:
+            nid(i)
+        if not isinstance(load_state(cdir)["items"], dict):
+            return "state.json: items is not a mapping"
+    except Exception as e:  # noqa: BLE001 - whatever is wrong with the file
+        return f"{type(e).__name__}: {str(e)[:200]}"
+    return None
+
+
+def readable_ids(root: Path) -> list[str]:
+    """`list_ids` without the campaigns that cannot be read, so that one of them does not hide everything else."""
+    return [c for c in list_ids(root) if not unreadable(Path(root) / c)]
+
+
 def new_id(root: Path, now: float) -> str:
     import time
     base = "c-" + time.strftime("%Y%m%d", time.gmtime(now))

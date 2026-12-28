@@ -40,7 +40,7 @@ from starlette.requests import ClientDisconnect
 from campaign import guide
 from ops import dry_run
 
-from .actions import CLEARING, LABELS, MAX_TEXT, TEXT_LABELS, Actions, Result
+from .actions import CLEARING, LABELS, MAX_TEXT, TEXT_LABELS, Actions, Result, changed_since_approval
 from .cards import Builder, campaign_buttons, park_buttons
 from .model import Project, clean, close_mirrors
 from .settings import Settings
@@ -485,6 +485,8 @@ def create_app(meta, gh=None) -> FastAPI:
         try:
             buttons = campaign_buttons(actions.root(), cid)
             controls = [v.forms(buttons, back)] if buttons else []
+            if note := changed_since_approval(actions.root(), cid):
+                controls.insert(0, note)
             items = waiting = v.waiting_todo()
             # the campaign's own card would repeat the controls above
             mine = [t for t in items if str(t["ref"]) != cid and v.belongs(t, cid, v.epics_of(d))]

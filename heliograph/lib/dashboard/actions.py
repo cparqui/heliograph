@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import time
 from dataclasses import dataclass
@@ -46,6 +47,9 @@ PARK_VERBS = ("retry", "drop", "answer", "accept-defaults")
 CLEARING = ("approve", "revise", "campaign-approve", "resume-worker", *PARK_VERBS)
 
 
+TITLE_PRS = re.compile(r"\bPRs?\b\s*((?:#\d+(?:\s*(?:,|and|&|\+|/)\s*)?)+)", re.I)
+
+
 @dataclass
 class Result:
     verb: str
@@ -68,6 +72,8 @@ def campaign_verbs(root: Path, cid: str) -> list[str]:
     cdir = root / cid
     if not NODE_RE.match(cid) or not (cdir / "campaign.yaml").is_file():
         return []
+    if store.unreadable(cdir):
+        return []
     camp, st = store.load_campaign(cdir), store.load_state(cdir)
     status, ctl = st.get("status"), store.control(cdir)
     if status in ("done", "rejected"):
@@ -76,7 +82,7 @@ def campaign_verbs(root: Path, cid: str) -> list[str]:
     out = []
     if not camp.get("approved"):     # only a draft: a changed approved campaign is not approved again from here
         out.append("campaign-approve")
-    elif not ctl and not guide.runner_alive(st):
+    elif approved and not ctl and not guide.runner_alive(st):     # a run of changed items would exit at once
         out.append("start")
     if ctl:
         out.append("resume")
@@ -85,6 +91,26 @@ def campaign_verbs(root: Path, cid: str) -> list[str]:
     if ctl != "stopped":
         out.append("stop")
     return out
+
+
+def campaign_hash(root: Path, cid: str, verb: str) -> str | None:
+    """The hash on a campaign button. Approving or starting also covers campaign.yaml itself: the bot's signature does
+    not change when an item is added, and the owner must have seen what they approve."""
+    h = opcamp.item_hash(root, cid, LETTERS[verb])
+    if h and verb in ("campaign-approve", "start"):
+        h = hashlib.sha256(h.encode() + (root / cid / "campaign.yaml").read_bytes()).hexdigest()[:8]
+    return h
+
+
+def changed_since_approval(root: Path, cid: str) -> str | None:
+    """Why an approved campaign offers no Start."""
+    if store.unreadable(root / cid):
+        return None
+    camp = store.load_campaign(root / cid)
+    if camp.get("approved") and not store.is_approved(camp):
+        return ("The items changed since this campaign was approved, so it cannot run and Start is not offered. "
+                "Undo the change to campaign.yaml, or draft a new campaign.")
+    return None
 
 
 def park_verbs(root: Path, ref: str) -> list[str]:
@@ -127,7 +153,9 @@ def gate_prs(it: guide.Item, g: dict, hint: str | None = None) -> list[tuple[str
     recorded = opgates.PR_URL_RE.search(hint or "")
     if prs and recorded and recorded.groups() not in prs:
         prs = [*prs, recorded.groups()]
-    return prs
+    # a PR the title names ("PR #9", "PRs #7 and #9") with no URL anywhere cannot be checked
+    titled = {n for m in TITLE_PRS.findall(g.get("title") or "") for n in re.findall(r"\d+", m)}
+    return prs if titled <= {str(n) for _, n in prs} else []
 
 
 class Actions:
@@ -351,8 +379,7 @@ class Actions:
 
     def _campaign(self, res: Result, h: str) -> None:
         root, cid, verb = self.root(), res.ref, res.verb
-        letter = LETTERS[verb]
-        if (verb not in campaign_verbs(root, cid) or opcamp.item_hash(root, cid, letter) != h
+        if (verb not in campaign_verbs(root, cid) or campaign_hash(root, cid, verb) != h
                 or (verb == "start" and self.done(cid, h, ("start",), time.time() - START_GUARD_S))):
             res.out = STALE
             return
