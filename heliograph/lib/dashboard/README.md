@@ -25,8 +25,9 @@ Allowed Host names are `127.0.0.1`, `localhost`, `[::1]`, the bind address and t
 Todo cards, campaign pages and issue pages have the Telegram bot's verbs, plus Resume for a worker that is out of
 budget. They go through `lib/ops/` as the bot's do. A press on something that changed since the page was made is
 refused. Every POST carries a CSRF token and GET never acts. With `--dry-run` each verb says what it would run and
-changes nothing. Check merged does what the bot's button does: once every PR is merged it closes the gate as
-`approved: merged PR <url>`. Close reasons end in `(via dashboard)`; the `retry`, `drop` and answer comments stay as the
+changes nothing. Check merged only checks and says what it found; Approve closes the gate. Close
+reasons say `(via dashboard)`, except Revise, whose reason is your text alone: the gate gets a `[via dashboard]`
+comment. The `retry`, `drop` and answer comments stay as the
 campaign reads them. Actions are appended to `.heliograph/dashboard-actions.jsonl`, which feeds "Cleared today".
 Nothing here merges, pushes, deletes branches or drafts campaigns; the only dispatch is the one that follows an
 answered question. A stopped item already answered, retried or dropped (here, in Telegram or by hand) is not offered
@@ -47,3 +48,6 @@ dashboard rewriting the project's database.
 A running server rebuilds a snapshot of the project in the background. Todo (also the front page) and the waiting
 badge and counts come from it, so they load quickly and can be a few seconds behind; Todo says how old it is.
 `/api/todo` is always read on request. A worker in a timed budget wait is not listed, because it resumes by itself.
+
+Pages ask `gh` with a 5 s limit and reuse its answer for 5 s; after a timeout they show the PR state as unknown for
+a minute. Every press asks `gh` again.
