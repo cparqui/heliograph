@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import outcome, store
+from .config import initiatives
 from channels import describe
 from channels.view import HOW_TO_ANSWER, gate_kind
 
@@ -56,8 +57,7 @@ def scope_initiatives(meta: Path, cfg: dict | None = None) -> list[str]:
             return [str(x) for x in v]
     except Exception:  # noqa: BLE001 - no channels config: fall through
         pass
-    ini = (cfg or {}).get("initiative")
-    return [str(ini)] if ini else ["*"]
+    return initiatives(cfg) or ["*"]
 
 
 DEAD_STATUSES = ("closed", "tombstone", "deleted")

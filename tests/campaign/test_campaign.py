@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from campaign import config, policies, report, store
+from campaign import config, guide, policies, report, store
 from campaign.decisions import DecisionLog
 from campaign.driver import run_campaign
 from campaign.epic import candidate, parse_block, work_of
@@ -15,6 +15,7 @@ from campaign.pull import pull
 from campaign.ranking import rank
 from campaign.tick import tick
 from campaign.types import Result
+from channels.cli import resolve_initiatives
 from fake_beads import FakeBeads
 
 NOW = 1_800_000_000.0
@@ -375,3 +376,58 @@ def test_dry_run_leaves_the_real_campaign_untouched(tmp_path):
     assert st["status"] == "done" and seen and all(d for _, d in seen)
     assert (store.load_state(cdir), (cdir / "decisions.jsonl").read_text()) == before
     assert not any(c[0] == "comments" for c in b.calls)
+
+
+# --- several initiatives --------------------------------------------------------------------
+def two_initiatives():
+    b = FakeBeads()
+    b.epic("t1", "tooling, later phase", ["initiative:tooling", "kind:build", "rphase:3"])
+    b.epic("t2", "tooling, low priority", ["initiative:tooling", "kind:build", "rphase:0"])
+    b.epic("r1", "research", ["initiative:research", "kind:experiment", "rphase:1"])
+    b.epic("both", "in both", ["initiative:tooling", "initiative:research", "kind:build"])
+    b.epic("z", "not listed", ["initiative:elsewhere", "kind:build"])
+    for eid, prio in {"t1": 0, "t2": 3, "r1": 1, "both": 2, "z": 0}.items():
+        b.issues[eid]["priority"] = prio
+    return b
+
+
+def seeds_of(tmp_path, initiative, **size):
+    size = {"max_items": 99, "target_hours": 999, **size}
+    camp = pull(tmp_path, cfg(initiative=initiative, campaign=size), two_initiatives(), NOW)
+    return [i["id"] for i in camp["items"]], camp
+
+
+@pytest.mark.parametrize("initiative", ["tooling", ["tooling"]])
+def test_one_initiative_ranks_by_phase_not_priority(tmp_path, initiative):
+    assert seeds_of(tmp_path, initiative)[0] == ["t2", "t1", "both"]
+
+
+def test_initiative_list_pulls_in_priority_order_across_them(tmp_path):
+    assert seeds_of(tmp_path, ["tooling", "research"])[0] == ["t1", "r1", "both", "t2"]
+
+
+def test_initiative_list_shares_one_hour_budget(tmp_path):
+    hours = dict(config.DEFAULTS["campaign"]["default_hours"])
+    ids, camp = seeds_of(tmp_path, ["research", "tooling"], target_hours=hours["build"] + hours["experiment"])
+    assert ids == ["t1", "r1"] and camp["total_hours"] == camp["hours"]["target"]
+
+
+def test_initiative_list_empty_is_refused(tmp_path):
+    with pytest.raises(SystemExit):
+        pull(tmp_path, cfg(initiative=[]), two_initiatives(), NOW)
+
+
+def test_initiative_list_scopes_owner_lists_and_channel(tmp_path):
+    (tmp_path / ".heliograph").mkdir()
+    (tmp_path / ".heliograph" / "campaign.yaml").write_text("initiative: [tooling, research]\n")
+    assert guide.scope_initiatives(tmp_path, config.load(tmp_path)) == ["tooling", "research"]
+    assert resolve_initiatives({}, tmp_path) == ["tooling", "research"]
+
+
+def test_initiative_list_labels_the_campaign_gate(tmp_path):
+    b = two_initiatives()
+    c = cfg(initiative=["tooling", "research"])
+    cdir = tmp_path / pull(tmp_path, c, b, NOW)["id"]
+    env = policies.Env(root=tmp_path, cdir=cdir, br=b, cfg=c, now=NOW, log=None)
+    gate = policies._ensure_gate(env)
+    assert {"initiative:tooling", "initiative:research"} <= set(gate["labels"])

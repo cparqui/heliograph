@@ -34,7 +34,7 @@ everywhere: not sent, not in `/gates`, not counted in `/todo`, no button works o
 for such a gate answers "not a campaign gate"). One predicate (`bridge.in_scope`) is applied wherever open gates
 are read, so the paths cannot drift.
 
-- Key missing: the set is derived from the `initiative:` values of `<project>/.heliograph/campaign*.yaml`.
+- Key missing: the set is derived from the `initiative:` values (slug or list) of `<project>/.heliograph/campaign*.yaml`.
 - Key missing and no campaign config has one: the bot **refuses to start**, naming `initiatives`.
 - `initiatives: ["*"]` is the explicit opt-in for every gate.
 - On start, entries in `channels-state.json` for gates outside the set are dropped.
