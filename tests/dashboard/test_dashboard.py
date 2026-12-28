@@ -5,8 +5,10 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
@@ -407,3 +409,39 @@ def test_r9_urls_are_clickable(fresh_proj):
         assert f'<a href="{url}" rel="noreferrer">{url}</a>' in page, url
     assert "&lt;b&gt;" in page and f'href="/i/{ids["epic"]}"' in page
     assert 'href="javascript' not in page
+
+
+# pl-heliograph-2fwg.15.1: the round 10 findings
+
+def test_r02_ids_after_a_newline_in_campaign_and_state_values_are_linked(fresh_proj):
+    root, ids, _ = fresh_proj
+    camp, task = root / "campaigns" / "c-demo-1", ids["task"]
+    with open(camp / "campaign.yaml", "a") as f:
+        f.write(f'notes: {{why: "blocked\\n{task}"}}\n')
+    (camp / "state.json").write_text(json.dumps({"log": [f"blocked\n{task}"]}))
+    page = TestClient(create_app(root)).get("/campaigns/c-demo-1").text
+    fields_ = page.split("<h2>Campaign</h2>")[1].split("<h2>Decisions</h2>")[0]
+    for part in fields_.split("<h2>State</h2>"):
+        assert f'href="/i/{task}"' in part
+
+
+@pytest.mark.parametrize("name", [
+    "\u0905\u0928\u093f\u0932",                  # Hindi, with a vowel sign
+    unicodedata.normalize("NFD", "Ren\u00e9e"),  # decomposed accent
+    "\u0646\u0631\u200c\u06af\u0633",            # Persian, with a zero-width non-joiner
+])
+def test_r10_identity_name_with_combining_marks_is_linked(fresh_proj, name):
+    root, ids, _ = fresh_proj
+    (root / ".claude" / "agents" / name).mkdir(parents=True)
+    (root / ".claude" / "agents" / name / "identity.md").write_text("identity\n")
+    meta_file(root).write_text(json.dumps({"dispatch_id": ids["dispatch"], "worker": name}))
+    c = TestClient(create_app(root))
+    url = f"/agents/{quote(name)}"
+    assert c.get(url).status_code == 200
+    assert f'href="{url}">{name}</a>' in c.get(f"/dispatches/{ids['dispatch']}").text
+
+
+def test_r10_name_is_not_matched_inside_a_longer_accented_word():
+    nfd = unicodedata.normalize("NFD", "Ren\u00e9e")
+    assert find_ids(nfd, {"Rene"}) == []
+    assert find_ids(nfd, {"Rene", nfd}) == [(0, len(nfd))]
