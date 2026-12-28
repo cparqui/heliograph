@@ -445,3 +445,31 @@ def test_r10_name_is_not_matched_inside_a_longer_accented_word():
     nfd = unicodedata.normalize("NFD", "Ren\u00e9e")
     assert find_ids(nfd, {"Rene"}) == []
     assert find_ids(nfd, {"Rene", nfd}) == [(0, len(nfd))]
+
+
+# pl-heliograph-2fwg.16.1: the round 11 findings
+
+def test_r02_id_after_a_newline_in_a_decision_entry_is_linked(fresh_proj):
+    root, ids, _ = fresh_proj
+    task = ids["task"]
+    (root / "campaigns" / "c-demo-1" / "decisions.jsonl").write_text(
+        json.dumps({"why": f"blocked\n{task} needs it", "also": [f"x\n{task}"]}) + "\n")
+    page = TestClient(create_app(root)).get("/campaigns/c-demo-1").text
+    assert page.split("<h2>Decisions</h2>")[1].count(f'href="/i/{task}">{task}</a>') == 2
+
+
+@pytest.mark.parametrize("mark", ["\u200c\u0647\u0627", "\u200d", "\ufe0f", "\u034f", "\U000e0100"],
+                         ids=["zwnj-suffix", "zwj", "variation-selector", "grapheme-joiner", "selector-supplement"])
+def test_r11_id_next_to_an_invisible_character_is_linked(fresh_proj, mark):
+    root, ids, _ = fresh_proj
+    task = ids["task"]
+    br(root, "comments", "add", task, "--actor", "a", "--message", f"see {task}{mark} end, and x{mark}{task} too")
+    page = TestClient(create_app(root)).get(f"/i/{task}").text
+    said = page.split("<h2>Comments</h2>")[1].split("<h2>")[0]
+    assert said.count(f'href="/i/{task}">{task}</a>') == 2
+
+
+def test_r11_longest_known_name_wins_over_an_invisible_boundary():
+    name = "\u0646\u0631\u200c\u06af\u0633"
+    assert find_ids(name, {name, name.split("\u200c")[0]}) == [(0, len(name))]
+    assert find_ids(name + "\u200c\u0647\u0627", {name}) == [(0, len(name))]
