@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import json
 import logging
-import time
+import re
 
 from campaign import guide, store
 from channels import describe, view
 from ops import campaigns as opcamp, gates as opgates, parks as opparks
 
-from .actions import (LETTERS, Actions, campaign_hash, campaign_verbs, changed_since_approval, gate_prs, park_verbs,
+from .actions import (Actions, campaign_hash, campaign_verbs, changed_since_approval, gate_prs, park_hash, park_verbs,
                       waiting_file, waiting_hash)
 from .model import clean
 
@@ -21,7 +21,6 @@ log = logging.getLogger(__name__)
 # minor choices: how much of a document or comment a card holds, and how many comments
 DOC_LIMIT = 500_000     # the whole document is shown; this only guards against a runaway file
 COMMENTS = 3
-_titles: dict[str, tuple[float, str]] = {}
 
 
 def cut(text: str, n: int = DOC_LIMIT) -> str:
@@ -38,7 +37,7 @@ def campaign_buttons(root, cid: str) -> list[dict]:
 
 
 def park_buttons(root, ref: str) -> list[dict]:
-    return [button(v, ref, h) for v in park_verbs(root, ref) if (h := opcamp.item_hash(root, ref, LETTERS[v]))]
+    return [button(v, ref, h) for v in park_verbs(root, ref) if (h := park_hash(root, ref, v))]
 
 
 class Builder:
@@ -84,15 +83,11 @@ class Builder:
             c["blocks"].append(("Recent comments, newest first", cut("\n\n".join(reversed(said[-COMMENTS:])))))
 
     def _title(self, repo: str, n: str) -> str:
-        key = f"{repo}#{n}"
-        at, title = _titles.get(key, (0.0, ""))
-        if time.time() - at > 60:     # minor choice: a PR title is asked for once a minute at most
-            try:
-                title = str((json.loads(self.a.gh(["pr", "view", n, "--json", "title", "-R", repo]) or "{}") or {}).get("title") or "")
-            except (ValueError, AttributeError):
-                title = ""
-            _titles[key] = time.time(), title
-        return title
+        try:
+            got = json.loads(self.a.view_gh(["pr", "view", n, "--json", "title", "-R", repo]) or "{}")
+            return str((got or {}).get("title") or "")
+        except (ValueError, AttributeError):
+            return ""
 
     def _gate(self, c: dict, t: dict) -> None:
         gid = c["ref"]
@@ -127,7 +122,7 @@ class Builder:
             prs = gate_prs(it, g, self.a.pr_hint(gid))
             states = []
             for repo, n in prs:
-                info = guide.pr_info(self.a.gh, repo, n) or {}
+                info = guide.pr_info(self.a.view_gh, repo, n) or {}
                 states.append(info.get("state"))
                 title = self._title(repo, n)
                 c["lines"].append(f"PR #{n}{': ' + title if title else ''} — state {info.get('state') or 'unknown (gh unavailable)'}, "
@@ -175,15 +170,23 @@ class Builder:
         reason = str(rec.get("reason") or rec.get("summary") or "").strip()
         question = ((guide.question_of(rec) or reason or "The agent asked a question (no text recorded).")
                     if kind == "question" else None)
-        meaning = ("a bug in the campaign code; retrying will not help until it is fixed" if kind == "crash" else
-                   guide.park_fix(rec.get("reason"), epic, self.a.owner(), False, rec.get("kind"))[0])
+        errors = re.findall(r"(?m)^.*?\b(error: .+)$", reason) if re.search(r"(?m)^\s*Usage: ", reason) else []
+        meaning, fix, _ = guide.park_fix(re.sub(r"(?m)^\s*Usage: .*$", "", str(rec.get("reason") or "")), epic,
+                                         self.a.owner(), False, rec.get("kind"))
+        if kind == "crash":
+            meaning = "a bug in the campaign code; retrying will not help until it is fixed"
+        if errors:     # the heading and steps made from the raw text say the wrong thing
+            label = c["head"].split(": ", 1)[0]
+            c["head"] = f"{label}: {errors[0][:120]} (unblocks {t.get('unblocks') or 0})"
+            reason = errors[0]
+            c["steps"] = [f"Why: {reason}", *fix, *[s for s in c["steps"] if s.startswith("Unblocks:")]]
         c["steps"] = [f"The agent asks:\n{question}" if s.startswith("The agent asks:") and question else
                       f"Why: {meaning if kind == 'crash' else reason[:200]}" if s.startswith("Why:") else s
                       for s in c["steps"]]
         c["lines"] += self._belonging(epic)
         c["lines"].append(f"Why it stopped: {meaning}")
         runs = sorted(k for k, x in self.v.runs.items() if x.get("task_id") == task and task)
-        c["lines"].append(describe.failure_text(rec.get("reason") or rec.get("summary"),
+        c["lines"].append(describe.failure_text(errors[0] if errors else rec.get("reason") or rec.get("summary"),
                                                 self.v.runs[runs[-1]].get("log") if runs else None))
         if question:
             c["blocks"].append(("The agent asks", cut(question)))

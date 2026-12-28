@@ -128,7 +128,7 @@ def revise(br: Callable[..., Any], gid: str, h: str, text: str, owner: str | Non
     g = current(br, gid)
     if is_stale(g, h):
         return STALE
-    reason = f"revise: {text}{mark}"
+    reason = f"revise: {text}"
     blocked = False
     if owner and dry_run():       # nothing is closed in a dry run, so ask what br would say
         from campaign import outcome
@@ -139,7 +139,7 @@ def revise(br: Callable[..., Any], gid: str, h: str, text: str, owner: str | Non
         except Exception:  # noqa: BLE001 - blocked gates cannot be closed
             if not owner:
                 raise
-    out = comment(br, gid, owner, reason)
+    out = comment(br, gid, owner, reason + mark)
     out.state = "blocked"
     return out
 

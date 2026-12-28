@@ -259,7 +259,11 @@ class Bridge:
         if not g or g.get("status") != "closed":
             return
         reason = str(g.get("close_reason") or "")
-        where = "via dashboard" if "via dashboard" in reason else "elsewhere"
+        # a Revise close reason is the owner's text alone: the dashboard says so in a comment
+        web = "via dashboard" in reason or any(
+            isinstance(c, dict) and c.get("author") == "dashboard" and str(c.get("text")).startswith("[via dashboard] closed")
+            for c in g.get("comments") or [])
+        where = "via dashboard" if web else "elsewhere"
         word = "approved" if reason.startswith("approved") else "sent back for revision" if reason.startswith("revise:") else "closed"
         title = guide.gate_title(g, guide._epic_of(g), guide.Beads(self.br))
         for ref in [k for k, v in self.state["refs"].items() if v == gid]:

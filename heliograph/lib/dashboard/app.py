@@ -88,7 +88,7 @@ PAGE = Environment(autoescape=True).from_string("""<!doctype html><meta charset=
 
 CSS = ("body{font:15px sans-serif;max-width:60em;margin:auto;padding:1em}nav form{display:inline}"
        "li{white-space:pre-wrap;overflow-wrap:anywhere}.banner{background:#fd6;padding:.5em}.error{color:#b00}"
-       ".card,.card li{white-space:normal}.card{margin-bottom:1.5em}.card pre,.card p{white-space:pre-wrap;margin:.3em 0}"
+       ".card,.card li{white-space:normal}.card{margin-bottom:1.5em}.card pre,.card p{white-space:pre-wrap;margin:.3em 0}.card pre{max-height:30em;overflow:auto}"
        ".card form,.outcome form{display:inline-block;margin:.3em .5em .3em 0;vertical-align:top}textarea{display:block}"
        ".outcome{border:2px solid #777;padding:0 .8em}")
 
@@ -239,7 +239,7 @@ def create_app(meta, gh=None) -> FastAPI:
     class View:
         """One request's data plus the id -> URL index used to link every id shown."""
         def __init__(self):
-            self.p = Project(meta)
+            self.p = Project(meta, gh=actions.view_gh)
             self.issues = self.p.issues()
             self.camps = self.p.campaigns()
             # deleted issues get a page but stay out of the lists and search (minor choice)
@@ -453,11 +453,11 @@ def create_app(meta, gh=None) -> FastAPI:
 
     @app.get("/api/todo")
     def api_todo():
-        return as_json(Project(meta).todo())
+        return as_json(Project(meta, gh=actions.view_gh).todo())
 
     @app.get("/api/snapshot")
     def api_snapshot():
-        return as_json(Project(meta).snapshot())
+        return as_json(Project(meta, gh=actions.view_gh).snapshot())
 
     def todo_page(v, items, built, age=0, status=200, result=None):
         cards = v.todo_cards(items, built, "todo")

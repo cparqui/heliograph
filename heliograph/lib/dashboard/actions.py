@@ -22,13 +22,15 @@ from channels.bridge import ACCEPT_DEFAULTS, NODE_RE, default_br, default_run
 from ops import campaigns as opcamp, gates as opgates, parks as opparks
 from ops import STALE, Outcome, act, dry_run
 
+from . import ghview
 from .model import DISPATCH_ID, TIMED_WAIT, WAIT_GRACE_S, clean, make_br
 
 log = logging.getLogger(__name__)
 AUDIT = Path(".heliograph") / "dashboard-actions.jsonl"
 # minor choice: a longer text is refused rather than cut (one command line argument holds about 128k bytes)
 MAX_TEXT = 10000
-# minor choice: added to close reasons after the text, so "approved..." / "revise: ..." still read the same
+# minor choice: added to the merged-PR and blocked-revise words; a Revise close reason is the owner's text alone, so
+# the gate gets a comment saying it was closed from here
 VIA = " (via dashboard)"
 # minor choice: a second Start within this long of one is refused; the campaign's state has not moved yet
 START_GUARD_S = 60
@@ -46,7 +48,7 @@ GATE_VERBS = ("approve", "revise", "comment", "check-merged")
 CAMPAIGN_VERBS = ("campaign-approve", "start", "pause", "resume", "stop")
 PARK_VERBS = ("retry", "drop", "answer", "accept-defaults")
 # verbs that settle an item: they appear under "Cleared today"
-CLEARING = ("approve", "revise", "check-merged", "campaign-approve", "resume-worker", *PARK_VERBS)
+CLEARING = ("approve", "revise", "campaign-approve", "resume-worker", *PARK_VERBS)
 
 
 TITLE_PRS = re.compile(r"\bPRs?\b\s*((?:#\d+(?:\s*(?:,|and|&|\+|/)\s*)?)+)", re.I)
@@ -115,6 +117,17 @@ def changed_since_approval(root: Path, cid: str) -> str | None:
     return None
 
 
+def park_hash(root: Path, ref: str, verb: str) -> str | None:
+    """The hash on a stopped item's button. The bot's does not change when the item runs again and stops with the
+    same words, so this also covers when it stopped and what was said then."""
+    h = opcamp.item_hash(root, ref, LETTERS[verb])
+    if not h:
+        return None
+    rec = (guide.resolve_ref(root, ref) or ("", {}))[1]
+    seen = json.dumps([h, rec.get("parked_at"), rec.get("summary"), rec.get("reason")], default=str)
+    return hashlib.sha256(seen.encode()).hexdigest()[:8]
+
+
 def park_verbs(root: Path, ref: str) -> list[str]:
     """As the bot offers them: a question can be answered, anything else retried; both can be dropped."""
     found = opparks.stopped(root, ref)
@@ -163,7 +176,8 @@ def gate_prs(it: guide.Item, g: dict, hint: str | None = None) -> list[tuple[str
 class Actions:
     def __init__(self, meta: Path, gh=None):
         self.meta = Path(meta)
-        self.gh = gh or guide.default_gh
+        self.gh = gh or guide.default_gh               # asked at the press
+        self.view_gh = gh or ghview.ViewGh()           # asked for the pages
 
     # -- reading -------------------------------------------------------------
     def br(self):
@@ -202,7 +216,7 @@ class Actions:
         return hint
 
     def gate_item(self, g: dict, br) -> guide.Item:
-        it = guide.gate_item(g, self.meta, self.owner(), self.gh, self.pr_hint(g["id"]))
+        it = guide.gate_item(g, self.meta, self.owner(), self.view_gh, self.pr_hint(g["id"]))
         return guide.gate_notes(it, g, br)
 
     # -- the audit log -------------------------------------------------------
@@ -290,6 +304,8 @@ class Actions:
                 log.exception("action %s %s failed", verb, ref)
                 res.out = no(f"failed: {str(e)[:300]}")
             res.cleared = res.cleared and res.out.ok
+            if isinstance(self.view_gh, ghview.ViewGh):
+                self.view_gh.forget()
             if dry_run():
                 if res.out.would:      # nothing was done, so do not say what happens next
                     res.next_step = ""
@@ -333,11 +349,17 @@ class Actions:
             res.next_step = ("The revision is recorded as a comment; the blocked gate stays open." if blocked else
                              "Sent back for revision. The campaign picks it up.")
             res.cleared = not blocked
+            if res.out.ok and not blocked:
+                try:
+                    said = opgates.comment(br, gid, "dashboard", "[via dashboard] closed with Revise")
+                    would.extend(said.would)
+                except RuntimeError:
+                    log.warning("cannot comment on %s", gid, exc_info=True)
             self._wake(would, root, gid=gid)
             res.out = self._with(res.out, would)
             return
         it = self.gate_item(g, br)
-        ex, prs, reason = it.extra, [], None
+        ex, prs = it.extra, []
         if ex.get("blocked") and verb == "approve":
             res.out = no(outcome.blocked_words(ex["blocked"]))
             return
@@ -346,21 +368,19 @@ class Actions:
             if not prs:
                 res.out = no("not approved: no PR, or not every PR, is recorded on this gate, so the merge cannot be checked")
                 return
-            if verb == "check-merged":     # as the bot's button: merged PRs close the gate
+            if verb == "check-merged":     # only checks: Approve closes the gate
                 refusal, _ = opgates.unmerged(self.gh, prs)
                 if refusal:
                     res.out = no(refusal.message)
                     return
-                if ex.get("blocked"):
-                    said = ", ".join(f"PR #{n} is merged" for _, n in prs)
-                    res.out = Outcome(True, f"{'dry run, nothing changed; ' if dry_run() else ''}{said}; nothing was closed")
-                    res.next_step = "The gate is still blocked."
-                    return
-                reason = "approved: merged PR " + ", ".join(f"https://github.com/{repo}/pull/{n}" for repo, n in prs) + VIA
+                said = ", ".join(f"PR #{n} is merged" for _, n in prs)
+                res.out = Outcome(True, f"{'dry run, nothing changed; ' if dry_run() else ''}{said}; nothing was closed")
+                res.next_step = "The gate is still blocked." if ex.get("blocked") else "Press Approve to close the gate."
+                return
         elif verb == "check-merged":
             res.out = no("this gate has no pull request to check")
             return
-        out = opgates.approve(br, gid, h, "dashboard", self.gh, prs=prs, reason=reason)
+        out = opgates.approve(br, gid, h, "dashboard", self.gh, prs=prs)
         if not out.ok:
             res.out = out if out.message == STALE.message else no(f"not approved: {out.message}")
             return
@@ -395,7 +415,7 @@ class Actions:
 
     def _park(self, res: Result, h: str, text: str) -> None:
         root, ref, verb = self.root(), res.ref, res.verb
-        if verb not in park_verbs(root, ref) or opcamp.item_hash(root, ref, LETTERS[verb]) != h:
+        if verb not in park_verbs(root, ref) or park_hash(root, ref, verb) != h:
             res.out = STALE
             return
         br, would = self.br(), []
@@ -403,18 +423,21 @@ class Actions:
         # so for both front ends; the log also covers an answer the driver's rule does not read ("campaign ...")
         stopped_at = opparks.when(((guide.resolve_ref(root, ref) or ("", {}))[1]).get("parked_at"))
         since = stopped_at - 1 if stopped_at else None
-        if self.acted(br, ref) or any(self.done(ref, opcamp.item_hash(root, ref, LETTERS[v]), (v,), since)
+        if self.acted(br, ref) or any(self.done(ref, park_hash(root, ref, v), (v,), since)
                                       for v in PARK_VERBS):
             res.out = STALE
             return
         epic, task, _ = opparks.stopped(root, ref)
         res.cleared = True
+        cid = (guide.resolve_ref(root, ref) or ("", {}))[0]
+        held = store.control(root / cid)     # paused | stopped | None
         if verb in ("retry", "drop"):
             mark = opparks.retry if verb == "retry" else opparks.drop
             out = mark(br, epic, self.owner())
             self._wake(would, root, ref=ref)
             res.out = self._with(out, would)
-            res.next_step = f"{verb} recorded. The campaign picks it up within a minute."
+            res.next_step = (f"{verb} recorded. It waits until the {held} campaign is resumed." if held else
+                             f"{verb} recorded. The campaign picks it up within a minute.")
             return
         if verb == "accept-defaults":
             text = ACCEPT_DEFAULTS
@@ -425,6 +448,8 @@ class Actions:
         out = opparks.answer(br, self._dispatch, task, self.owner(), text, lambda: self._wake(would, root, ref=ref))
         res.next_step = (f"Answer posted, but starting the worker again failed: {out.state}. The campaign still resumes this item."
                          if out.state else "Answer posted and the worker started again. The campaign resumes this item.")
+        if held:
+            res.next_step = res.next_step.split(". ")[0] + f". The campaign is {held}: this item waits until it is resumed."
         res.out = self._with(out, would)
 
     def _dispatch(self, argv: list) -> str:
