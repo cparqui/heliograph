@@ -465,10 +465,11 @@ def create_app(meta, gh=None) -> FastAPI:
             return v.missing("campaign")
         back = f"c:{cid}"
         controls, cards = [], []
+        waiting = None
         try:
             buttons = campaign_buttons(actions.root(), cid)
             controls = [v.forms(buttons, back)] if buttons else []
-            items = v.p.todo()
+            items = waiting = v.waiting_todo()
             # the campaign's own card would repeat the controls above
             mine = [t for t in items if str(t["ref"]) != cid and v.belongs(t, cid, v.epics_of(d))]
             cards = [m for _, m in v.todo_cards(mine, {}, back)]
@@ -477,7 +478,7 @@ def create_app(meta, gh=None) -> FastAPI:
         epics = [v.row(e) for e in v.epics_of(d)]
         return v.page(cid, [("Controls", controls), ("Waiting on you", cards), ("Epics", epics),
                             ("Campaign", fields(d["campaign"])), ("State", fields(d["state"])),
-                            ("Decisions", list(map(decision, d["decisions"])))], status, result=result)
+                            ("Decisions", list(map(decision, d["decisions"])))], status, todo=waiting, result=result)
 
     @app.get("/")
     @app.get("/todo")
@@ -543,9 +544,9 @@ def create_app(meta, gh=None) -> FastAPI:
         refs = [c for c, x in v.camps.items() if v.holds(x["campaign"], iid)]
         runs = [f"{k} {x.get('worker', '')} {x.get('action', '')}" for k, x in v.runs.items() if x.get("task_id") == iid]
         said = [f"{c.get('author')} {c.get('created_at')}\n{c.get('text')}" for c in comments if isinstance(c, dict)]
-        cards = []
+        cards, waiting = [], None
         try:
-            items = v.p.todo()
+            items = waiting = v.waiting_todo()
             mine = [t for t in items if iid in (str(t["ref"]), t.get("task"), t.get("epic") if t["kind"] == "parked" else None)]
             # an open gate of the owner's that the Todo list leaves out still has its actions here
             if not mine and v.issues[iid].get("issue_type") == "gate" and v.issues[iid].get("status") == "open" \
@@ -555,7 +556,7 @@ def create_app(meta, gh=None) -> FastAPI:
         except (Exception, SystemExit) as e:  # noqa: BLE001 - the issue itself still shows
             v.p.errors.append(f"actions: {str(e)[:300]}")
         return v.page(iid, [("Actions", cards), ("Issue", fields(d)), *links, ("Children", kids), ("Comments", said),
-                            ("Campaigns", refs), ("Dispatches", runs)], status, result=result)
+                            ("Campaigns", refs), ("Dispatches", runs)], status, todo=waiting, result=result)
 
     @app.get("/agents/{name}")
     def agent(name: str):

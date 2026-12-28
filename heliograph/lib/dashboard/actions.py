@@ -74,7 +74,7 @@ def campaign_verbs(root: Path, cid: str) -> list[str]:
         return []
     approved = store.is_approved(camp)
     out = []
-    if not approved:
+    if not camp.get("approved"):     # only a draft: a changed approved campaign is not approved again from here
         out.append("campaign-approve")
     elif not ctl and not guide.runner_alive(st):
         out.append("start")
@@ -111,8 +111,9 @@ def waiting_hash(f: Path) -> str:
     return hashlib.sha256(f"{f.name}|{f.stat().st_mtime_ns}|{f.read_text(errors='replace')}".encode()).hexdigest()[:8]
 
 
-def gate_prs(it: guide.Item, g: dict) -> list[tuple[str, str]]:
-    """Every PR known for a merge gate: the ones named on it and the one the campaign recorded."""
+def gate_prs(it: guide.Item, g: dict, hint: str | None = None) -> list[tuple[str, str]]:
+    """Every PR known for a merge gate: the ones named on it and the one the campaign recorded. Empty when whether
+    all of them are merged cannot be told."""
     texts = [g.get("description") or "", g.get("design") or ""]
     texts += [c.get("text") or "" for c in g.get("comments") or [] if isinstance(c, dict)]
     prs = opgates.covered_prs(g)
@@ -123,6 +124,9 @@ def gate_prs(it: guide.Item, g: dict) -> list[tuple[str, str]]:
         if len(named) < sum(str(lb).startswith("repo:") for lb in g.get("labels") or []):
             return []
         prs = sorted(named)
+    recorded = opgates.PR_URL_RE.search(hint or "")
+    if prs and recorded and recorded.groups() not in prs:
+        prs = [*prs, recorded.groups()]
     return prs
 
 
@@ -265,16 +269,12 @@ class Actions:
             reason = f"revise: {text} (via dashboard)"
             res.next_step = "Sent back for revision. The campaign picks it up."
             res.cleared = True
-            try:
-                if outcome.open_blockers(br, g):
-                    raise RuntimeError("blocked")
-                res.out = opgates.close(br, gid, reason)
-            except Exception:  # blocked gates cannot be closed: a revise: comment is read too
-                if not outcome.open_blockers(br, g):
-                    raise
+            if outcome.open_blockers(br, g):     # a blocked gate cannot be closed: a revise: comment is read too
                 res.out = opgates.comment(br, gid, self.owner(), reason)
                 res.next_step = "The revision is recorded as a comment; the blocked gate stays open."
                 res.cleared = False
+            else:
+                res.out = opgates.close(br, gid, reason)
             self._wake(would, root, gid=gid)
             res.out = self._with(res.out, would)
             return
@@ -284,7 +284,7 @@ class Actions:
             return
         reason, ex = "approved: via dashboard", it.extra
         if guide.gate_kind(g) == "build":
-            prs = gate_prs(it, g)
+            prs = gate_prs(it, g, self.pr_hint(gid))
             if not prs:
                 res.out = no("not approved: no PR, or not every PR, is recorded on this gate, so the merge cannot be checked")
                 return

@@ -100,7 +100,7 @@ class Builder:
         it = self.a.gate_item(g, self.br)
         ex, kind = it.extra, view.gate_kind(g)
         labels = [x for x in g.get("labels") or [] if str(x).startswith("gate:")]
-        c["badge"] = "feature charter" if kind == "feature-charter" else labels[0] if labels else "gate"
+        c["badge"] = "feature charter" if kind == "feature-charter" else clean(labels[0]) if labels else "gate"
         c["steps"] = list(it.steps) + [s for s in c["steps"] if s.startswith("Unblocks:")]
         c["lines"] += self._belonging(g.get("parent") or guide._epic_of(g))
         if ex.get("note"):
@@ -113,7 +113,7 @@ class Builder:
         self._comments(c, g)
         merged = True
         if kind == "build":
-            prs = gate_prs(it, g)
+            prs = gate_prs(it, g, self.a.pr_hint(gid))
             states = []
             for repo, n in prs:
                 info = guide.pr_info(self.a.gh, repo, n) or {}

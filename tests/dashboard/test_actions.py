@@ -294,3 +294,25 @@ class Recorder(FileChannel):
     def edit(self, ref, text, actions=None):
         self.edits.append((ref, text))
         return ref
+
+
+def test_every_pr_of_a_gate_must_be_merged(proj):
+    from campaign import guide
+    from dashboard.actions import gate_prs
+    url = "https://github.com/o/{}/pull/{}".format
+    g = {"description": f"PR {url('a', 1)}", "labels": ["repo:a"]}
+    it = guide.Item("gate", "g", "t", [], extra={"pr": "1", "pr_repo": "o/a"})
+    assert gate_prs(it, g, url("a", 2)) == [("o/a", "1"), ("o/a", "2")]     # plus the one the campaign recorded
+    assert gate_prs(it, {**g, "labels": ["repo:a", "repo:b"]}) == []       # one of two repos has no PR recorded
+
+
+def test_issue_page_offers_actions_and_hostile_text_is_escaped(proj):
+    root, ids, _ = proj
+    default_br(root)("update", ids["gate"], "--description", "<script>alert(1)</script>", json=False)
+    c = client(root)
+    page = c.get(f"/i/{ids['gate']}").text
+    assert "<script>alert" not in page and "&lt;script&gt;alert" in page
+    assert ("approve", ids["gate"]) in forms(page)
+    r = press(c, forms(page)["revise", ids["gate"]], text="<b>no</b> $(touch x); `y`")
+    assert "<b>no</b>" not in r.text and not (root / "x").exists()
+    assert show(root, ids["gate"])["close_reason"].startswith("revise: <b>no</b> $(touch x); `y`")
