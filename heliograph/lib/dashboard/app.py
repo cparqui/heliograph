@@ -97,7 +97,7 @@ FORMS = Environment(autoescape=True).from_string("""{% for b in buttons %}<form 
 CARD = Environment(autoescape=True).from_string("""<div class=card><p>{{head}}</p><p><small>{{badge}}</small></p>
 {% if desc %}<p>{{desc}}</p>{% endif %}{% for l in lines %}<p>{{l}}</p>{% endfor %}
 {% for name, text in blocks %}<details open><summary>{{name}}</summary><pre>{{text}}</pre></details>{% endfor %}
-{% if pr %}<p><a href="{{pr[0]}}" rel="noreferrer">{{pr[1]}}</a></p>{% endif %}{{forms}}
+{% for pr in prs %}<p><a href="{{pr[0]}}" rel="noreferrer">{{pr[1]}}</a></p>{% endfor %}{{forms}}
 {% if steps %}<details><summary>Do it by hand</summary><ol>{% for s in steps %}<li><p>{{s}}</p></li>{% endfor %}</ol></details>{% endif %}</div>""")
 
 
@@ -297,7 +297,7 @@ def create_app(meta, gh=None) -> FastAPI:
         def render_card(self, c: dict, back: str) -> Markup:
             link = self.link
             return Markup(CARD.render(head=link(c["head"]), badge=c["badge"], desc=link(c["desc"]),
-                                      lines=[link(x) for x in c["lines"]], pr=c["pr"],
+                                      lines=[link(x) for x in c["lines"]], prs=c["prs"],
                                       blocks=[(link(n), link(x)) for n, x in c["blocks"]],
                                       steps=[link(x) for x in c["steps"]], forms=self.forms(c["buttons"], back)))
 

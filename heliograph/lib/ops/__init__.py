@@ -26,6 +26,8 @@ class Outcome:
     message: str
     next_verbs: tuple = ()
     would: tuple = ()        # dry run only: the commands and file writes that were not made
+    state: str = ""          # why a partial result: a PR state, "blocked", or the error of a failed follow-up
+    warning: str = ""
 
 
 def act(what: str, fn: Callable[[], object], next_verbs: tuple = ()) -> Outcome:

@@ -15,7 +15,7 @@ from typing import Any, Callable
 from campaign import outcome
 from campaign import guide, store as cstore
 from campaign import config as cconfig
-from ops import campaigns as opcamp, gates as opgates, parks as opparks
+from ops import STALE, campaigns as opcamp, gates as opgates, parks as opparks
 from . import describe, view
 from .base import Action, Channel, Reply, clip
 
@@ -360,20 +360,19 @@ class Bridge:
             return
         if ex.get("blocked"):
             return self._refused(r, g, it, h)
-        warn = ""
-        if ex.get("pr"):
-            state, mergeable = ex.get("pr_state"), ex.get("pr_mergeable")
-            n, repo = ex["pr"], ex["pr_repo"]
-            if state is None:
-                warn = "\nWarning: could not verify PR #%s is merged (gh unavailable)." % n
-            elif state != "MERGED":
-                why = opgates.merge_refusal(n, repo, state, mergeable)
-                self.ch.ack(r, f"merge PR #{n} first" if state == "OPEN" else "not mergeable")
-                self.ch.send("Not approved: " + why + ".", ref=r.ref)
-                text, acts = self._gate_ui(g, it, h)
-                self.ch.edit(r.ref, text, acts)
-                return
+        prs = [(ex["pr_repo"], ex["pr"])] if ex.get("pr") else []
+
+        def not_merged(refusal) -> None:
+            n = ex["pr"]
+            self.ch.ack(r, f"merge PR #{n} first" if refusal.state == "OPEN" else "not mergeable")
+            self.ch.send("Not approved: " + refusal.message + ".", ref=r.ref)
+            text, acts = self._gate_ui(g, it, h)
+            self.ch.edit(r.ref, text, acts)
+
         if verb == "c":
+            refusal, _ = opgates.unmerged(self.gh, prs, strict=False)
+            if refusal:
+                return not_merged(refusal)
             self.approve_merged()
             if (self._get(gid, scoped=False) or {}).get("status") == "closed":
                 self.ch.ack(r, "approved")
@@ -383,15 +382,17 @@ class Bridge:
             text, acts = self._gate_ui(g, it, h, merged_now=True)
             self.ch.edit(r.ref, text + f"\n\nPR #{ex['pr']} is merged. Next: git -C {ex['local_repo']} pull --ff-only, then press Approve.", acts)
             return
-        with opgates.locked(self.meta):
-            if opgates.is_stale(self._get(gid, scoped=False), h):     # closed from the other front end meanwhile
-                return self._stale(r)
-            try:
-                opgates.close(self.br, gid, "approved: via telegram")
-            except Exception:  # noqa: BLE001
-                if not outcome.open_blockers(self.br, g):
-                    raise          # not a refusal we can explain: reported as any br failure
-                return self._refused(r, g, it, h)
+        try:
+            out = opgates.approve(self.br, gid, h, "telegram", self.gh, prs=prs, strict=False, meta=self.meta)
+        except Exception:  # noqa: BLE001
+            if not outcome.open_blockers(self.br, g):
+                raise          # not a refusal we can explain: reported as any br failure
+            return self._refused(r, g, it, h)
+        if out.message == STALE.message:     # closed from the other front end meanwhile
+            return self._stale(r)
+        if not out.ok:
+            return not_merged(out)
+        warn = f"\nWarning: {out.warning}" if out.warning else ""
         self.state["gates"].pop(gid, None)
         self._wake(gid)
         self.ch.ack(r, "approved")
@@ -512,12 +513,15 @@ class Bridge:
         epic, task, kind = found
         if verb in "RD":
             word = "retry" if verb == "R" else "drop"
-            opparks.mark(self.br, epic, self.owner, word)
+            with opgates.locked(self.meta):
+                if self._acted(ref):
+                    return self._rejected(r)
+                opparks.mark(self.br, epic, self.owner, word)
             self.ch.ack(r, word)
             self.ch.edit(r.ref, f"{self._epic_name(epic)}: {word} recorded. The campaign picks it up within a minute.")
             self._wake(ref=ref)
             return
-        if kind != "question" or not task:
+        if kind != "question" or not task or self._acted(ref):
             return self._rejected(r)
         if verb == "K":
             self.ch.ack(r, "accepting defaults")
@@ -526,20 +530,23 @@ class Bridge:
         msg = self.ch.send("What is your answer?", ref=r.ref, force_reply=True)
         self.state["prompts"][msg] = {"answer": task, "item": ref, "epic": epic}
 
+    def _acted(self, ref: str) -> str | None:
+        """What was already done to a stopped item, from the dashboard, by hand or here, and not yet picked up."""
+        actor = cconfig.load(self.meta).get("actor", "campaign")
+        return opparks.acted(self.br, self._root(), ref, self.owner, actor)
+
     def _answer(self, r: Reply, p: dict, text: str) -> None:
         self.state["prompts"].pop(r.ref, None)
-        task = p["answer"]
-        opgates.comment(self.br, task, self.owner, text)
-        self._wake(ref=p["item"])
-        run = self.run
-        if run is None:
+        with opgates.locked(self.meta):
+            if self._acted(p["item"]):
+                return self._rejected(r)
+            out = opparks.answer(self.br, self.run, p["answer"], self.owner, text, lambda: self._wake(ref=p["item"]))
+        if self.run is None:
             self.ch.send("Answer posted; no runner configured to re-dispatch the worker.", ref=r.ref)
-            return
-        try:
-            opparks.redispatch(run, task)
+        elif out.state:
+            self.ch.send(f"Answer posted, but starting the worker again failed: {out.state}. The campaign still resumes this item.", ref=r.ref)
+        else:
             self.ch.send("Answer posted and the worker started again. The campaign resumes this item.", ref=r.ref)
-        except Exception as e:  # noqa: BLE001
-            self.ch.send(f"Answer posted, but starting the worker again failed: {str(e)[:200]}. The campaign still resumes this item.", ref=r.ref)
 
     def _edit_with(self, r: Reply, text: str, ref: str, *verbs: str) -> None:
         acts = [a for a in (self._icb(ref, v, self._item_hash(self._root(), ref, v)) for v in verbs
@@ -652,10 +659,7 @@ class Bridge:
                     del self.state["prompts"][r.ref]
                     self.ch.send("This gate changed, see the new message. Nothing was recorded.", ref=r.ref)
                     return
-                try:
-                    opgates.close(self.br, p["gate"], f"revise: {t}")
-                except Exception:  # noqa: BLE001 - blocked gates cannot be closed: a revise: comment is read too
-                    opgates.comment(self.br, p["gate"], self.owner, f"revise: {t}")
+                opgates.revise(self.br, p["gate"], p["hash"], t, owner=self.owner)
             del self.state["prompts"][r.ref]
             self.state["gates"].pop(p["gate"], None)
             self._wake(p["gate"])

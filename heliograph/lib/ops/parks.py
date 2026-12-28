@@ -84,7 +84,16 @@ def redispatch(run: Callable[[list], str], task: str) -> Outcome:
     return act(f"dispatch.sh --action revise {task}", lambda: run(["bash", str(script), "--action", "revise", task]))
 
 
-def answer(br: Callable[..., Any], run: Callable[[list], str], task: str, owner: str, text: str) -> Outcome:
+def answer(br: Callable[..., Any], run: Callable[[list], str] | None, task: str, owner: str, text: str,
+           wake: Callable[[], object] = lambda: None) -> Outcome:
+    """Post the answer, wake the campaign's runner, start the same worker again. The answer stands when the restart
+    fails: `state` then says why. The caller holds the lock and has checked `acted`."""
     posted = comment(br, task, owner, text)
-    again = redispatch(run, task)
+    wake()
+    if run is None:
+        return Outcome(True, posted.message, would=posted.would, state="no runner configured")
+    try:
+        again = redispatch(run, task)
+    except Exception as e:  # noqa: BLE001 - the answer is recorded
+        return Outcome(True, posted.message, would=posted.would, state=str(e)[:200])
     return Outcome(again.ok, again.message, would=posted.would + again.would)

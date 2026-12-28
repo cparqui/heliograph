@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-from . import STALE, Outcome, act
+from . import STALE, Outcome, act, dry_run
 
 log = logging.getLogger(__name__)
 BUILD_GATE = "gate:build-to-deploy"
@@ -83,22 +83,65 @@ def check_merged(gh: Callable[[list], str], pr: str | int, repo: str | None = No
     return Outcome(state == "MERGED", f"PR #{pr} is {state.lower()}")
 
 
+def unmerged(gh: Callable[[list], str | None] | None, prs, strict: bool = True) -> tuple[Outcome | None, str]:
+    """(refusal, warning) for the PRs behind a merge gate. A PR that `gh` cannot read refuses when `strict` (the
+    dashboard); otherwise it only warns (the bot's behaviour)."""
+    warning = ""
+    for repo, n in prs:
+        try:
+            out = gh(["pr", "view", str(n), "--json", "state,mergeable"] + (["-R", repo] if repo else [])) if gh else None
+            info = json.loads(out or "{}") or {}
+            state, mergeable = info.get("state"), info.get("mergeable")
+        except (ValueError, AttributeError):
+            state = mergeable = None
+        if state is None and not strict:
+            warning = f"could not verify PR #{n} is merged (gh unavailable)."
+            continue
+        why = merge_refusal(n, repo, state, mergeable)
+        if why:
+            return Outcome(False, why, state=str(state or "unknown")), warning
+    return None, warning
+
+
 def approve(br: Callable[..., Any], gid: str, h: str, via: str, gh: Callable[[list], str] | None = None,
-            pr: str | int | None = None, repo: str | None = None) -> Outcome:
-    """Pass `gh` and `pr` for a gate:build-to-deploy gate: it is only approved once the PR is merged."""
+            pr: str | int | None = None, repo: str | None = None, *, prs=(), strict: bool = True,
+            meta: str | Path | None = None, reason: str | None = None) -> Outcome:
+    """The one way a front end approves a gate. For a gate:build-to-deploy gate pass `gh` and its PRs (`prs`, or
+    `pr`/`repo` for one): it is only approved once they are merged. `meta` takes the project lock around the close
+    (None when the caller already holds it). A close br refuses raises."""
     if is_stale(current(br, gid), h):
         return STALE
-    if pr is not None:
-        merged = check_merged(gh, pr, repo) if gh else Outcome(False, "cannot check the merge: no gh")
-        if not merged.ok:
-            return merged
-    return close(br, gid, f"approved: via {via}")
+    refusal, warning = unmerged(gh, list(prs) or ([(repo, pr)] if pr is not None else []), strict)
+    if refusal:
+        return refusal
+    with locked(meta):
+        if is_stale(current(br, gid), h):      # changed or closed while GitHub was asked
+            return STALE
+        out = close(br, gid, reason or f"approved: via {via}")
+    out.warning = warning
+    return out
 
 
-def revise(br: Callable[..., Any], gid: str, h: str, text: str) -> Outcome:
-    if is_stale(current(br, gid), h):
+def revise(br: Callable[..., Any], gid: str, h: str, text: str, owner: str | None = None, mark: str = "") -> Outcome:
+    """Close the gate as `revise: <text>`. With `owner`, a gate br will not close (open blocker) gets that as a comment
+    instead, which the campaign reads too. The caller holds the lock."""
+    g = current(br, gid)
+    if is_stale(g, h):
         return STALE
-    return close(br, gid, f"revise: {text}")
+    reason = f"revise: {text}{mark}"
+    blocked = False
+    if owner and dry_run():       # nothing is closed in a dry run, so ask what br would say
+        from campaign import outcome
+        blocked = bool(outcome.open_blockers(br, g))
+    if not blocked:
+        try:
+            return close(br, gid, reason)
+        except Exception:  # noqa: BLE001 - blocked gates cannot be closed
+            if not owner:
+                raise
+    out = comment(br, gid, owner, reason)
+    out.state = "blocked"
+    return out
 
 
 def covered_prs(g: dict) -> list[tuple[str, str]]:
