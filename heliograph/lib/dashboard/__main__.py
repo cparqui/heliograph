@@ -10,22 +10,7 @@ from campaign.cli import meta_repo_path
 from ops import set_dry_run
 
 from .model import Project
-
-
-def bind(meta) -> tuple[str, int]:
-    """`bind: host:port` in .heliograph/dashboard.yaml; default 127.0.0.1:7340."""
-    f = meta / ".heliograph" / "dashboard.yaml"
-    host, port = "127.0.0.1", 7340
-    if f.exists():
-        import yaml
-        try:
-            value = str((yaml.safe_load(f.read_text()) or {}).get("bind") or "")
-            if value:
-                h, _, p = value.rpartition(":")
-                host, port = h.strip("[]") or host, int(p)
-        except Exception as e:  # noqa: BLE001 - a bad file falls back to the loopback default
-            print(f"dashboard.yaml ignored: {e}", file=sys.stderr)
-    return host, port
+from .settings import bind
 
 
 def main() -> None:
@@ -48,7 +33,11 @@ def main() -> None:
     import uvicorn
     from .app import create_app
     host, port = bind(meta)
-    uvicorn.run(create_app(meta), host=host, port=port)
+    try:
+        app = create_app(meta)
+    except ValueError as e:
+        sys.exit(f"dashboard: {e}")
+    uvicorn.run(app, host=host, port=port)
 
 
 if __name__ == "__main__":

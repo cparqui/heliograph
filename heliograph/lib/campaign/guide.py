@@ -35,9 +35,10 @@ def default_gh(args: list[str], cwd: str | Path | None = None) -> str | None:
     return p.stdout if p.returncode == 0 else None
 
 
-def approve_merged_gates(br: Callable[..., Any], gh: GhFn | None = None, initiatives: Any = None) -> list[tuple[dict, str]]:
+def approve_merged_gates(br: Callable[..., Any], gh: GhFn | None = None, initiatives: Any = None,
+                         meta: Path | None = None) -> list[tuple[dict, str]]:
     """`ops.gates.approve_merged` with this machine's `gh`, limited to `initiatives` when given."""
-    return approve_merged(br, gh or default_gh, lambda g: in_scope(g, initiatives))
+    return approve_merged(br, gh or default_gh, lambda g: in_scope(g, initiatives), meta)
 
 
 def gate_initiatives(g: dict) -> set[str]:

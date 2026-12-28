@@ -1,6 +1,6 @@
 # Dashboard
 
-A read-only web view of campaigns, beads issues and what is waiting on the owner.
+A web view of campaigns, beads issues and what is waiting on the owner, with the owner's actions.
 
 ```
 PYTHONPATH=heliograph/lib uv run --with-requirements heliograph/lib/dashboard/requirements.txt \
@@ -8,8 +8,26 @@ PYTHONPATH=heliograph/lib uv run --with-requirements heliograph/lib/dashboard/re
 PYTHONPATH=heliograph/lib python3 -m dashboard --project . snapshot --json
 ```
 
-Listens on `127.0.0.1:7340`. Set `bind: host:port` in `.heliograph/dashboard.yaml` to change it. There is no
-login, so reach it over an SSH tunnel or Tailscale and do not bind it to a shared network.
+Listens on `127.0.0.1:7340`; reach it over an SSH tunnel or Tailscale. `.heliograph/dashboard.yaml`:
+
+```yaml
+bind: 127.0.0.1:7340              # any non-loopback address requires auth.token_file
+public_url: http://host:7340      # its host is accepted in the Host header
+owner: tai                        # default: channels.yaml owner, else continuation.gate_assignee
+auth:
+  token_file: /path/to/token      # open /login?t=<token> once to get the cookie
+```
+
+Allowed Host names are `127.0.0.1`, `localhost`, `[::1]`, the bind address and the host of `public_url`.
+
+## Actions
+
+Todo cards, campaign pages and issue pages have the Telegram bot's verbs, plus Resume for a worker that is out of
+budget. They go through `lib/ops/` as the bot's do. A press on something that changed since the page was made is
+refused. Every POST carries a CSRF token and GET never acts. With `--dry-run` each verb says what it would run and
+changes nothing. Actions are appended to `.heliograph/dashboard-actions.jsonl`, which feeds "Cleared today".
+Nothing here merges, pushes, deletes branches or drafts campaigns; the only dispatch is the one that follows an
+answered question.
 
 Pages: `/todo`, `/campaigns`, `/epics`, `/issues`, `/search?q=`, `/i/<id>` (also `/beads/<id>`),
 `/campaigns/<id>`, `/agents/<name>`, `/dispatches/<id>`. JSON: `/api/todo`, `/api/snapshot`, `/i/<id>.json`.
