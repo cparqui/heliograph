@@ -226,6 +226,11 @@ class Project:
         """Same items, same order and fields as `campaign todo --json`."""
         def load():
             cfg = config.load(self.meta)
+            root = self.campaigns_root()
+            for cid in store.list_ids(root) if root.is_dir() else []:
+                why = store.unreadable(root / cid)
+                if why:
+                    self.errors.append(f"{cid}: this campaign cannot be read and is left out of Todo ({why})")
             t = guide.build_todo(self.campaigns_root(), self.meta, self.br, None, cfg["continuation"]["gate_assignee"],
                                  guide.scope_initiatives(self.meta, cfg), cfg["retry_parked"])
             return [{**i.to_dict(), "section": sec} for sec, its in

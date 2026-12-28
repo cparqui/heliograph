@@ -23,7 +23,7 @@ import ops  # noqa: E402
 from channels.base import FileChannel  # noqa: E402
 from channels.bridge import Bridge, default_br  # noqa: E402
 from dashboard.app import create_app  # noqa: E402
-from ops import campaigns as opcamp  # noqa: E402
+from ops import campaigns as opcamp, gates as opgates  # noqa: E402
 from seed_project import seed  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not shutil.which("br"), reason="needs br")
@@ -517,3 +517,81 @@ def test_dry_run_does_not_say_it_was_done(proj, monkeypatch):
         r = press(c, got[key])
         assert "dry run, nothing changed" in r.text, key
         assert "Approved." not in r.text and "retry recorded" not in r.text, key
+
+
+def test_a_redrafted_campaign_is_not_approved_from_the_old_page(proj):
+    root, ids, _ = proj
+    c = client(root)
+    old = forms(c.get("/todo").text)["campaign-approve", "c-demo-1"]
+    f = root / "campaigns" / "c-demo-1" / "campaign.yaml"
+    f.write_text(f.read_text() + f"- id: {ids['stuck']}\n  epic: {ids['stuck']}\n")
+    r = press(c, old)
+    assert r.status_code == 409 and "this changed" in r.text
+    assert "approved:" not in f.read_text()
+    assert "Approved." in press(c, forms(r.text)["campaign-approve", "c-demo-1"]).text
+
+
+@pytest.mark.parametrize("title", ["Merge the demo (PR #9)", "Merge PRs #1 and #9"])
+def test_a_build_gate_naming_a_pr_without_a_url_is_not_approved(proj, title):
+    root, ids, _ = proj
+    gid, gh = ids["build_gate"], Gh("MERGED")
+    default_br(root)("update", gid, "--title", title, json=False)
+    c = client(root, gh)
+    page = c.get("/todo").text
+    assert ("approve", gid) not in forms(page) and "The merge cannot be checked" in page
+    g = show(root, gid)
+    h = opgates.gate_hash(g)
+    token = forms(page)["revise", gid][1]["csrf"]
+    r = press(c, (f"/act/approve?ref={gid}", {"csrf": token, "h": h}))
+    assert "not approved" in r.text and show(root, gid)["status"] == "open"
+
+
+def test_start_is_not_offered_for_a_campaign_edited_after_approval(proj):
+    root, ids, launched = proj
+    (root / "campaigns" / "c-demo-3" / "PAUSE").unlink()
+    c = client(root)
+    old = forms(c.get("/campaigns/c-demo-3").text)["start", "c-demo-3"]
+    f = root / "campaigns" / "c-demo-3" / "campaign.yaml"
+    f.write_text(f.read_text().replace("items:\n", f"items:\n- id: {ids['epic']}\n  epic: {ids['epic']}\n"))
+    r = press(c, old)
+    assert r.status_code == 409 and launched == []
+    for page in (r.text, c.get("/campaigns/c-demo-3").text):
+        assert ("start", "c-demo-3") not in forms(page)
+        assert "items changed since this campaign was approved" in page
+
+
+@pytest.mark.parametrize("text", ["", "# only a comment\n", "id: c-demo-9\nitems:\n- hours: 1\n", "items: [\n"])
+def test_one_broken_campaign_does_not_empty_todo(proj, text):
+    root, ids, _ = proj
+    bad = root / "campaigns" / "c-demo-9"
+    bad.mkdir()
+    (bad / "campaign.yaml").write_text(text)
+    c = client(root)
+    page = c.get("/todo").text
+    got = forms(page)
+    assert ("approve", ids["gate"]) in got and ("retry", ids["stuck"]) in got
+    assert "c-demo-9</a>: this campaign cannot be read" in page
+    assert c.get("/campaigns/c-demo-9").status_code == 200
+    assert "retry recorded" in press(c, got["retry", ids["stuck"]]).text
+
+
+def test_forged_requests_change_nothing_and_get_an_answer(proj):
+    root, ids, launched = proj
+    c = client(root)
+    token = forms(c.get("/todo").text)["approve", ids["gate"]][1]["csrf"]
+    before = files(root)
+    for verb in ("approve", "start", "retry", "answer", "resume-worker", "nope", "%00"):
+        for ref in (ids["gate"], "..", "%00", "%ed%a0%80", "a" * 500, "c-demo-1/../c-demo-2"):
+            for body in (b"", b"csrf=x", b"csrf=%ff", b"\xff\xfe\x00", b"&" * 100):
+                r = c.post(f"/act/{verb}?ref={ref}&back=i:{ref}", content=body)
+                assert r.status_code in (400, 403, 404), (verb, ref, body, r.status_code)
+    for extra in ({"headers": {"host": "[::1"}}, {"headers": {"host": "evil.example"}}):
+        assert c.get("/todo", **extra).status_code == 400
+    assert files(root) == before
+    # with the token but a made-up hash or object: recorded in the log, nothing else
+    for verb, ref in (("approve", ".."), ("start", "a" * 200), ("retry", "zzz"), ("resume-worker", "%00")):
+        r = press(c, (f"/act/{verb}?ref={ref}&back=c:{ref}", {"csrf": token, "h": "deadbeef"}), text="x")
+        assert r.status_code in (200, 409), (verb, ref)
+    after = files(root)
+    assert {k for k in after if after[k] != before.get(k)} == {str(root / ".heliograph" / "dashboard-actions.jsonl")}
+    assert launched == []

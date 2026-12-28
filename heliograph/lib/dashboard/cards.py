@@ -13,7 +13,8 @@ from campaign import guide, store
 from channels import describe, view
 from ops import campaigns as opcamp, gates as opgates, parks as opparks
 
-from .actions import LETTERS, Actions, campaign_verbs, gate_prs, park_verbs, waiting_file, waiting_hash
+from .actions import (LETTERS, Actions, campaign_hash, campaign_verbs, changed_since_approval, gate_prs, park_verbs,
+                      waiting_file, waiting_hash)
 from .model import clean
 
 log = logging.getLogger(__name__)
@@ -33,7 +34,7 @@ def button(verb: str, ref: str, h: str) -> dict:
 
 
 def campaign_buttons(root, cid: str) -> list[dict]:
-    return [button(v, cid, h) for v in campaign_verbs(root, cid) if (h := opcamp.item_hash(root, cid, LETTERS[v]))]
+    return [button(v, cid, h) for v in campaign_verbs(root, cid) if (h := campaign_hash(root, cid, v))]
 
 
 def park_buttons(root, ref: str) -> list[dict]:
@@ -145,6 +146,9 @@ class Builder:
 
     def _campaign(self, c: dict, t: dict) -> None:
         root, cid = self.a.root(), c["ref"]
+        buttons = campaign_buttons(root, cid)     # before the text is read: a change in between is then refused
+        if note := changed_since_approval(root, cid):
+            c["lines"].append(note)
         camp = store.load_campaign(root / cid)
         c["badge"] = {"draft": "draft campaign", "control": "paused campaign"}.get(c["kind"], "campaign")
         lookup = self.v.issues.get
@@ -152,7 +156,7 @@ class Builder:
             f"{n}. {describe.item_label(item, lookup)} "
             f"({'your approval' if item.get('kind') == 'gate' else item.get('stage') or item.get('kind') or 'work'})"
             for n, item in enumerate(camp["items"], 1)))))
-        c["buttons"] += campaign_buttons(root, cid)
+        c["buttons"] += buttons
 
     def _park(self, c: dict, t: dict) -> None:
         root, ref = self.a.root(), c["ref"]
