@@ -1,0 +1,296 @@
+"""D3: the buttons. Real br on the seeded project; gh is faked; no worker or campaign runner is really started."""
+import json
+import re
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from html import unescape
+from pathlib import Path
+from urllib.parse import urlencode
+
+import pytest
+
+pytest.importorskip("fastapi")
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE.parents[1] / "heliograph" / "lib"), str(HERE)]
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+import ops  # noqa: E402
+from channels.base import FileChannel  # noqa: E402
+from channels.bridge import Bridge, default_br  # noqa: E402
+from dashboard.app import create_app  # noqa: E402
+from ops import campaigns as opcamp  # noqa: E402
+from seed_project import seed  # noqa: E402
+
+pytestmark = pytest.mark.skipif(not shutil.which("br"), reason="needs br")
+BASE = "http://127.0.0.1:7340"
+FORM = re.compile(r'<form method="post" action="([^"]+)" data-action="([\w-]+)" data-ref="([^"]+)">(.*?)</form>', re.S)
+
+
+@pytest.fixture(scope="module")
+def template(tmp_path_factory):
+    root = tmp_path_factory.mktemp("actions") / "p"
+    return root, seed(root, buttons=True)
+
+
+@pytest.fixture
+def proj(template, tmp_path, monkeypatch):
+    src, ids = template
+    root = tmp_path / "p"
+    shutil.copytree(src, root)
+    monkeypatch.delenv(ops.ENV, raising=False)
+    launched = []
+    real = opcamp.launch
+    monkeypatch.setattr(opcamp, "launch", lambda meta, cdir, cid: real(meta, cdir, cid) if ops.dry_run()
+                        else launched.append(cid) or ops.Outcome(True, f"start {cid}", ("s", "p")))
+    return root, ids, launched
+
+
+class Gh:
+    def __init__(self, state="OPEN"):
+        self.state, self.calls = state, []
+
+    def __call__(self, args, cwd=None):
+        self.calls.append(args)
+        assert args[:2] == ["pr", "view"]     # gh is only read
+        if self.state is None:
+            return None
+        return json.dumps({"state": self.state, "mergeable": "MERGEABLE", "title": "Demo PR", "url": "u"})
+
+
+def client(root, gh=None):
+    return TestClient(create_app(root, gh=gh or Gh()), base_url=BASE)
+
+
+def forms(page):
+    out = {}
+    for url, verb, ref, body in FORM.findall(page):
+        data = dict(re.findall(r'name="(\w+)" value="([^"]*)"', body))
+        out[verb, ref] = (unescape(url), data, unescape(re.search(r"<button>(.*?)</button>", body)[1]), body)
+    return out
+
+
+def press(c, form, **extra):
+    url, data, *_ = form
+    return c.post(url, content=urlencode({**data, **extra}), headers={"content-type": "application/x-www-form-urlencoded"})
+
+
+def show(root, iid):
+    return default_br(root)("show", iid)[0]
+
+
+def audit(root):
+    f = root / ".heliograph" / "dashboard-actions.jsonl"
+    return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+
+def files(root):
+    return {str(f): f.read_bytes() for f in root.rglob("*") if f.is_file() and ".git" not in f.parts}
+
+
+def test_every_button_shows_with_telegram_names(proj):
+    root, ids, _ = proj
+    c = client(root)
+    got = forms(c.get("/todo").text)
+    for cid in ("c-demo-1", "c-demo-2", "c-demo-3"):
+        got.update(forms(c.get(f"/campaigns/{cid}").text))
+    names = {verb: f[2] for (verb, _), f in got.items()}
+    assert names == {"approve": "Approve", "revise": "Revise", "comment": "Comment", "check-merged": "Check merged",
+                     "campaign-approve": "Approve campaign", "start": "Start campaign", "pause": "Pause",
+                     "resume": "Resume", "stop": "Stop", "retry": "Retry", "drop": "Drop", "answer": "Answer",
+                     "accept-defaults": "Accept defaults", "resume-worker": "Resume"}
+    for (verb, _), f in got.items():
+        assert ("<label>" in f[3] and 'name="text"' in f[3]) == (verb in ("revise", "comment", "answer"))
+    page = c.get("/todo").text
+    for part in ("Do it by hand", "Open PR #1", "Demo PR", "state OPEN", "blue or green?", "the build broke"):
+        assert part in page, part
+
+
+def test_approve_once_logged_and_cleared(proj):
+    root, ids, _ = proj
+    c = client(root)
+    f = forms(c.get("/todo").text)["approve", ids["gate"]]
+    r = press(c, f)
+    assert r.status_code == 200 and "Cleared today" in r.text
+    g = show(root, ids["gate"])
+    assert g["status"] == "closed" and g["close_reason"] == "approved: via dashboard"
+    again = press(c, f)
+    assert again.status_code == 409 and "this changed" in again.text
+    assert [(e["verb"], e["ok"]) for e in audit(root)] == [("approve", True), ("approve", False)]
+
+
+def test_revise_comment_and_blocked_gate(proj):
+    root, ids, _ = proj
+    c = client(root)
+    press(c, forms(c.get("/todo").text)["comment", ids["gate"]], text="-looks <odd> \u2603\x00")
+    assert any("[via dashboard] -looks <odd> \u2603" == x["text"] for x in show(root, ids["gate"])["comments"])
+    f = forms(c.get("/todo").text)
+    assert "nothing recorded" in press(c, f["revise", ids["gate"]], text="  ").text
+    br = default_br(root)
+    br("dep", "add", ids["gate"], ids["task"], json=False)
+    f = forms(c.get("/todo").text)
+    assert ("approve", ids["gate"]) not in f
+    press(c, f["revise", ids["gate"]], text="smaller")
+    g = show(root, ids["gate"])
+    assert g["status"] == "open" and any(x["text"] == "revise: smaller (via dashboard)" for x in g["comments"])
+
+
+def test_merge_gate_needs_a_merged_pr(proj):
+    root, ids, _ = proj
+    gh, gid = Gh("OPEN"), ids["build_gate"]
+    c = client(root, gh)
+    f = forms(c.get("/todo").text)["check-merged", gid]
+    assert "still OPEN" in press(c, f).text
+    gh.state = None
+    assert "could not check" in press(c, f).text
+    gh.state = "MERGED"
+    approve = forms(c.get("/todo").text)["approve", gid]
+    gh.state = "OPEN"
+    assert "not approved" in press(c, approve).text and show(root, gid)["status"] == "open"
+    gh.state = "MERGED"
+    press(c, approve)
+    assert show(root, gid)["status"] == "closed"
+
+
+def test_changed_things_are_refused(proj):
+    root, ids, _ = proj
+    c = client(root)
+    f = forms(c.get("/todo").text)
+    default_br(root)("update", ids["gate"], "--title", "Something else", json=False)
+    (root / "campaigns" / "c-demo-1" / "STOP").write_text("x")
+    state = root / "campaigns" / "c-demo-2" / "state.json"
+    state.write_text(state.read_text().replace("the build broke", "it broke differently"))
+    before = files(root / "campaigns")
+    for key in (("approve", ids["gate"]), ("campaign-approve", "c-demo-1"), ("retry", ids["stuck"])):
+        r = press(c, f[key])
+        assert r.status_code == 409 and "this changed" in r.text, key
+    assert files(root / "campaigns") == before and show(root, ids["gate"])["status"] == "open"
+
+
+def test_campaign_controls(proj):
+    root, ids, launched = proj
+    c = client(root)
+
+    def go(cid, verb):
+        r = press(c, forms(c.get(f"/campaigns/{cid}").text)[verb, cid])
+        assert r.status_code == 200 and "failed" not in r.text.split("<h1>")[0], r.text[:2000]
+
+    go("c-demo-1", "campaign-approve")
+    go("c-demo-1", "start")
+    assert launched == ["c-demo-1"]
+    go("c-demo-2", "pause")
+    assert (root / "campaigns" / "c-demo-2" / "PAUSE").exists()
+    go("c-demo-2", "resume")
+    assert not (root / "campaigns" / "c-demo-2" / "PAUSE").exists()
+    go("c-demo-2", "stop")
+    assert (root / "campaigns" / "c-demo-2" / "STOP").exists()
+
+
+def test_stopped_items_and_waiting_worker(proj, monkeypatch):
+    root, ids, launched = proj
+    dispatched = []
+    from dashboard.actions import Actions
+    monkeypatch.setattr(Actions, "_dispatch", lambda self, argv: dispatched.append(argv) or "")
+    state = root / "campaigns" / "c-demo-2" / "state.json"
+    st = json.loads(state.read_text())
+    st.update(status="halted", halted={"reason": "awaiting human"})
+    state.write_text(json.dumps(st))
+    c = client(root)
+    f = forms(c.get("/todo").text)
+    press(c, f["retry", ids["stuck"]])
+    assert show(root, ids["stuck"])["comments"][-1]["text"] == "retry" and launched == ["c-demo-2"]
+    assert ("retry", ids["stuck"]) not in forms(c.get("/todo").text)
+    press(c, f["answer", ids["asking"]], text="green")
+    assert show(root, ids["question"])["comments"][-1]["text"] == "green"
+    assert dispatched[0][-3:] == ["--action", "revise", ids["question"]]
+    assert press(c, f["answer", ids["asking"]], text="blue").status_code == 409 and len(dispatched) == 1
+    press(c, f["resume-worker", ids["waiting"]])
+    assert not list((root / ".claude" / "dispatch-logs").glob("*.waiting"))
+
+
+def test_dry_run_changes_nothing(proj, monkeypatch):
+    root, ids, _ = proj
+    monkeypatch.setenv(ops.ENV, "1")
+    c = client(root, Gh("MERGED"))
+    got = forms(c.get("/todo").text)
+    for cid in ("c-demo-1", "c-demo-2", "c-demo-3"):
+        got.update(forms(c.get(f"/campaigns/{cid}").text))
+    # an unmerged build gate, for Check merged
+    token = next(iter(got.values()))[1]["csrf"]
+    for key, (url, data, *rest) in forms(client(root).get("/todo").text).items():
+        got[key] = (url, {**data, "csrf": token}, *rest)
+    before = files(root)
+    for key, f in got.items():
+        r = press(c, f, text="words")
+        assert r.status_code == 200 and "dry run, nothing changed" in r.text, key
+    assert files(root) == before and len({v for v, _ in got}) == 14
+
+
+def test_forged_requests_do_nothing(proj):
+    root, ids, _ = proj
+    c = client(root)
+    url, data, *_ = forms(c.get("/todo").text)["approve", ids["gate"]]
+    before = files(root / "campaigns")
+    assert c.post(url, content=urlencode({**data, "csrf": "é"})).status_code == 403
+    assert c.post(url, content=b"\xff\xfe").status_code == 403
+    assert c.post(url, content=b"a" * 70000).status_code == 413
+    assert c.get(url, follow_redirects=False).status_code == 303
+    for host in ("evil.example", "127.0.0.1.evil.example", "[::1]evil", "localhost:x"):
+        assert c.post(url, content=urlencode(data), headers={"host": host}).status_code == 400, host
+    assert c.get("/todo", headers={"host": "[::1]:99"}).status_code == 200
+    for bad in (ids["task"], "../..", "x" * 500):     # not a gate, not an id
+        assert c.post(f"/act/approve?ref={bad}", content=urlencode(data)).status_code == 409, bad
+    assert show(root, ids["gate"])["status"] == "open" and show(root, ids["task"])["status"] == "open"
+    assert files(root / "campaigns") == before
+
+
+def test_login_on_a_non_loopback_bind(proj):
+    root, ids, _ = proj
+    cfg = root / ".heliograph" / "dashboard.yaml"
+    cfg.write_text("bind: 0.0.0.0:7340\npublic_url: http://home.test:7340\n")
+    with pytest.raises(ValueError):
+        create_app(root)
+    cfg.write_text(cfg.read_text() + "auth:\n  token_file: token\n")
+    (root / "token").write_text("\n")
+    with pytest.raises(ValueError):
+        create_app(root)
+    (root / "token").write_text("s3cret\n")
+    c = TestClient(create_app(root), base_url="http://home.test:7340")
+    assert c.get("/todo").status_code == 401 and c.get("/api/snapshot").status_code == 401
+    assert c.post("/act/approve?ref=x").status_code == 401
+    assert c.get("/login?t=no", follow_redirects=False).status_code == 401
+    r = c.get("/login?t=s3cret", follow_redirects=False)
+    assert r.status_code == 303 and "HttpOnly" in r.headers["set-cookie"]
+    assert c.get("/todo").status_code == 200
+
+
+def test_web_and_bot_close_once_and_the_bot_edits(proj, tmp_path):
+    root, ids, _ = proj
+    gid = ids["gate"]
+    bot = Bridge(Recorder(), default_br(root), "owner",
+                 tmp_path / "state.json", campaigns_dir=root / "campaigns", meta=root, initiatives=["*"],
+                 gh=lambda args, cwd=None: None)
+    bot.push_gates()
+    c = client(root)
+    f = forms(c.get("/todo").text)["approve", gid]
+    with ThreadPoolExecutor(8) as pool:
+        codes = sorted(r.status_code for r in pool.map(lambda _: press(c, f), range(8)))
+    assert codes == [200] + [409] * 7 and len(audit(root)) == 8
+    bot.push_gates()
+    edits = [text for _, text in bot.ch.edits]
+    assert len(edits) == 1 and edits[0].endswith("closed via dashboard: approved")
+
+
+class Recorder(FileChannel):
+    def __init__(self):
+        self.n, self.edits = 0, []
+
+    def send(self, text, actions=None, ref=None, force_reply=False):
+        self.n += 1
+        return str(self.n)
+
+    def edit(self, ref, text, actions=None):
+        self.edits.append((ref, text))
+        return ref

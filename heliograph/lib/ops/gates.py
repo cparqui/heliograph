@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import logging
+import os
 import re
+import tempfile
+from pathlib import Path
 from typing import Any, Callable
 
 from . import STALE, Outcome, act
@@ -22,6 +27,39 @@ def is_stale(g: dict | None, h: str) -> bool:
     return not g or g.get("status") != "open" or gate_hash(g) != h
 
 
+@contextlib.contextmanager
+def locked(meta: str | Path | None):
+    """Held around "is it still what was shown?" plus the change, by every front end of one project. Not reentrant.
+
+    Minor choice: the lock file is in the temp directory (the front ends run on one machine), so taking it changes
+    nothing in the project, in dry run or otherwise, and works when the project is on NFS. None: no lock.
+    """
+    if meta is None:
+        yield
+        return
+    key = hashlib.sha256(str(Path(meta).resolve()).encode()).hexdigest()[:16]
+    path = os.path.join(tempfile.gettempdir(), f"heliograph-gates-{os.getuid()}-{key}.lock")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def merge_refusal(n: str | int, repo: str, state: str | None, mergeable: str | None = None) -> str | None:
+    """Why a merge gate whose PR is in this state cannot be approved; None when merged."""
+    if state == "MERGED":
+        return None
+    if state is None:
+        return f"could not check whether PR #{n} is merged (gh unavailable)"
+    if state == "CLOSED":
+        return f"PR #{n} was closed without merging; request a revision instead"
+    if mergeable == "CONFLICTING":
+        return f"PR #{n} has merge conflicts; the integrator must be re-dispatched, do not merge it"
+    return f"PR #{n} is still OPEN: merge it first on GitHub (`gh pr merge {n} -R {repo} --merge`)"
+
+
 def current(br: Callable[..., Any], gid: str) -> dict | None:
     res = br("show", gid)
     return res[0] if isinstance(res, list) and res else res or None
@@ -32,8 +70,10 @@ def close(br: Callable[..., Any], gid: str, reason: str) -> Outcome:
 
 
 def comment(br: Callable[..., Any], iid: str, actor: str, message: str) -> Outcome:
+    # a leading "-" would be read as a flag
+    said = [f"--message={message}"] if message.startswith("-") else ["--message", message]
     return act(f"br comments add {iid} --actor {actor} --message {message!r}",
-               lambda: br("comments", "add", iid, "--actor", actor, "--message", message, json=False))
+               lambda: br("comments", "add", iid, "--actor", actor, *said, json=False))
 
 
 def check_merged(gh: Callable[[list], str], pr: str | int, repo: str | None = None) -> Outcome:
@@ -75,7 +115,8 @@ def covered_prs(g: dict) -> list[tuple[str, str]]:
 
 
 def approve_merged(br: Callable[..., Any], gh: Callable[[list], str | None],
-                   wanted: Callable[[dict], bool] = lambda g: True) -> list[tuple[dict, str]]:
+                   wanted: Callable[[dict], bool] = lambda g: True,
+                   meta: str | Path | None = None) -> list[tuple[dict, str]]:
     """Close every open build/feature merge gate whose PRs are all merged, as `approved: merged PR <url>`.
 
     Only ever approves: an open or closed-unmerged PR (or one `gh` cannot read) leaves its gate as it is, and nothing
@@ -97,11 +138,12 @@ def approve_merged(br: Callable[..., Any], gh: Callable[[list], str | None],
             prs = covered_prs(g)
             if not prs or not all(check_merged(gh, n, repo).ok for repo, n in prs):
                 continue
-            if is_stale(current(br, g["id"]), gate_hash(g)):     # changed or answered while we asked GitHub
-                continue
             reason = "approved: merged PR " + ", ".join(f"https://github.com/{repo}/pull/{n}" for repo, n in prs)
-            if not close(br, g["id"], reason).would:
-                done.append((g, reason))
+            with locked(meta):
+                if is_stale(current(br, g["id"]), gate_hash(g)):     # changed or answered while we asked GitHub
+                    continue
+                if not close(br, g["id"], reason).would:
+                    done.append((g, reason))
         except Exception:  # noqa: BLE001
             log.warning("could not approve merge gate %s", row.get("id"), exc_info=True)
     return done

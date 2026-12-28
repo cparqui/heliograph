@@ -1,4 +1,8 @@
-"""GET-only web app. htmx is vendored (static/htmx.min.js, 2.0.4) and loaded, but unused until D2.
+"""The web app. GET only reads; a POST to /act/<verb> presses a button (actions.py).
+
+Forms work without JavaScript. Every request needs an allowed Host name, every POST the CSRF token, and on a bind that
+is not loopback everything needs the login cookie. htmx is vendored (static/htmx.min.js, 2.0.4) and loaded, but
+unused until D2.
 
 Minor choice: no hx-boost. A boosted click is a background request: leaving while a slow page (/todo) is still
 loading aborts it and shows as a failed request, and the browser never sees a page load. Plain links do neither.
@@ -12,9 +16,11 @@ the server's lifespan (tests) there is no background thread and everything is re
 """
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import re
+import secrets
 import threading
 import time
 import unicodedata
@@ -22,9 +28,10 @@ from bisect import bisect_right
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import NamedTuple
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, Response
 from jinja2 import Environment
 from markupsafe import Markup, escape
@@ -32,7 +39,10 @@ from markupsafe import Markup, escape
 from campaign import guide
 from ops import dry_run
 
+from .actions import CLEARING, LABELS, TEXT_LABELS, Actions, Result
+from .cards import Builder, campaign_buttons, park_buttons
 from .model import Project, clean, close_mirrors
+from .settings import Settings
 
 log = logging.getLogger(__name__)
 # any letter, not only ASCII: identity names are multilingual, and a project prefix may hold "_".
@@ -67,13 +77,27 @@ PAGE = Environment(autoescape=True).from_string("""<!doctype html><meta charset=
 <form action="/search"><input name="q" placeholder="id or title"></form> <small>{{usage}}</small></nav>
 {% if dry %}<p class=banner>DRY RUN: nothing will be changed</p>{% endif %}
 {% for e in errors %}<p class=error>{{e}}</p>{% endfor %}
+{% if result %}<div class=outcome><p><b>{{result.label}}</b> {{result.ref}}: {{result.message}}</p>
+{% if result.next %}<p>{{result.next}}</p>{% endif %}{% if result.would %}<p>It would have run:</p>
+<ul>{% for w in result.would %}<li><code>{{w}}</code></li>{% endfor %}</ul>{% endif %}{{result.buttons}}</div>{% endif %}
 <h1>{{title}}</h1>{% if age %}<p><small>as of {{age}}s ago</small></p>{% endif %}{% for head, rows in sections %}
 {% if head == "Earlier" %}<details><summary>Earlier</summary>{% else %}<h2>{{head}}</h2>{% endif %}
 <ul>{% for r in rows %}<li>{{r}}</li>{% else %}<li>none</li>{% endfor %}</ul>
 {% if head == "Earlier" %}</details>{% endif %}{% endfor %}""")
 
 CSS = ("body{font:15px sans-serif;max-width:60em;margin:auto;padding:1em}nav form{display:inline}"
-       "li{white-space:pre-wrap;overflow-wrap:anywhere}.banner{background:#fd6;padding:.5em}.error{color:#b00}")
+       "li{white-space:pre-wrap;overflow-wrap:anywhere}.banner{background:#fd6;padding:.5em}.error{color:#b00}"
+       ".card,.card li{white-space:normal}.card{margin-bottom:1.5em}.card pre,.card p{white-space:pre-wrap;margin:.3em 0}"
+       ".card form,.outcome form{display:inline-block;margin:.3em .5em .3em 0;vertical-align:top}textarea{display:block}"
+       ".outcome{border:2px solid #777;padding:0 .8em}")
+
+FORMS = Environment(autoescape=True).from_string("""{% for b in buttons %}<form method="post" action="/act/{{b.verb}}?ref={{b.ref|urlencode}}&back={{back|urlencode}}" data-action="{{b.verb}}" data-ref="{{b.ref}}"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="h" value="{{b.h}}">{% if b.verb in texts %}<label>{{texts[b.verb]}} <textarea name="text" rows="2" cols="40"></textarea></label>{% endif %}<button>{{labels[b.verb]}}</button></form>{% endfor %}""")
+
+CARD = Environment(autoescape=True).from_string("""<div class=card><p>{{head}}</p><p><small>{{badge}}</small></p>
+{% if desc %}<p>{{desc}}</p>{% endif %}{% for l in lines %}<p>{{l}}</p>{% endfor %}
+{% for name, text in blocks %}<details open><summary>{{name}}</summary><pre>{{text}}</pre></details>{% endfor %}
+{% if pr %}<p><a href="{{pr[0]}}" rel="noreferrer">{{pr[1]}}</a></p>{% endif %}{{forms}}
+{% if steps %}<details><summary>Do it by hand</summary><ol>{% for s in steps %}<li><p>{{s}}</p></li>{% endfor %}</ol></details>{% endif %}</div>""")
 
 
 def as_json(data, status=200) -> Response:
@@ -157,11 +181,20 @@ def decision(line: str) -> str:
 class Snap(NamedTuple):
     view: object
     todo: list
+    cards: dict
     at: float
 
 
-def create_app(meta) -> FastAPI:
-    latest: dict = {"snap": None}
+# minor choice: far more than any form of ours; a larger body is refused unread
+MAX_BODY = 64 * 1024
+CSP = "default-src 'self'; img-src data:; form-action 'self'; frame-ancestors 'none'"
+
+
+def create_app(meta, gh=None) -> FastAPI:
+    settings = Settings(meta)      # raises when the bind needs a token and there is none
+    actions = Actions(meta, gh)
+    csrf = secrets.token_urlsafe(32)
+    latest: dict = {"snap": None, "acted": 0.0}
     stop, ready = threading.Event(), threading.Event()
     worker: list[threading.Thread] = []
 
@@ -170,7 +203,8 @@ def create_app(meta) -> FastAPI:
             began = time.monotonic()
             try:
                 v = View()
-                latest["snap"] = Snap(v, v.p.todo(), began)
+                todo = v.p.todo()
+                latest["snap"] = Snap(v, todo, v.cards(todo), began)
             except Exception:  # noqa: BLE001 - keep refreshing; requests fall back to reading the project
                 log.exception("snapshot refresh failed")
                 latest["snap"] = None
@@ -195,7 +229,8 @@ def create_app(meta) -> FastAPI:
         if not worker:
             return None
         ready.wait(timeout=60)
-        return latest["snap"]
+        s = latest["snap"]
+        return s if s and s.at > latest["acted"] else None     # never show what an action has just changed
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
@@ -250,28 +285,51 @@ def create_app(meta) -> FastAPI:
             return any(m.group()[a:b] == iid for m in TOKEN.finditer(readable(camp))
                        for a, b in find_ids(m.group(), self.urls, self.longest))
 
+        def cards(self, todo: list) -> dict:
+            builder = Builder(self, actions)
+            return {(t["kind"], str(t["ref"])): builder.card(t) for t in todo}
+
+        def forms(self, buttons: list, back: str) -> Markup:
+            return Markup(FORMS.render(buttons=buttons, back=back, csrf=csrf, labels=LABELS, texts=TEXT_LABELS))
+
+        def render_card(self, c: dict, back: str) -> Markup:
+            link = self.link
+            return Markup(CARD.render(head=link(c["head"]), badge=c["badge"], desc=link(c["desc"]),
+                                      lines=[link(x) for x in c["lines"]], pr=c["pr"],
+                                      blocks=[(link(n), link(x)) for n, x in c["blocks"]],
+                                      steps=[link(x) for x in c["steps"]], forms=self.forms(c["buttons"], back)))
+
+        def todo_cards(self, items: list, built: dict, back: str) -> list:
+            """(section, card) of every item not already settled from this page."""
+            settled = {(e.get("ref"), e.get("hash")) for e in actions.history() if e.get("ok") and e.get("cleared")}
+            builder, out = Builder(self, actions), []
+            for t in items:
+                c = built.get((t["kind"], str(t["ref"]))) or builder.card(t)
+                # a stopped item stays listed until the runner moves its record on: it is settled, so leave it out
+                if c["kind"] == "parked" and any((c["ref"], b["h"]) in settled for b in c["buttons"]):
+                    continue
+                out.append((t["section"], self.render_card(c, back)))
+            return out
+
         def waiting_todo(self) -> list[dict]:
             s = snapshot()
             return s.todo if s else self.p.todo()
 
-        def page(self, title, sections, status=200, todo=None, age=0):
+        def page(self, title, sections, status=200, todo=None, age=0, result=None):
             todo = self.waiting_todo() if todo is None else todo
             now = Project(meta)      # this view may be the shared snapshot: collect new errors apart from it
             usage = now.usage()
             html = PAGE.render(title=self.link(title), name=clean(title), dry=dry_run(), usage=usage, age=age,
                                waiting=sum(t["section"] != "earlier" for t in todo),
-                               sections=[(h, [self.link(r) for r in rows]) for h, rows in sections],
+                               sections=[(h, [r if isinstance(r, Markup) else self.link(r) for r in rows])
+                                         for h, rows in sections],
+                               result=result,
                                errors=[self.link(e) for e in dict.fromkeys(self.p.errors + now.errors)])
-            return HTMLResponse(html, status, headers={"Content-Security-Policy": "default-src 'self'; img-src data:"})
+            return HTMLResponse(html, status, headers={"Content-Security-Policy": CSP, "X-Frame-Options": "DENY",
+                                                       "Cache-Control": "no-store"})
 
         def missing(self, what):
             return self.page("Not found", [("", [f"no such {what}"])], 404)
-
-        def card(self, t: dict) -> str:
-            desc = str(self.issues.get(t["ref"], {}).get("description") or "").strip().split("\n")[0]
-            lines = [f"{t['ref']} [{t['kind']}] {t['title']} (unblocks {t.get('unblocks') or 0})", desc,
-                     *map(str, t.get("steps") or [])]
-            return "\n".join(x for x in lines if x)
 
         def epics_of(self, camp: dict) -> list[str]:
             # several nodes (charter, gate, experiment) share an epic: list and count it once
@@ -301,6 +359,75 @@ def create_app(meta) -> FastAPI:
     def fields(d: dict) -> list[str]:
         return [f"{k}: {readable(v)}" for k, v in d.items()]
 
+    def refuse(status: int, why: str) -> Response:
+        return Response(why + "\n", status, media_type="text/plain")
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        if not settings.host_allowed(request.headers.get("host", "")):
+            return refuse(400, "this Host name is not allowed")
+        if settings.login and request.url.path != "/login" and not settings.cookie_ok(request.cookies.get(settings.COOKIE)):
+            return refuse(401, "log in first: open /login?t=<token>")
+        return await call_next(request)
+
+    @app.get("/login")
+    def login(t: str = ""):
+        if not settings.login:
+            return Response(status_code=303, headers={"Location": "/todo"})
+        if not settings.token_ok(t):
+            return refuse(401, "wrong token")
+        r = Response(status_code=303, headers={"Location": "/todo", "Cache-Control": "no-store"})
+        r.set_cookie(settings.COOKIE, settings.session, httponly=True, samesite="lax", max_age=30 * 86400)
+        return r
+
+    def shown(res: Result, back: str):
+        """The page the button was on, fresh, with the outcome on top."""
+        v = View()
+        status = 409 if res.stale else 200
+        buttons = []
+        if res.out.ok and res.verb in ("campaign-approve", "start", "pause", "resume", "stop"):
+            try:
+                buttons = [b for b in campaign_buttons(actions.root(), res.ref) if b["verb"] in res.out.next_verbs
+                           or (b["verb"], res.verb) in (("start", "campaign-approve"), ("resume", "pause"), ("pause", "start"))]
+            except Exception:  # noqa: BLE001 - the outcome still shows
+                log.warning("no next buttons for %s", res.ref, exc_info=True)
+        result = {"label": LABELS.get(res.verb, res.verb), "ref": v.link(res.ref), "message": v.link(res.out.message),
+                  "next": v.link(res.next_step) if res.out.ok else "", "would": [v.link(w) for w in res.out.would],
+                  "buttons": v.forms(buttons, back)}
+        kind, _, key = back.partition(":")
+        if kind == "c" and key in v.camps:
+            return campaign_page(v, key, status, result)
+        if kind == "i" and key in v.issues:
+            return issue_page(v, key, status, result)
+        items = v.p.todo()
+        return todo_page(v, items, {}, status=status, result=result)
+
+    @app.get("/act/{verb}")
+    def press_by_get(verb: str):     # GET never acts: a followed or reloaded address just shows the list
+        return Response(status_code=303, headers={"Location": "/todo"})
+
+    @app.post("/act/{verb}")
+    async def press(verb: str, request: Request, ref: str = "", back: str = "todo"):
+        if verb not in LABELS:
+            return refuse(404, "no such action")
+        body = b""
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_BODY:
+                return refuse(413, "too large")
+        try:
+            form = {k: v[0] for k, v in parse_qs(body.decode("utf-8", "replace"), max_num_fields=20).items()}
+        except ValueError:
+            return refuse(400, "bad form")
+        if not hmac.compare_digest(form.get("csrf", "").encode(), csrf.encode()):
+            return refuse(403, "nothing was done: the page is out of date (reload it) or the request is not from it")
+
+        def work():
+            res = actions.press(verb, ref, form.get("h", ""), form.get("text", ""))
+            latest["acted"] = time.monotonic()
+            return shown(res, back)
+        return await run_in_threadpool(work)
+
     @app.get("/style.css")
     def style():
         return Response(CSS, media_type="text/css")
@@ -322,15 +449,44 @@ def create_app(meta) -> FastAPI:
     def api_snapshot():
         return as_json(Project(meta).snapshot())
 
+    def todo_page(v, items, built, age=0, status=200, result=None):
+        cards = v.todo_cards(items, built, "todo")
+        sections = [(name, [m for key_, m in cards if key_ == key]) for key, name in
+                    (("needs", "Needs you now"), ("stopped", "Stopped"), ("earlier", "Earlier"))]
+        cleared = [f"{e.get('time', '')[11:16]} {LABELS.get(e.get('verb'), e.get('verb'))} {e.get('ref')}: {e.get('outcome')}"
+                   for e in actions.history() if e.get("ok") and e.get("cleared") and e.get("verb") in CLEARING]
+        if cleared:
+            sections.append(("Cleared today", cleared))
+        return v.page("Todo", sections, status, todo=items, age=age, result=result)
+
+    def campaign_page(v, cid, status=200, result=None):
+        d = v.camps.get(cid)
+        if d is None:
+            return v.missing("campaign")
+        back = f"c:{cid}"
+        controls, cards = [], []
+        try:
+            buttons = campaign_buttons(actions.root(), cid)
+            controls = [v.forms(buttons, back)] if buttons else []
+            items = v.p.todo()
+            # the campaign's own card would repeat the controls above
+            mine = [t for t in items if str(t["ref"]) != cid and v.belongs(t, cid, v.epics_of(d))]
+            cards = [m for _, m in v.todo_cards(mine, {}, back)]
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - a broken campaign still has its page
+            v.p.errors.append(f"{cid}: {str(e)[:300]}")
+        epics = [v.row(e) for e in v.epics_of(d)]
+        return v.page(cid, [("Controls", controls), ("Waiting on you", cards), ("Epics", epics),
+                            ("Campaign", fields(d["campaign"])), ("State", fields(d["state"])),
+                            ("Decisions", list(map(decision, d["decisions"])))], status, result=result)
+
     @app.get("/")
     @app.get("/todo")
     def todo():
         s = snapshot()
-        v = s.view if s else View()
-        items = s.todo if s else v.p.todo()
-        return v.page("Todo", [(name, [v.card(t) for t in items if t["section"] == key]) for key, name in
-                               (("needs", "Needs you now"), ("stopped", "Stopped"), ("earlier", "Earlier"))], todo=items,
-                      age=int(time.monotonic() - s.at) if s else 0)
+        if s:
+            return todo_page(s.view, s.todo, s.cards, int(time.monotonic() - s.at))
+        v = View()
+        return todo_page(v, v.p.todo(), {})
 
     @app.get("/campaigns")
     def campaigns():
@@ -341,13 +497,7 @@ def create_app(meta) -> FastAPI:
 
     @app.get("/campaigns/{cid}")
     def campaign(cid: str):
-        v = View()
-        d = v.camps.get(cid)
-        if d is None:
-            return v.missing("campaign")
-        epics = [v.row(e) for e in v.epics_of(d)]
-        return v.page(cid, [("Epics", epics), ("Campaign", fields(d["campaign"])), ("State", fields(d["state"])),
-                            ("Decisions", list(map(decision, d["decisions"])))])
+        return campaign_page(View(), cid)
 
     @app.get("/epics")
     def epics():
@@ -377,7 +527,9 @@ def create_app(meta) -> FastAPI:
     @app.get("/i/{iid}")
     @app.get("/beads/{iid}")
     def bead(iid: str):
-        v = View()
+        return issue_page(View(), iid)
+
+    def issue_page(v, iid, status=200, result=None):
         if iid in v.deleted:
             return v.page(iid, [("Deleted issue", fields(v.deleted[iid]))])
         if iid not in v.issues:
@@ -391,8 +543,19 @@ def create_app(meta) -> FastAPI:
         refs = [c for c, x in v.camps.items() if v.holds(x["campaign"], iid)]
         runs = [f"{k} {x.get('worker', '')} {x.get('action', '')}" for k, x in v.runs.items() if x.get("task_id") == iid]
         said = [f"{c.get('author')} {c.get('created_at')}\n{c.get('text')}" for c in comments if isinstance(c, dict)]
-        return v.page(iid, [("Issue", fields(d)), *links, ("Children", kids), ("Comments", said),
-                            ("Campaigns", refs), ("Dispatches", runs)])
+        cards = []
+        try:
+            items = v.p.todo()
+            mine = [t for t in items if iid in (str(t["ref"]), t.get("task"), t.get("epic") if t["kind"] == "parked" else None)]
+            # an open gate of the owner's that the Todo list leaves out still has its actions here
+            if not mine and v.issues[iid].get("issue_type") == "gate" and v.issues[iid].get("status") == "open" \
+                    and actions.in_scope(v.issues[iid] | d):
+                mine = [{"ref": iid, "kind": "gate", "title": d.get("title", ""), "section": "needs"}]
+            cards = [m for _, m in v.todo_cards(mine, {}, f"i:{iid}")]
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - the issue itself still shows
+            v.p.errors.append(f"actions: {str(e)[:300]}")
+        return v.page(iid, [("Actions", cards), ("Issue", fields(d)), *links, ("Children", kids), ("Comments", said),
+                            ("Campaigns", refs), ("Dispatches", runs)], status, result=result)
 
     @app.get("/agents/{name}")
     def agent(name: str):

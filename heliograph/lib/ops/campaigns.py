@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Callable
 
-from campaign import guide
+from campaign import guide, store as cstore
 
 from . import STALE, Outcome, act
 
 Run = Callable[[list], str]
+log = logging.getLogger(__name__)
 
 
 def item_hash(root: Path, ref: str, verb: str) -> str | None:
@@ -48,6 +50,34 @@ def stop(run: Run, cid: str) -> Outcome:
 
 def pause(cdir: Path, note: str) -> Outcome:
     return act(f"write {cdir / 'PAUSE'}", lambda: (cdir / "PAUSE").write_text(note), ("u",))
+
+
+def wake(root: Path, run_campaign: Callable[[str], object], gid: str | None = None, ref: str | None = None) -> None:
+    """Start the runner again for a campaign that gave up waiting on this gate or item (the tick does the same)."""
+    for cid in cstore.list_ids(root) if root.is_dir() else []:
+        try:
+            st = cstore.load_state(root / cid)
+            if st.get("status") != "halted" or not cstore.awaiting_human(st) or cstore.control(root / cid):
+                continue
+            if (gid and any(e.get("gate") == gid for e in st.get("awaited") or [])) or (ref and ref in st.get("items", {})):
+                run_campaign(cid)
+                return
+        except Exception:  # noqa: BLE001 - the answer is recorded; the next tick can still restart it
+            log.warning("could not restart campaign %s", cid)
+
+
+def lab_root(root: Path, meta: Path) -> Path:
+    """Lab repo: `lab_root` in a campaign budget (newest first), else $HELIOGRAPH_LAB_ROOT / sibling."""
+    for cid in sorted(cstore.list_ids(root) if root.is_dir() else [], reverse=True):
+        try:
+            camp = cstore.load_campaign(root / cid)
+        except Exception:  # noqa: BLE001
+            continue
+        for b in [camp.get("budget")] + [i.get("budget") for i in camp.get("items") or []]:
+            if isinstance(b, dict) and b.get("lab_root"):
+                return Path(str(b["lab_root"])).expanduser()
+    from experiment.driver import resolve_lab_root
+    return resolve_lab_root(None, meta)
 
 
 def launch(meta: Path, cdir: Path, cid: str) -> Outcome:
