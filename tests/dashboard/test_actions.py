@@ -1,4 +1,5 @@
 """D3: the buttons. Real br on the seeded project; gh is faked; no worker or campaign runner is really started."""
+import asyncio
 import json
 import os
 import re
@@ -423,3 +424,96 @@ def test_approve_and_revise_at_once_close_the_gate_once(proj):
     assert codes == [200] + [409] * 7
     log = audit(root)      # every line parses
     assert len(log) == 8 and sum(e["ok"] for e in log) == 1
+
+
+# -- round 3 findings ---------------------------------------------------------
+def park_form(root, verb, ref):
+    return forms(client(root).get("/campaigns/c-demo-2").text + client(root).get("/todo").text)[verb, ref]
+
+
+def set_record(root, ref, **fields):
+    f = root / "campaigns" / "c-demo-2" / "state.json"
+    st = json.loads(f.read_text())
+    st["items"][ref].update(fields)
+    f.write_text(json.dumps(st))
+
+
+@pytest.mark.parametrize("record", [{"seen": {"epic": 0, "task": 0}}, {"parked_at": "2026-01-01T00:00:00Z"}, {}])
+def test_a_question_answered_in_telegram_is_refused_on_the_web(proj, record):
+    root, ids, _ = proj
+    set_record(root, ids["asking"], **record)
+    c, gh = client(root), Gh()
+    shown_before = forms(c.get("/todo").text)["answer", ids["asking"]]
+    default_br(root)("comments", "add", ids["question"], "--actor", "owner", "--message", "blue", json=False)
+    r = press(c, shown_before, text="green")
+    assert r.status_code == 409 and "this changed" in r.text
+    assert [x["text"] for x in show(root, ids["question"])["comments"]] == ["blue"]
+    assert ("answer", ids["asking"]) not in forms(c.get("/todo").text)
+
+
+def test_an_answered_question_stays_answered_the_next_day(proj, monkeypatch):
+    root, ids, _ = proj
+    set_record(root, ids["asking"], parked_at="2026-01-01T00:00:00Z", seen={"epic": 0, "task": 0})
+    sent = []
+    monkeypatch.setattr("dashboard.actions.Actions._dispatch", lambda self, argv: sent.append(argv) or "")
+    c = client(root)
+    form = forms(c.get("/todo").text)["accept-defaults", ids["asking"]]
+    assert press(c, form).status_code == 200
+    log = root / ".heliograph" / "dashboard-actions.jsonl"
+    log.write_text(re.sub(r'"time": "\d{4}-\d\d-\d\d', '"time": "2026-01-02', log.read_text()))
+    assert press(c, form).status_code == 409 and len(sent) == 1
+    assert len(show(root, ids["question"])["comments"]) == 1
+
+
+def test_nothing_is_done_when_it_cannot_be_logged(proj):
+    root, ids, _ = proj
+    c = client(root)
+    form = forms(c.get("/todo").text)["approve", ids["gate"]]
+    (root / ".heliograph" / "dashboard-actions.jsonl").mkdir(parents=True)
+    r = press(c, form)
+    assert "nothing was done" in r.text and show(root, ids["gate"])["status"] == "open"
+
+
+def test_a_body_cut_short_is_not_an_error(proj):
+    root, _, _ = proj
+    app = create_app(root, gh=Gh())
+    sent = []
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": "/act/approve", "raw_path": b"/act/approve",
+             "query_string": b"ref=x", "headers": [(b"host", b"localhost")], "scheme": "http",
+             "server": ("127.0.0.1", 7340), "client": ("127.0.0.1", 1), "root_path": "", "http_version": "1.1"}
+    asyncio.run(app(scope, receive, send))
+    assert sent[0]["status"] == 400
+
+
+def test_the_login_token_is_taken_out_of_the_logged_address(proj):
+    root, _, _ = proj
+    (root / "tok").write_text("sekret-token\n")
+    (root / ".heliograph" / "dashboard.yaml").write_text("bind: 0.0.0.0:7340\nauth:\n  token_file: tok\n")
+    app, seen = create_app(root, gh=Gh()), []
+
+    async def outer(scope, receive, send):
+        await app(scope, receive, send)
+        seen.append(scope.get("query_string"))     # what an access log reads
+
+    for base, status in ((BASE, 303), ("http://evil.example", 400)):
+        r = TestClient(outer, base_url=base).get("/login?t=sekret-token", follow_redirects=False)
+        assert r.status_code == status
+    assert seen == [b"t=hidden", b"t=hidden"]
+
+
+def test_dry_run_does_not_say_it_was_done(proj, monkeypatch):
+    root, ids, _ = proj
+    monkeypatch.setenv(ops.ENV, "1")
+    c = client(root)
+    got = forms(c.get("/todo").text)
+    for key in (("approve", ids["gate"]), ("retry", ids["stuck"])):
+        r = press(c, got[key])
+        assert "dry run, nothing changed" in r.text, key
+        assert "Approved." not in r.text and "retry recorded" not in r.text, key

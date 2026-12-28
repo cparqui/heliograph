@@ -176,8 +176,8 @@ class Actions:
         return guide.gate_notes(it, g, br)
 
     # -- the audit log -------------------------------------------------------
-    def history(self) -> list[dict]:
-        """Today's entries of the audit log."""
+    def history(self, every: bool = False) -> list[dict]:
+        """Today's entries of the audit log, or all of them."""
         try:
             lines = (self.meta / AUDIT).read_text(errors="replace").splitlines()
         except OSError:
@@ -186,16 +186,39 @@ class Actions:
         for line in lines:
             try:
                 e = json.loads(line)
-                if str(e["time"]).startswith(today):
+                if every or str(e["time"]).startswith(today):
                     out.append(e)
             except (ValueError, TypeError, KeyError):
                 continue
         return out
 
-    def done(self, ref: str, h: str, verbs: tuple, within: float | None = None) -> bool:
-        return any(e.get("ok") and e.get("object") == ref and e.get("hash") == h and e.get("verb") in verbs
-                   and (within is None or time.time() - datetime.fromisoformat(e["time"]).timestamp() < within)
-                   for e in self.history())
+    def done(self, ref: str, h: str, verbs: tuple, since: float | None = None) -> bool:
+        """Whether this was pressed with success, at any time or since `since` (a timestamp)."""
+        for e in self.history(every=True):
+            if e.get("ok") and e.get("object") == ref and e.get("hash") == h and e.get("verb") in verbs:
+                try:
+                    if since is None or datetime.fromisoformat(e["time"]).timestamp() >= since:
+                        return True
+                except (ValueError, TypeError):
+                    continue
+        return False
+
+    def acted(self, br, ref: str) -> str | None:
+        """What was already done to a stopped item (in Telegram, by hand or here) and is not yet picked up."""
+        actor = config.load(self.meta).get("actor", "campaign")
+        return opparks.acted(br, self.root(), ref, self.owner(), actor)
+
+    def loggable(self) -> bool:
+        """Whether a line can be added to the audit log. Creates nothing."""
+        f = self.meta / AUDIT
+        try:
+            if f.exists():
+                os.close(os.open(f, os.O_RDWR | os.O_APPEND))
+                return True
+            d = next(p for p in f.parents if p.exists())
+            return d.is_dir() and os.access(d, os.W_OK | os.X_OK)
+        except OSError:
+            return False
 
     def record(self, res: Result, h: str) -> None:
         f = self.meta / AUDIT
@@ -221,6 +244,8 @@ class Actions:
                     res.out = no("nothing recorded: the text was empty")
                 elif len(text) > MAX_TEXT:
                     res.out = no(f"nothing recorded: the text is longer than {MAX_TEXT} characters")
+                elif not dry_run() and not self.loggable():
+                    res.out = no(f"nothing was done: the action log ({AUDIT}) cannot be written")
                 elif verb in GATE_VERBS:
                     self._gate(res, h, text)
                 elif verb in CAMPAIGN_VERBS:
@@ -235,11 +260,16 @@ class Actions:
                 log.exception("action %s %s failed", verb, ref)
                 res.out = no(f"failed: {str(e)[:300]}")
             res.cleared = res.cleared and res.out.ok
-            if not dry_run():
+            if dry_run():
+                if res.out.would:      # nothing was done, so do not say what happens next
+                    res.next_step = ""
+            else:
                 try:
                     self.record(res, h)
                 except OSError:
                     log.exception("cannot write the audit log")
+                    res.out = Outcome(res.out.ok, f"{res.out.message} (NOT logged: {AUDIT} could not be written)",
+                                      res.out.next_verbs, res.out.would)
         return res
 
     def _wake(self, would: list, root: Path, gid: str | None = None, ref: str | None = None) -> None:
@@ -252,8 +282,8 @@ class Actions:
         br, gid, verb = self.br(), res.ref, res.verb
         try:
             g = opgates.current(br, gid)
-        except RuntimeError:          # no such issue (any more)
-            log.warning("cannot show %s", gid, exc_info=True)
+        except RuntimeError as e:     # no such issue (any more)
+            log.warning("cannot show %s: %s", gid, str(e).split("\n")[0])
             g = None
         is_gate = bool(g) and g.get("issue_type") == "gate"
         if not is_gate or not self.in_scope(g) or opgates.is_stale(g, h):
@@ -323,7 +353,7 @@ class Actions:
         root, cid, verb = self.root(), res.ref, res.verb
         letter = LETTERS[verb]
         if (verb not in campaign_verbs(root, cid) or opcamp.item_hash(root, cid, letter) != h
-                or (verb == "start" and self.done(cid, h, ("start",), START_GUARD_S))):
+                or (verb == "start" and self.done(cid, h, ("start",), time.time() - START_GUARD_S))):
             res.out = STALE
             return
         run, cdir = default_run(self.meta), root / cid
@@ -345,13 +375,19 @@ class Actions:
 
     def _park(self, res: Result, h: str, text: str) -> None:
         root, ref, verb = self.root(), res.ref, res.verb
-        if (verb not in park_verbs(root, ref) or opcamp.item_hash(root, ref, LETTERS[verb]) != h
-                # the record only moves when the runner reads the answer: do not answer it twice meanwhile
-                or any(self.done(ref, opcamp.item_hash(root, ref, LETTERS[v]), (v,)) for v in PARK_VERBS)):
+        if verb not in park_verbs(root, ref) or opcamp.item_hash(root, ref, LETTERS[verb]) != h:
+            res.out = STALE
+            return
+        br, would = self.br(), []
+        # the record only moves when the runner reads the answer: do not answer it twice meanwhile. The issues say
+        # so for both front ends; the log also covers an answer the driver's rule does not read ("campaign ...")
+        stopped_at = opparks.when(((guide.resolve_ref(root, ref) or ("", {}))[1]).get("parked_at"))
+        since = stopped_at - 1 if stopped_at else None
+        if self.acted(br, ref) or any(self.done(ref, opcamp.item_hash(root, ref, LETTERS[v]), (v,), since)
+                                      for v in PARK_VERBS):
             res.out = STALE
             return
         epic, task, _ = opparks.stopped(root, ref)
-        br, would = self.br(), []
         res.cleared = True
         if verb in ("retry", "drop"):
             mark = opparks.retry if verb == "retry" else opparks.drop

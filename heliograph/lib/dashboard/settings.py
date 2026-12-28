@@ -83,7 +83,7 @@ class Settings:
             port = port[1:]
         else:
             name, _, port = header.partition(":")
-        return name in self.hosts and (not port or port.isdigit())
+        return name in self.hosts and all(c in "0123456789" for c in port)
 
     def token_ok(self, token: str) -> bool:
         return hmac.compare_digest(token.encode("utf-8", "replace"), self.token.encode())
