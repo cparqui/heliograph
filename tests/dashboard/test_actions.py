@@ -23,6 +23,7 @@ import ops  # noqa: E402
 from dashboard import ghview  # noqa: E402
 from channels.base import FileChannel  # noqa: E402
 from channels.bridge import Bridge, default_br  # noqa: E402
+from dashboard.actions import LABELS  # noqa: E402
 from dashboard.app import create_app  # noqa: E402
 from ops import campaigns as opcamp, gates as opgates  # noqa: E402
 from seed_project import seed  # noqa: E402
@@ -336,12 +337,11 @@ def test_revise_closes_with_the_bots_reason(proj):
     root, ids, _ = proj
     c = client(root)
     press(c, forms(c.get("/todo").text)["revise", ids["gate"]], text="split it")
-    assert show(root, ids["gate"])["close_reason"] == "revise: split it"
+    assert show(root, ids["gate"])["close_reason"] == "revise: split it (via dashboard)"
     assert any(x["text"].startswith("[via dashboard] closed") for x in show(root, ids["gate"])["comments"])
 
 
-# Round 4 changed this on purpose: Check merged now does what the bot's button does (it used to close nothing).
-def test_check_merged_only_checks_and_approve_closes(proj):
+def test_check_merged_closes_a_merged_gate_as_the_bot_does(proj):
     root, ids, _ = proj
     gid = ids["build_gate"]
     gh = Gh("OPEN")
@@ -351,9 +351,12 @@ def test_check_merged_only_checks_and_approve_closes(proj):
     assert "still OPEN" in r.text and show(root, gid)["status"] == "open" and not audit(root)[-1]["cleared"]
     gh.state = "MERGED"
     r = press(c, f["check-merged", gid])
-    assert r.status_code == 200 and "is merged; nothing was closed" in r.text and show(root, gid)["status"] == "open"
-    press(c, forms(c.get("/todo").text)["approve", gid])
-    assert show(root, gid)["close_reason"] == "approved: via dashboard"
+    assert r.status_code == 200 and "is merged, so the gate is approved" in r.text and "Cleared today" in r.text
+    g = show(root, gid)
+    assert g["status"] == "closed"
+    assert g["close_reason"] == "approved: merged PR https://github.com/example/demo/pull/1 (via dashboard)"
+    again = press(c, f["check-merged", gid])
+    assert again.status_code == 409 and "this changed" in again.text
 
 
 def test_a_running_campaign_can_be_paused_before_it_is_approved(proj):
@@ -406,7 +409,7 @@ def test_hostile_text_is_recorded_and_shown_safely(proj, text):
     c = client(root)
     r = press(c, forms(c.get("/todo").text)["revise", ids["gate"]], text=text)
     assert r.status_code == 200 and "<script>alert" not in r.text
-    assert show(root, ids["gate"])["close_reason"] == "revise: " + text.replace("\r\n", "\n")
+    assert show(root, ids["gate"])["close_reason"] == "revise: " + text.replace("\r\n", "\n") + " (via dashboard)"
 
 
 def test_bad_text_fields_change_nothing(proj):
@@ -546,10 +549,8 @@ def test_a_build_gate_naming_a_pr_without_a_url_is_not_approved(proj, title):
     c = client(root, gh)
     page = c.get("/todo").text
     assert ("approve", gid) not in forms(page) and "The merge cannot be checked" in page
-    g = show(root, gid)
-    h = opgates.gate_hash(g)
-    token = forms(page)["revise", gid][1]["csrf"]
-    r = press(c, (f"/act/approve?ref={gid}", {"csrf": token, "h": h}))
+    # Approve carries the same hash as the gate's other buttons: a forged Approve press reaches the merge check
+    r = press(c, (f"/act/approve?ref={gid}", forms(page)["revise", gid][1]))
     assert "not approved" in r.text and show(root, gid)["status"] == "open"
 
 
@@ -706,7 +707,7 @@ def test_check_merged_and_links_cover_every_pr(proj):
     page = c.get("/todo").text
     assert "Open PR #1 (example/demo)" in page and "Open PR #2 (example/lib)" in page
     r = press(c, forms(page)["check-merged", gid])
-    assert "PR #1 is merged, PR #2 is merged" in r.text and show(root, gid)["status"] == "open"
+    assert "PR #1 is merged, PR #2 is merged" in r.text and show(root, gid)["status"] == "closed"
 
 
 def test_the_bot_says_a_web_revision_came_from_the_dashboard(proj, tmp_path):
@@ -770,3 +771,85 @@ def test_a_gh_answer_is_reused_until_a_press():
     gh.forget()
     gh(["pr", "view", "1"])
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("rel,label,verb", [("designs/x/{epic}-plan.md", "gate:plan", "approve"),
+                                            ("features/{epic}/charter.yaml", "gate:charter", "approve"),
+                                            ("designs/x/{epic}-plan.md", "gate:plan", "revise")])
+def test_a_document_changed_after_it_was_shown_is_refused(proj, rel, label, verb):
+    root, _, _ = proj
+    br = default_br(root)
+    epic = br("create", "Doc epic", "--type", "epic")["id"]
+    rel = rel.format(epic=epic)
+    doc = root / rel
+    doc.parent.mkdir(parents=True)
+    doc.write_text("the first version\n")
+    gid = br("create", "Approve it", "--type", "gate", "--assignee", "owner", "--parent", epic, "--labels", label,
+             "--description", f"Read {rel}")["id"]
+    c = client(root)
+    page = c.get(f"/i/{gid}").text
+    assert "the first version" in page
+    doc.write_text("the second version\n")
+    r = press(c, forms(page)[verb, gid], text="no")
+    assert r.status_code == 409 and "this changed" in r.text and "the second version" in r.text
+    assert show(root, gid)["status"] == "open"
+    assert press(c, forms(c.get(f"/i/{gid}").text)[verb, gid], text="yes").status_code == 200
+    assert show(root, gid)["status"] == "closed"
+
+
+def test_a_child_epic_added_after_the_plan_was_shown_is_refused(proj):
+    root, ids, _ = proj
+    c = client(root)
+    f = forms(c.get("/todo").text)["approve", ids["gate"]]
+    default_br(root)("create", "A late child", "--type", "epic", "--parent", ids["epic"])
+    assert press(c, f).status_code == 409 and show(root, ids["gate"])["status"] == "open"
+
+
+@pytest.mark.parametrize("cid,verb", [("c-demo-2", "stop"), ("c-demo-1", "start")])
+def test_start_and_stop_appear_under_cleared_today(proj, cid, verb):
+    root, _, _ = proj
+    c = client(root)
+    if verb == "start":
+        press(c, forms(c.get(f"/campaigns/{cid}").text)["campaign-approve", cid])
+    press(c, forms(c.get(f"/campaigns/{cid}").text)[verb, cid])
+    cleared = re.sub(r"<[^>]+>", "", c.get("/todo").text.split("Cleared today")[1])
+    assert f"{LABELS[verb]} {cid}" in cleared
+
+
+def campaign_status(root, status, **more):
+    f = root / "campaigns" / "c-demo-2" / "state.json"
+    f.write_text(json.dumps({**json.loads(f.read_text()), "status": status, **more}))
+
+
+def test_a_finished_campaign_offers_no_retry_or_answer(proj):
+    root, ids, _ = proj
+    c = client(root)
+    old = forms(c.get("/todo").text)["retry", ids["stuck"]]
+    campaign_status(root, "done")
+    page = c.get("/todo").text
+    got = forms(page)
+    for ref in (ids["stuck"], ids["asking"]):
+        assert ("drop", ref) in got
+        assert not [v for v, r in got if r == ref and v != "drop"]
+    assert "no runner will retry this" in page and "retry_parked: true" in page
+    assert press(c, old).status_code == 409
+    r = press(c, got["drop", ids["stuck"]])
+    assert "It leaves the list." in r.text and "within a minute" not in r.text
+
+
+def test_retry_in_a_halted_campaign_says_how_to_run_it(proj):
+    root, ids, _ = proj
+    campaign_status(root, "halted", halted={"reason": "usage"})
+    c = client(root)
+    r = press(c, forms(c.get("/todo").text)["retry", ids["stuck"]])
+    assert "campaign run c-demo-2" in re.sub(r"<[^>]+>", "", r.text) and "within a minute" not in r.text
+
+
+def test_check_merged_in_a_dry_run_says_what_it_would_close(proj, monkeypatch):
+    root, ids, _ = proj
+    monkeypatch.setenv(ops.ENV, "1")
+    gid = ids["build_gate"]
+    c = client(root, Gh("MERGED"))
+    r = press(c, forms(c.get("/todo").text)["check-merged", gid])
+    assert "dry run, nothing changed" in r.text and "br close" in r.text
+    assert show(root, gid)["status"] == "open" and not audit(root)

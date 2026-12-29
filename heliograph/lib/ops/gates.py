@@ -122,7 +122,7 @@ def approve(br: Callable[..., Any], gid: str, h: str, via: str, gh: Callable[[li
     return out
 
 
-def revise(br: Callable[..., Any], gid: str, h: str, text: str, owner: str | None = None, mark: str = "") -> Outcome:
+def revise(br: Callable[..., Any], gid: str, h: str, text: str, owner: str | None = None) -> Outcome:
     """Close the gate as `revise: <text>`. With `owner`, a gate br will not close (open blocker) gets that as a comment
     instead, which the campaign reads too. The caller holds the lock."""
     g = current(br, gid)
@@ -139,7 +139,7 @@ def revise(br: Callable[..., Any], gid: str, h: str, text: str, owner: str | Non
         except Exception:  # noqa: BLE001 - blocked gates cannot be closed
             if not owner:
                 raise
-    out = comment(br, gid, owner, reason + mark)
+    out = comment(br, gid, owner, reason)
     out.state = "blocked"
     return out
 
@@ -155,6 +155,10 @@ def covered_prs(g: dict) -> list[tuple[str, str]]:
     titled = set(re.findall(r"\bPR\s*#(\d+)", g.get("title") or "", re.I))
     repos = sum(str(lb).startswith("repo:") for lb in g.get("labels") or [])
     return prs if titled <= {n for _, n in prs} and len(prs) >= repos else []
+
+
+def merged_reason(prs) -> str:
+    return "approved: merged PR " + ", ".join(f"https://github.com/{repo}/pull/{n}" for repo, n in prs)
 
 
 def approve_merged(br: Callable[..., Any], gh: Callable[[list], str | None],
@@ -181,7 +185,7 @@ def approve_merged(br: Callable[..., Any], gh: Callable[[list], str | None],
             prs = covered_prs(g)
             if not prs or not all(check_merged(gh, n, repo).ok for repo, n in prs):
                 continue
-            reason = "approved: merged PR " + ", ".join(f"https://github.com/{repo}/pull/{n}" for repo, n in prs)
+            reason = merged_reason(prs)
             with locked(meta):
                 if is_stale(current(br, g["id"]), gate_hash(g)):     # changed or answered while we asked GitHub
                     continue
