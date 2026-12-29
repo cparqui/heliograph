@@ -259,7 +259,7 @@ class Bridge:
         if not g or g.get("status") != "closed":
             return
         reason = str(g.get("close_reason") or "")
-        # a Revise close reason is the owner's text alone: the dashboard says so in a comment
+        # a `merged PR` close reason is the same from every front end: the dashboard says so in a comment
         web = "via dashboard" in reason or any(
             isinstance(c, dict) and c.get("author") == "dashboard" and str(c.get("text")).startswith("[via dashboard] closed")
             for c in g.get("comments") or [])

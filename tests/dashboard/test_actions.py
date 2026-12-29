@@ -333,28 +333,39 @@ def test_cleared_today_names_the_item_and_the_audit_names_the_object(proj):
     assert audit(root)[-1]["object"] == ids["gate"]
 
 
-def test_revise_closes_with_the_bots_reason(proj):
+def test_revise_close_reason_says_via_dashboard(proj):
     root, ids, _ = proj
     c = client(root)
     press(c, forms(c.get("/todo").text)["revise", ids["gate"]], text="split it")
-    assert show(root, ids["gate"])["close_reason"] == "revise: split it"
+    assert show(root, ids["gate"])["close_reason"] == "revise: split it (via dashboard)"
     assert any(x["text"].startswith("[via dashboard] closed") for x in show(root, ids["gate"])["comments"])
 
 
-def test_check_merged_reports_and_leaves_the_gate_to_approve(proj):
+def test_check_merged_closes_a_merged_gate_as_the_bot_does(proj):
     root, ids, _ = proj
     gid = ids["build_gate"]
     gh = Gh("OPEN")
     c = client(root, gh)
-    f = forms(c.get("/todo").text)
-    r = press(c, f["check-merged", gid])
+    f = forms(c.get("/todo").text)["check-merged", gid]
+    r = press(c, f)
     assert "still OPEN" in r.text and show(root, gid)["status"] == "open" and not audit(root)[-1]["cleared"]
     gh.state = "MERGED"
-    r = press(c, f["check-merged", gid])
-    assert r.status_code == 200 and "is merged; nothing was closed" in r.text and "Press Approve" in r.text
-    assert show(root, gid)["status"] == "open" and not audit(root)[-1]["cleared"]
-    press(c, forms(c.get("/todo").text)["approve", gid])
-    assert show(root, gid)["close_reason"] == "approved: via dashboard"
+    r = press(c, f)
+    assert r.status_code == 200 and "is merged; approved" in r.text and "Cleared today" in r.text
+    g = show(root, gid)
+    assert g["status"] == "closed" and g["close_reason"].startswith("approved: merged PR https://github.com/")
+    assert any(x["text"] == "[via dashboard] closed with Check merged" for x in g["comments"])
+    assert audit(root)[-1]["verb"] == "check-merged" and audit(root)[-1]["cleared"]
+    assert press(c, f).status_code == 409
+
+
+def test_check_merged_leaves_a_blocked_gate_open(proj):
+    root, ids, _ = proj
+    gid = ids["build_gate"]
+    default_br(root)("dep", "add", gid, ids["task"], json=False)
+    c = client(root, Gh("MERGED"))
+    r = press(c, forms(c.get("/todo").text)["check-merged", gid])
+    assert "nothing was closed" in r.text and show(root, gid)["status"] == "open"
 
 
 def test_a_running_campaign_can_be_paused_before_it_is_approved(proj):
@@ -407,7 +418,7 @@ def test_hostile_text_is_recorded_and_shown_safely(proj, text):
     c = client(root)
     r = press(c, forms(c.get("/todo").text)["revise", ids["gate"]], text=text)
     assert r.status_code == 200 and "<script>alert" not in r.text
-    assert show(root, ids["gate"])["close_reason"] == "revise: " + text.replace("\r\n", "\n")
+    assert show(root, ids["gate"])["close_reason"] == "revise: " + text.replace("\r\n", "\n") + " (via dashboard)"
 
 
 def test_bad_text_fields_change_nothing(proj):
@@ -706,7 +717,9 @@ def test_check_merged_and_links_cover_every_pr(proj):
     page = c.get("/todo").text
     assert "Open PR #1 (example/demo)" in page and "Open PR #2 (example/lib)" in page
     r = press(c, forms(page)["check-merged", gid])
-    assert "PR #1 is merged, PR #2 is merged" in r.text and show(root, gid)["status"] == "open"
+    assert "PR #1 is merged, PR #2 is merged; approved" in r.text
+    reason = show(root, gid)["close_reason"]
+    assert "example/demo/pull/1" in reason and "example/lib/pull/2" in reason
 
 
 def test_the_bot_says_a_web_revision_came_from_the_dashboard(proj, tmp_path):
@@ -954,3 +967,14 @@ def test_a_press_on_a_deleted_issue_is_a_change(proj):
     gone = "pl-nosuch"
     r = press(c, (url.replace(ids["gate"], gone), {**data, **({"ref": gone} if "ref" in data else {})}, *rest))
     assert r.status_code == 409 and "this changed" in r.text
+
+
+def test_the_bot_says_a_web_check_merged_came_from_the_dashboard(proj, tmp_path):
+    root, ids, _ = proj
+    bot = bot_for(root, tmp_path, [])
+    bot.gh = Gh("OPEN")
+    bot.push_gates()
+    c = client(root, Gh("MERGED"))
+    press(c, forms(c.get("/todo").text)["check-merged", ids["build_gate"]])
+    bot.push_gates()
+    assert bot.ch.edits[-1][1].endswith("closed via dashboard: approved")

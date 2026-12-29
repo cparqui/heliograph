@@ -128,12 +128,12 @@ def approve(br: Callable[..., Any], gid: str, h: str, via: str, gh: Callable[[li
 
 def revise(br: Callable[..., Any], gid: str, h: str, text: str, owner: str | None = None,
            note: str = "") -> Outcome:
-    """Close the gate as `revise: <text>`. With `owner`, a gate br will not close (open blocker) gets that as a comment
-    instead (with `note` after it), which the campaign reads too. The caller holds the lock."""
+    """Close the gate as `revise: <text>` plus `note`. With `owner`, a gate br will not close (open blocker) gets that as
+    a comment instead, which the campaign reads too. The caller holds the lock."""
     g = current(br, gid)
     if is_stale(g, h):
         return STALE
-    reason = f"revise: {text}"
+    reason = f"revise: {text}{note}"
     blocked = False
     if owner and dry_run():       # nothing is closed in a dry run, so ask what br would say
         from campaign import outcome
@@ -144,7 +144,7 @@ def revise(br: Callable[..., Any], gid: str, h: str, text: str, owner: str | Non
         except Exception:  # noqa: BLE001 - blocked gates cannot be closed
             if not owner:
                 raise
-    out = comment(br, gid, owner, reason + note)
+    out = comment(br, gid, owner, reason)
     out.state = "blocked"
     return out
 

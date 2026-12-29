@@ -30,8 +30,8 @@ log = logging.getLogger(__name__)
 AUDIT = Path(".heliograph") / "dashboard-actions.jsonl"
 # minor choice: a longer text is refused rather than cut (one command line argument holds about 128k bytes)
 MAX_TEXT = 10000
-# minor choice: added to the comment that records a Revise on a blocked gate. A close reason stays `revise: <text>`,
-# as the bot writes it; a comment beside it says the dashboard closed it.
+# ends a Revise, both as a close reason and as the comment on a blocked gate. The readers of `revise:` only look at the
+# start, so they still get the owner's text.
 VIA = " (via dashboard)"
 # minor choice: a second Start within this long of one is refused; the campaign's state has not moved yet
 START_GUARD_S = 60
@@ -46,8 +46,7 @@ GATE_VERBS = ("approve", "revise", "comment", "check-merged")
 CAMPAIGN_VERBS = ("campaign-approve", "start", "pause", "resume", "stop")
 PARK_VERBS = ("retry", "drop", "answer", "accept-defaults")
 # verbs that settle an item: they appear under "Cleared today"
-# Check merged only reports, so it never clears
-CLEARING = ("approve", "revise", "campaign-approve", "start", "resume", "stop", "resume-worker", *PARK_VERBS)
+CLEARING = ("approve", "check-merged", "revise", "campaign-approve", "start", "resume", "stop", "resume-worker", *PARK_VERBS)
 # what the outcome and "Cleared today" say instead of the command that was run (dry run still lists the commands)
 DONE = {"approve": "approved", "revise": "sent back for revision", "comment": "comment added",
         "campaign-approve": "campaign approved", "start": "campaign started", "pause": "campaign paused",
@@ -390,21 +389,30 @@ class Actions:
         if ex.get("blocked") and verb == "approve":
             res.out = no(outcome.blocked_words(ex["blocked"]))
             return
+        reason = None
         if guide.gate_kind(g) == "build":
             prs = gate_prs(it, g, self.pr_hint(gid))
             if not prs:
                 res.out = no("not approved: no PR, or not every PR, is recorded on this gate, so the merge cannot be checked")
                 return
             if verb == "check-merged":
-                self._check_merged(res, prs, ex)
-                return
+                reason = self._check_merged(res, g, prs, ex)
+                if not reason:
+                    return
         elif verb == "check-merged":
             res.out = no("this gate has no pull request to check")
             return
-        out = opgates.approve(br, gid, h, "dashboard", self.gh, prs=prs)
+        out = opgates.approve(br, gid, h, "dashboard", self.gh, prs=prs, reason=reason)
         if not out.ok:
             res.out = out if out.message == STALE.message else no(f"not approved: {out.message}")
             return
+        if reason:      # the close reason is the bot's, so a comment says where it was closed (the bot reads it)
+            try:
+                would.extend(opgates.comment(br, gid, "dashboard", "[via dashboard] closed with Check merged").would)
+            except RuntimeError:
+                log.warning("cannot comment on %s", gid, exc_info=True)
+            out = replace(out, message=("dry run, nothing changed; " if out.would else "") +
+                          ", ".join(f"PR #{n} is merged" for _, n in prs) + "; approved")
         self._wake(would, root, gid=gid)
         res.out = self._with(out, would)
         why = self._gate_stalled(root, g)
@@ -419,15 +427,20 @@ class Actions:
         cid = gate_campaign(root, g)
         return stalled(root, cid) if cid else None
 
-    def _check_merged(self, res: Result, prs: list, ex: dict) -> None:
-        """Only reports: closing the gate is left to Approve, which asks GitHub again."""
+    def _check_merged(self, res: Result, g: dict, prs: list, ex: dict) -> str | None:
+        """The reason to close the gate with, as the bot's Check merged would; else None, with the outcome set."""
         refusal, _ = opgates.unmerged(self.gh, prs)
         if refusal:
             res.out = no(refusal.message)
-            return
+            return None
+        covered = opgates.covered_prs(g)
+        if covered and not ex.get("blocked") and opgates.BUILD_GATE in (g.get("labels") or []):
+            return opgates.merged_reason(covered)
+        # as with the bot, a gate that cannot be closed this way stays open
         said = ", ".join(f"PR #{n} is merged" for _, n in prs)
         res.out = Outcome(True, f"{'dry run, nothing changed; ' if dry_run() else ''}{said}; nothing was closed")
         res.next_step = "The gate is still blocked." if ex.get("blocked") else "Press Approve to close the gate."
+        return None
 
     def _campaign(self, res: Result, h: str) -> None:
         root, cid, verb = self.root(), res.ref, res.verb
