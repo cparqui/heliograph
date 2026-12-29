@@ -25,9 +25,11 @@ Allowed Host names are `127.0.0.1`, `localhost`, `[::1]`, the bind address and t
 Todo cards, campaign pages and issue pages have the Telegram bot's verbs, plus Resume for a worker that is out of
 budget. They go through `lib/ops/` as the bot's do. A press on something that changed since the page was made is
 refused. Every POST carries a CSRF token and GET never acts. With `--dry-run` each verb says what it would run and
-changes nothing. Check merged only checks and says what it found; Approve closes the gate. Close
-reasons say `(via dashboard)`, except Revise, whose reason is your text alone: the gate gets a `[via dashboard]`
-comment. The `retry`, `drop` and answer comments stay as the
+changes nothing. A gate button also covers the plan, charter or design documents and the child epics shown on its
+card: if one changes, the press is refused. Check merged closes a merge gate whose own text names its PRs once all
+are merged, as the bot does; when only the campaign knows the PR, Approve closes it. Close reasons say
+`(via dashboard)`. A stopped item of a finished campaign offers only Drop, because no runner would read a retry or an
+answer. The `retry`, `drop` and answer comments stay as the
 campaign reads them. Actions are appended to `.heliograph/dashboard-actions.jsonl`, which feeds "Cleared today".
 Nothing here merges, pushes, deletes branches or drafts campaigns; the only dispatch is the one that follows an
 answered question. A stopped item already answered, retried or dropped (here, in Telegram or by hand) is not offered
