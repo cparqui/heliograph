@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 import ops  # noqa: E402
 from dashboard import ghview  # noqa: E402
 from channels.base import FileChannel  # noqa: E402
-from channels.bridge import Bridge, default_br  # noqa: E402
+from channels.bridge import Bridge, default_br, default_run  # noqa: E402
 from dashboard.actions import LABELS  # noqa: E402
 from dashboard.app import create_app  # noqa: E402
 from ops import campaigns as opcamp, gates as opgates  # noqa: E402
@@ -851,3 +851,60 @@ def test_check_merged_in_a_dry_run_changes_nothing(proj, monkeypatch):
     r = press(c, forms(c.get("/todo").text)["check-merged", gid])
     assert "dry run, nothing changed" in r.text and "is merged" in r.text
     assert show(root, gid)["status"] == "open" and not audit(root)
+
+
+def shown_text(r):
+    return unescape(re.sub(r"<[^>]+>", "", r.text.split('<div class=outcome>')[1].split("</div>")[0]))
+
+
+def test_resume_is_cleared_offers_start_and_shows_no_command(proj):
+    root, _, _ = proj
+    c = client(root)
+    r = press(c, forms(c.get("/campaigns/c-demo-3").text)["resume", "c-demo-3"])
+    top = r.text.split('<div class=outcome>')[1].split("</div>")[0]
+    assert ("start", "c-demo-3") in forms(top) and "campaign resume c-demo-3" not in top and str(root) not in top
+    cleared = re.sub(r"<[^>]+>", "", c.get("/todo").text.split("Cleared today")[1])
+    assert "Resume c-demo-3" in cleared and "campaign resume c-demo-3" not in cleared
+
+
+@pytest.mark.parametrize("verb", ["resume", "stop"])
+def test_an_old_button_is_refused_after_resume_and_a_new_pause(proj, verb):
+    root, _, _ = proj
+    c = client(root)
+    old = forms(c.get("/campaigns/c-demo-3").text)[verb, "c-demo-3"]
+    run = default_run(root)
+    run(["campaign", "resume", "c-demo-3"])
+    (root / "campaigns" / "c-demo-3" / "PAUSE").write_text("a newer reason\n")
+    assert press(c, old).status_code == 409
+    assert (root / "campaigns" / "c-demo-3" / "PAUSE").read_text() == "a newer reason\n"
+
+
+def test_an_old_pause_is_refused_after_a_pause_and_resume(proj):
+    root, _, _ = proj
+    c = client(root)
+    old = forms(c.get("/campaigns/c-demo-2").text)["pause", "c-demo-2"]
+    run = default_run(root)
+    run(["campaign", "pause", "c-demo-2"])
+    run(["campaign", "resume", "c-demo-2"])
+    assert press(c, old).status_code == 409 and not (root / "campaigns" / "c-demo-2" / "PAUSE").exists()
+
+
+@pytest.mark.parametrize("verb,ref", [("drop", "stuck"), ("accept-defaults", "asking"), ("answer", "asking")])
+def test_a_halted_campaign_promises_no_pickup(proj, monkeypatch, verb, ref):
+    root, ids, _ = proj
+    from dashboard.actions import Actions
+    monkeypatch.setattr(Actions, "_dispatch", lambda self, argv: "")
+    campaign_status(root, "halted", halted={"reason": "3 failures in a row"})
+    c = client(root)
+    said = shown_text(press(c, forms(c.get("/todo").text)[verb, ids[ref]], text="blue"))
+    assert "campaign run c-demo-2" in said and "within a minute" not in said and "resumes this item" not in said
+
+
+@pytest.mark.parametrize("verb", ["approve", "revise"])
+def test_a_gate_of_a_paused_campaign_says_it_waits(proj, verb):
+    root, ids, _ = proj
+    (root / "campaigns" / "c-demo-1" / "PAUSE").write_text("x\n")
+    c = client(root)
+    said = shown_text(press(c, forms(c.get(f"/i/{ids['gate']}").text)[verb, ids["gate"]], text="more"))
+    assert "until the paused campaign is resumed" in said
+    assert "carries on" not in said and "picks it up" not in said
