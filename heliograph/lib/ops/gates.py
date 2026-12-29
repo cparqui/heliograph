@@ -14,6 +14,10 @@ from typing import Any, Callable
 from . import STALE, Outcome, act, dry_run
 
 log = logging.getLogger(__name__)
+# "PR #9", "PRs #7, #8, and #9", "PRs #7 (web) through #9": every number of such a list is a PR the title names.
+# Minor choice: a number that is not joined to the list ("PR #7, fixes issue #3") is not taken for a PR.
+_JOIN = r"(?:\s*(?:\([^)]*\)\s*)?(?:,|;|&|\+|/|-|\u2013|\b(?:and|or|plus|also|to|through)\b))*\s*"
+TITLE_PRS = re.compile(r"\bPRs?\b\s*(#\d+(?:" + _JOIN + r"#\d+)*)", re.I)
 BUILD_GATE = "gate:build-to-deploy"
 PR_URL_RE = re.compile(r"https?://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 
@@ -99,7 +103,7 @@ def unmerged(gh: Callable[[list], str | None] | None, prs, strict: bool = True) 
             continue
         why = merge_refusal(n, repo, state, mergeable)
         if why:
-            return Outcome(False, why, state=str(state or "unknown")), warning
+            return Outcome(False, why, state=str(state or "unknown"), pr=str(n)), warning
     return None, warning
 
 
@@ -145,17 +149,64 @@ def revise(br: Callable[..., Any], gid: str, h: str, text: str, owner: str | Non
     return out
 
 
-def covered_prs(g: dict) -> list[tuple[str, str]]:
-    """(repo, number) of the PRs a merge gate covers: the URLs in its description/design and in `PR ... <url>` comment
-    lines. Other mentions (bare "PR #N", links in discussion) are cross-references. Empty when that cannot be told:
-    no URL, a PR number in the title with no URL, or fewer PRs than the gate has `repo:` labels."""
+def shown_hash(g: dict, docs: list, note: str, kids: list) -> str:
+    """The hash on a gate's button: the gate (the bot's hash) plus the documents and child epics on its card."""
+    seen = json.dumps([gate_hash(g), [(d.name, d.text) for d in docs], note,
+                       [(x.get("id"), x.get("title")) for x in kids]])
+    return hashlib.sha256(seen.encode()).hexdigest()[:8]
+
+
+def listed_prs(g: dict) -> list[tuple[str, str]]:
+    """(repo, number) of the URLs in a gate's description/design and in its `PR ... <url>` comment lines. Other
+    mentions (bare "PR #N", links in discussion) are cross-references."""
     texts = [g.get("description") or "", g.get("design") or ""]
     texts += [line for c in g.get("comments") or [] if isinstance(c, dict)
               for line in (c.get("text") or "").splitlines() if re.match(r"\s*PR\b", line)]
-    prs = list(dict.fromkeys(m for t in texts for m in PR_URL_RE.findall(t)))
-    titled = set(re.findall(r"\bPR\s*#(\d+)", g.get("title") or "", re.I))
+    return list(dict.fromkeys(m for t in texts for m in PR_URL_RE.findall(t)))
+
+
+def _all_known(g: dict, prs: list) -> bool:
+    """False when a PR number in the title has no URL, or there are fewer PRs than the gate has `repo:` labels."""
+    titled = {n for m in TITLE_PRS.findall(g.get("title") or "") for n in re.findall(r"#(\d+)", m)}
     repos = sum(str(lb).startswith("repo:") for lb in g.get("labels") or [])
-    return prs if titled <= {n for _, n in prs} and len(prs) >= repos else []
+    return bool(prs) and titled <= {n for _, n in prs} and len(prs) >= repos
+
+
+def covered_prs(g: dict) -> list[tuple[str, str]]:
+    """The PRs a merge gate covers (`listed_prs`); empty when that cannot be told."""
+    prs = listed_prs(g)
+    return prs if _all_known(g, prs) else []
+
+
+def gate_prs(g: dict, hint: str | None = None) -> tuple[list[tuple[str, str]], bool]:
+    """The PR selection for the merge check of a press, for every front end: (the PRs to check, whether they are all
+    of them). `hint` is what the campaign recorded for this gate. When the listed PRs are not the whole set, every PR
+    URL anywhere on the gate is taken."""
+    prs = covered_prs(g)
+    recorded = PR_URL_RE.search(hint or "")
+    if not prs:
+        texts = [g.get("description") or "", g.get("design") or ""]
+        texts += [c.get("text") or "" for c in g.get("comments") or [] if isinstance(c, dict)]
+        named = {m for t in texts for m in PR_URL_RE.findall(t)}
+        prs = sorted(named | ({recorded.groups()} if recorded else set()))
+    elif recorded and recorded.groups() not in prs:
+        prs = [*prs, recorded.groups()]
+    return prs, _all_known(g, prs)
+
+
+def recorded_pr(root: Path, gid: str) -> str | None:
+    """The `pr:` artifact a campaign recorded beside this gate."""
+    from campaign import store
+    hint = None
+    for cid in store.list_ids(root) if root.is_dir() else []:
+        try:
+            for rec in store.load_state(root / cid)["items"].values():
+                arts = rec.get("artifacts") or []
+                if f"gate:{gid}" in arts:
+                    hint = next((a[3:] for a in arts if a.startswith("pr:")), hint)
+        except Exception:  # noqa: BLE001 - one unreadable campaign must not hide the others
+            continue
+    return hint
 
 
 def merged_reason(prs) -> str:

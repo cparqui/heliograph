@@ -10,7 +10,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import subprocess
 import time
 from dataclasses import dataclass, replace
@@ -22,6 +21,7 @@ from channels import view
 from channels.bridge import ACCEPT_DEFAULTS, NODE_RE, default_br, default_run
 from ops import campaigns as opcamp, gates as opgates, parks as opparks
 from ops import STALE, Outcome, act, dry_run
+from ops.campaigns import campaign_hash, park_hash
 
 from . import ghview
 from .model import DISPATCH_ID, TIMED_WAIT, WAIT_GRACE_S, clean, make_br
@@ -42,9 +42,6 @@ LABELS = {"approve": "Approve", "revise": "Revise", "comment": "Comment", "check
           "stop": "Stop", "retry": "Retry", "drop": "Drop", "answer": "Answer", "accept-defaults": "Accept defaults",
           "resume-worker": "Resume"}
 TEXT_LABELS = {"revise": "What should change?", "comment": "Your comment", "answer": "Your answer"}
-# the bot's hash letter for each campaign and stopped-item verb ("x": the bot has no Stop button)
-LETTERS = {"campaign-approve": "A", "start": "S", "pause": "p", "resume": "u", "stop": "x",
-           "retry": "R", "drop": "D", "answer": "W", "accept-defaults": "K"}
 GATE_VERBS = ("approve", "revise", "comment", "check-merged")
 CAMPAIGN_VERBS = ("campaign-approve", "start", "pause", "resume", "stop")
 PARK_VERBS = ("retry", "drop", "answer", "accept-defaults")
@@ -57,9 +54,6 @@ DONE = {"approve": "approved", "revise": "sent back for revision", "comment": "c
         "resume": "campaign resumed", "stop": "campaign stopped", "retry": "retry recorded", "drop": "drop recorded",
         "answer": "answer posted", "accept-defaults": "defaults accepted",
         "resume-worker": "the waiting mark was removed"}
-
-
-TITLE_PRS = re.compile(r"\bPRs?\b\s*((?:#\d+(?:\s*(?:,|and|&|\+|/)\s*)?)+)", re.I)
 
 
 @dataclass
@@ -105,27 +99,6 @@ def campaign_verbs(root: Path, cid: str) -> list[str]:
     return out
 
 
-def campaign_hash(root: Path, cid: str, verb: str) -> str | None:
-    """The hash on a campaign button. Approving or starting also covers campaign.yaml itself: the bot's signature does
-    not change when an item is added, and the owner must have seen what they approve.
-
-    It also covers the control files themselves: the bot's only says paused or not, so a campaign that was resumed
-    and paused again would still take the old Resume and lose the newer pause."""
-    h = opcamp.item_hash(root, cid, LETTERS[verb])
-    if not h:
-        return None
-    seen = b""
-    for name in ("PAUSE", "STOP", "RESUMED"):     # RESUMED is left by `campaign resume`
-        f = root / cid / name
-        try:
-            seen += f"|{name}|{f.stat().st_mtime_ns}|".encode() + f.read_bytes()
-        except FileNotFoundError:
-            continue
-    if verb in ("campaign-approve", "start"):
-        seen += (root / cid / "campaign.yaml").read_bytes()
-    return hashlib.sha256(h.encode() + seen).hexdigest()[:8] if seen else h
-
-
 def changed_since_approval(root: Path, cid: str) -> str | None:
     """Why an approved campaign offers no Start."""
     if store.unreadable(root / cid):
@@ -135,17 +108,6 @@ def changed_since_approval(root: Path, cid: str) -> str | None:
         return ("The items changed since this campaign was approved, so it cannot run and Start is not offered. "
                 "Undo the change to campaign.yaml, or draft a new campaign.")
     return None
-
-
-def park_hash(root: Path, ref: str, verb: str) -> str | None:
-    """The hash on a stopped item's button. The bot's does not change when the item runs again and stops with the
-    same words, so this also covers when it stopped and what was said then."""
-    h = opcamp.item_hash(root, ref, LETTERS[verb])
-    if not h:
-        return None
-    rec = (guide.resolve_ref(root, ref) or ("", {}))[1]
-    seen = json.dumps([h, rec.get("parked_at"), rec.get("summary"), rec.get("reason")], default=str)
-    return hashlib.sha256(seen.encode()).hexdigest()[:8]
 
 
 def finished_campaign(root: Path, ref: str) -> str | None:
@@ -217,24 +179,9 @@ def waiting_hash(f: Path) -> str:
 
 
 def gate_prs(it: guide.Item, g: dict, hint: str | None = None) -> list[tuple[str, str]]:
-    """Every PR known for a merge gate: the ones named on it and the one the campaign recorded. Empty when whether
-    all of them are merged cannot be told."""
-    texts = [g.get("description") or "", g.get("design") or ""]
-    texts += [c.get("text") or "" for c in g.get("comments") or [] if isinstance(c, dict)]
-    prs = opgates.covered_prs(g)
-    if not prs and it.extra.get("pr"):
-        prs = [(it.extra["pr_repo"], str(it.extra["pr"]))]
-        # fewer known PRs than the gate covers: whether all are merged cannot be told
-        named = {m for t in texts for m in opgates.PR_URL_RE.findall(t)} | set(prs)
-        if len(named) < sum(str(lb).startswith("repo:") for lb in g.get("labels") or []):
-            return []
-        prs = sorted(named)
-    recorded = opgates.PR_URL_RE.search(hint or "")
-    if prs and recorded and recorded.groups() not in prs:
-        prs = [*prs, recorded.groups()]
-    # a PR the title names ("PR #9", "PRs #7 and #9") with no URL anywhere cannot be checked
-    titled = {n for m in TITLE_PRS.findall(g.get("title") or "") for n in re.findall(r"\d+", m)}
-    return prs if titled <= {str(n) for _, n in prs} else []
+    """`ops.gates.gate_prs` as the dashboard uses it: empty when whether all of them are merged cannot be told."""
+    prs, complete = opgates.gate_prs(g, hint)
+    return prs if complete else []
 
 
 class Actions:
@@ -283,25 +230,8 @@ class Actions:
         rows = (res.get("issues") if isinstance(res, dict) else res) or []
         return sorted((x for x in rows if str(x.get("id")).startswith(f"{epic}.")), key=lambda x: str(x["id"]))
 
-    @staticmethod
-    def shown_hash(g: dict, docs: list, note: str, kids: list) -> str:
-        """The hash on a gate's button: the gate (the bot's hash) plus the documents and child epics on its card."""
-        seen = json.dumps([opgates.gate_hash(g), [(d.name, d.text) for d in docs], note,
-                           [(x.get("id"), x.get("title")) for x in kids]])
-        return hashlib.sha256(seen.encode()).hexdigest()[:8]
-
     def pr_hint(self, gid: str) -> str | None:
-        hint = None
-        root = self.root()
-        for cid in store.list_ids(root) if root.is_dir() else []:
-            try:
-                for rec in store.load_state(root / cid)["items"].values():
-                    arts = rec.get("artifacts") or []
-                    if f"gate:{gid}" in arts:
-                        hint = next((a[3:] for a in arts if a.startswith("pr:")), hint)
-            except Exception:  # noqa: BLE001 - one unreadable campaign must not hide the others
-                continue
-        return hint
+        return opgates.recorded_pr(self.root(), gid)
 
     def gate_item(self, g: dict, br) -> guide.Item:
         it = guide.gate_item(g, self.meta, self.owner(), self.view_gh, self.pr_hint(g["id"]))
@@ -419,12 +349,14 @@ class Actions:
         br, gid, verb = self.br(), res.ref, res.verb
         try:
             g = opgates.current(br, gid)
-        except RuntimeError as e:     # no such issue (any more)
-            log.warning("cannot show %s: %s", gid, str(e).split("\n")[0])
+        except RuntimeError as e:
+            if "not found" not in str(e).lower() and "NOT_FOUND" not in str(e):
+                raise     # br failed: say so, do not call it a change
+            log.warning("no issue %s any more", gid)
             g = None
         is_gate = bool(g) and g.get("issue_type") == "gate"
         if not is_gate or not self.in_scope(g) or g.get("status") != "open" \
-                or self.shown_hash(g, *self.documents(g), self.child_epics(g, br)) != h:
+                or opgates.shown_hash(g, *self.documents(g), self.child_epics(g, br)) != h:
             res.out = STALE
             return
         h = opgates.gate_hash(g)     # ops/ compares the gate alone

@@ -364,10 +364,11 @@ class Bridge:
             return
         if ex.get("blocked"):
             return self._refused(r, g, it, h)
-        prs = [(ex["pr_repo"], ex["pr"])] if ex.get("pr") else []
+        # which PRs must be merged is ops/' choice, the same as the dashboard's
+        prs = opgates.gate_prs(g, opgates.recorded_pr(self._root(), gid))[0] if ex.get("pr") else []
 
         def not_merged(refusal) -> None:
-            n = ex["pr"]
+            n = refusal.pr or ex["pr"]
             self.ch.ack(r, f"merge PR #{n} first" if refusal.state == "OPEN" else "not mergeable")
             self.ch.send("Not approved: " + refusal.message + ".", ref=r.ref)
             text, acts = self._gate_ui(g, it, h)

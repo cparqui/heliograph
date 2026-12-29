@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import subprocess
@@ -25,6 +26,43 @@ def item_hash(root: Path, ref: str, verb: str) -> str | None:
     else:
         sig = None
     return hashlib.sha256(f"{ref}|{verb}|{sig}".encode()).hexdigest()[:8] if sig else None
+
+
+# the bot's hash letter for each campaign and stopped-item verb ("x": the bot has no Stop button)
+LETTERS = {"campaign-approve": "A", "start": "S", "pause": "p", "resume": "u", "stop": "x",
+           "retry": "R", "drop": "D", "answer": "W", "accept-defaults": "K"}
+
+
+def campaign_hash(root: Path, cid: str, verb: str) -> str | None:
+    """The hash on a campaign button that shows more than the bot's. Approving or starting also covers campaign.yaml
+    itself: the bot's signature does not change when an item is added, and the owner must have seen what they approve.
+
+    It also covers the control files themselves: the bot's only says paused or not, so a campaign that was resumed
+    and paused again would still take the old Resume and lose the newer pause."""
+    h = item_hash(root, cid, LETTERS[verb])
+    if not h:
+        return None
+    seen = b""
+    for name in ("PAUSE", "STOP", "RESUMED"):     # RESUMED is left by `campaign resume`
+        f = root / cid / name
+        try:
+            seen += f"|{name}|{f.stat().st_mtime_ns}|".encode() + f.read_bytes()
+        except FileNotFoundError:
+            continue
+    if verb in ("campaign-approve", "start"):
+        seen += (root / cid / "campaign.yaml").read_bytes()
+    return hashlib.sha256(h.encode() + seen).hexdigest()[:8] if seen else h
+
+
+def park_hash(root: Path, ref: str, verb: str) -> str | None:
+    """The hash on a stopped item's button. The bot's does not change when the item runs again and stops with the
+    same words, so this also covers when it stopped and what was said then."""
+    h = item_hash(root, ref, LETTERS[verb])
+    if not h:
+        return None
+    rec = (guide.resolve_ref(root, ref) or ("", {}))[1]
+    seen = json.dumps([h, rec.get("parked_at"), rec.get("summary"), rec.get("reason")], default=str)
+    return hashlib.sha256(seen.encode()).hexdigest()[:8]
 
 
 def stale(root: Path, cid: str, verb: str, h: str | None) -> bool:
