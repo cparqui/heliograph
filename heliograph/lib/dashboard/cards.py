@@ -96,7 +96,7 @@ class Builder:
             return
         docs, note = self.a.documents(g)     # one read for what is shown and for the buttons' hash
         kids = self.a.child_epics(g, self.br)
-        h = self.a.shown_hash(g, docs, note, kids)
+        h = opgates.shown_hash(g, docs, note, kids)
         it = self.a.gate_item(g, self.br)
         ex, kind = it.extra, view.gate_kind(g)
         labels = [x for x in g.get("labels") or [] if str(x).startswith("gate:")]

@@ -56,3 +56,12 @@ def test_every_verb_reports_in_dry_run(tmp_path, monkeypatch):
     assert not gates.approve(br, "g", h, "cli", gh=open_pr, pr=1).ok  # not merged
     assert not campaigns.approve(writes.append, "c", "me", root=tmp_path, h="00000000").ok
     assert gates.check_merged(merged, 1).ok
+
+
+def test_a_list_of_prs_in_the_title_must_all_have_urls():
+    from ops import gates
+    g = {"title": "Merge PRs #7, #8, and #9", "description": "PR https://github.com/o/r/pull/7\n"
+         "PR https://github.com/o/r/pull/8", "labels": []}
+    assert gates.covered_prs(g) == [] and gates.gate_prs(g)[1] is False     # so nothing auto-approves it either
+    g["title"] = "Merge PR #7, fixes issue #3"
+    assert [n for _, n in gates.covered_prs(g)] == ["7", "8"]

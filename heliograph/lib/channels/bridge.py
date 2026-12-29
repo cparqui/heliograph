@@ -259,7 +259,7 @@ class Bridge:
         if not g or g.get("status") != "closed":
             return
         reason = str(g.get("close_reason") or "")
-        # a Revise close reason is the owner's text alone: the dashboard says so in a comment
+        # a `merged PR` close reason is the same from every front end: the dashboard says so in a comment
         web = "via dashboard" in reason or any(
             isinstance(c, dict) and c.get("author") == "dashboard" and str(c.get("text")).startswith("[via dashboard] closed")
             for c in g.get("comments") or [])
@@ -364,10 +364,11 @@ class Bridge:
             return
         if ex.get("blocked"):
             return self._refused(r, g, it, h)
-        prs = [(ex["pr_repo"], ex["pr"])] if ex.get("pr") else []
+        # which PRs must be merged is ops/' choice, the same as the dashboard's
+        prs = opgates.gate_prs(g, opgates.recorded_pr(self._root(), gid))[0] if ex.get("pr") else []
 
         def not_merged(refusal) -> None:
-            n = ex["pr"]
+            n = refusal.pr or ex["pr"]
             self.ch.ack(r, f"merge PR #{n} first" if refusal.state == "OPEN" else "not mergeable")
             self.ch.send("Not approved: " + refusal.message + ".", ref=r.ref)
             text, acts = self._gate_ui(g, it, h)
