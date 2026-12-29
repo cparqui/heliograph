@@ -161,6 +161,8 @@ def main(argv: list[str] | None = None) -> int:
         elif flag:
             (cdir / flag).write_text(iso(now))
         else:
+            if store.control(cdir):     # the dashboard's buttons go stale on this, also after a new pause
+                (cdir / "RESUMED").write_text(iso(now))
             for f in ("PAUSE", "STOP"):
                 (cdir / f).unlink(missing_ok=True)
             store.unstop(cdir)
