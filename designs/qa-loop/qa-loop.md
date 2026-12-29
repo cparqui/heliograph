@@ -21,6 +21,11 @@ charter ──[gate:charter]──> plan ──> ┌─> build ─> integrate �
                                      └──────── findings <─────────┘
 ```
 
+Today the owner decides both. Heliograph v2 proposes that an approver agent may decide `gate:charter` once it has
+agreed with the owner often enough; changing an approved charter's protected files, and merging to `main`, stay with
+the owner. v2 also proposes running agents in containers, not on the host as described under
+[Where things run](#where-things-run). See `designs/heliograph-v2/` in the meta repo.
+
 Feature epics do not use `gate:plan`: the plan runs unattended, inside the charter's budget and off-limits rules.
 Other epic kinds keep their current gates.
 
