@@ -1092,3 +1092,33 @@ def test_resume_of_a_campaign_halted_by_itself_says_to_start_it(proj, halted):
         assert "tick" not in said and "nothing restarts it by itself" in said and "Start campaign" in said
     else:
         assert "next tick continues it" in said
+
+
+def test_a_child_epic_labelled_for_the_plan_is_listed_and_hashed(proj):
+    root, ids, _ = proj
+    c = client(root)
+    f = forms(c.get("/todo").text)["approve", ids["gate"]]
+    default_br(root)("create", "A labelled child", "--type", "epic", "--labels", f"plan:{ids['epic']}")
+    assert "A labelled child" in c.get(f"/i/{ids['gate']}").text
+    assert press(c, f).status_code == 409 and show(root, ids["gate"])["status"] == "open"
+
+
+def test_the_page_of_a_waiting_workers_task_offers_resume(proj):
+    root, ids, _ = proj
+    c = client(root)
+    task = ids["question"]
+    # as dispatch.sh leaves it: the meta file names the task of the waiting dispatch
+    (root / ".claude" / "dispatch-logs" / f"{ids['waiting']}-brave-otter-{task}.meta.json").write_text(
+        json.dumps({"dispatch_id": ids["waiting"], "worker": "brave-otter", "task_id": task}))
+    r = press(c, forms(c.get(f"/i/{task}").text)["resume-worker", ids["waiting"]])
+    assert r.status_code == 200 and not list((root / ".claude" / "dispatch-logs").glob("*.waiting"))
+
+
+def test_approving_a_stopped_draft_says_to_resume_it_first(proj):
+    root, _, _ = proj
+    c = client(root)
+    press(c, forms(c.get("/campaigns/c-demo-1").text)["stop", "c-demo-1"])
+    r = press(c, forms(c.get("/campaigns/c-demo-1").text)["campaign-approve", "c-demo-1"])
+    assert "resume it first" in shown_text(r) and "Next: start it" not in shown_text(r)
+    found = forms(r.text)
+    assert ("resume", "c-demo-1") in found and ("start", "c-demo-1") not in found

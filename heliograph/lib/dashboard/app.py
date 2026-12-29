@@ -404,7 +404,7 @@ def create_app(meta, gh=None) -> FastAPI:
         if res.out.ok and res.verb in ("campaign-approve", "start", "pause", "resume", "stop"):
             try:
                 buttons = [b for b in campaign_buttons(actions.root(), res.ref) if b["verb"] in res.out.next_verbs
-                           or (b["verb"], res.verb) in (("start", "campaign-approve"), ("start", "resume"), ("resume", "pause"), ("pause", "start"))]
+                           or (b["verb"], res.verb) in (("start", "campaign-approve"), ("start", "resume"), ("resume", "campaign-approve"), ("resume", "pause"), ("pause", "start"))]
             except Exception:  # noqa: BLE001 - the outcome still shows
                 log.warning("no next buttons for %s", res.ref, exc_info=True)
         result = {"label": LABELS.get(res.verb, res.verb), "ref": v.link(res.ref), "message": v.link(res.out.message),
@@ -574,7 +574,9 @@ def create_app(meta, gh=None) -> FastAPI:
         cards, waiting = [], None
         try:
             items = waiting = v.waiting_todo()
-            mine = [t for t in items if iid in (str(t["ref"]), t.get("task"), t.get("epic") if t["kind"] == "parked" else None)]
+            mine = [t for t in items if iid in (str(t["ref"]), t.get("task"), t.get("epic") if t["kind"] == "parked" else None)
+                    # a waiting worker is listed under its dispatch id
+                    or (t["kind"] == "waiting" and v.runs.get(str(t["ref"]), {}).get("task_id") == iid)]
             # an open gate of the owner's that the Todo list leaves out still has its actions here
             if not mine and v.issues[iid].get("issue_type") == "gate" and v.issues[iid].get("status") == "open" \
                     and actions.in_scope(v.issues[iid] | d):

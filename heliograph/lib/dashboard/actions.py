@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 from campaign import config, guide, outcome, store
+from campaign.handlers import plan as plan_stage
 from channels import view
 from channels.bridge import ACCEPT_DEFAULTS, NODE_RE, default_br, default_run
 from ops import campaigns as opcamp, gates as opgates, parks as opparks
@@ -237,9 +238,15 @@ class Actions:
         epic = g.get("parent") or guide._epic_of(g)
         if view.gate_kind(g) not in ("plan", "plan-to-design") or not epic:
             return []
-        res = br("list", "--type", "epic", "--all", "--limit", "0")
-        rows = (res.get("issues") if isinstance(res, dict) else res) or []
-        return sorted((x for x in rows if str(x.get("id")).startswith(f"{epic}.")), key=lambda x: str(x["id"]))
+
+        def epics(*only: str) -> list[dict]:
+            res = br("list", "--type", "epic", *only, "--all", "--limit", "0")
+            return (res.get("issues") if isinstance(res, dict) else res) or []
+
+        # the campaign's children (labelled `plan:<epic>`, which it appends on approval) and the epic's own dotted ones
+        found = {str(x["id"]): x for x in epics("--label", plan_stage.plan_label(str(epic)))}
+        found.update({str(x["id"]): x for x in epics() if str(x.get("id")).startswith(f"{epic}.")})
+        return [found[k] for k in sorted(found)]
 
     def pr_hint(self, gid: str) -> str | None:
         return opgates.recorded_pr(self.root(), gid)
@@ -470,7 +477,11 @@ class Actions:
         run, cdir = default_run(self.meta), root / cid
         if verb == "campaign-approve":
             res.out = opcamp.approve(run, cid, self.owner())
-            res.next_step, res.cleared = "Approved. Next: start it.", True
+            offered = campaign_verbs(root, cid)     # a paused or stopped one has to be resumed before Start is offered
+            res.next_step = ("Approved. Next: start it." if "start" in offered else
+                             "Approved. It is held: resume it first, then start it." if "resume" in offered else
+                             "Approved.")
+            res.cleared = True
         elif verb == "start":
             res.out = opcamp.launch(self.meta, cdir, cid)
             res.next_step, res.cleared = f"Started in the background (log: campaigns/{cid}/run.log).", True
