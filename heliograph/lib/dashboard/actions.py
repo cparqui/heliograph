@@ -131,6 +131,17 @@ def stalled(root: Path, cid: str) -> str | None:
     return None
 
 
+def waits_on(st: dict, gid: str) -> bool:
+    """Whether a campaign's state awaits this gate or recorded it."""
+    return any(e.get("gate") == gid for e in st.get("awaited") or []) \
+        or any(f"gate:{gid}" in (r.get("artifacts") or []) for r in (st.get("items") or {}).values())
+
+
+def under(epic: str, epics: list) -> bool:
+    """Whether `epic` is one of `epics` or a child of one."""
+    return any(of and (epic == of or epic.startswith(of + ".")) for of in epics)
+
+
 def gate_campaign(root: Path, g: dict) -> str | None:
     """The newest unfinished campaign that waits on this gate, recorded it, or holds its epic."""
     gid, epic = g["id"], str(g.get("parent") or guide._epic_of(g) or "")
@@ -139,13 +150,9 @@ def gate_campaign(root: Path, g: dict) -> str | None:
             st = store.load_state(root / cid)
             if st.get("status") in ("done", "rejected"):
                 continue
-            if any(e.get("gate") == gid for e in st.get("awaited") or []) \
-                    or any(f"gate:{gid}" in (r.get("artifacts") or []) for r in st["items"].values()):
+            if waits_on(st, gid) \
+                    or under(epic, [str(i.get("epic") or "") for i in store.load_campaign(root / cid)["items"]]):
                 return cid
-            for item in store.load_campaign(root / cid)["items"]:
-                of = str(item.get("epic") or "")
-                if of and (epic == of or epic.startswith(of + ".")):
-                    return cid
         except Exception:  # noqa: BLE001 - one unreadable campaign must not hide the others
             continue
     return None
@@ -215,9 +222,14 @@ class Actions:
     def documents(self, g: dict) -> tuple[list, str]:
         """(the documents a gate's card shows, note when they cannot be read)."""
         docs, note = view.gate_docs(g, self.meta, lambda: opcamp.lab_root(self.root(), self.meta))
+        kind = view.gate_kind(g)
         # a feature's charter named on a gate the bot takes for a lab one
-        if view.gate_kind(g) == "charter" and (found := view.feature_docs(g, self.meta)):
+        if kind == "charter" and (found := view.feature_docs(g, self.meta)):
             return found, ""
+        # minor choice: the bot's readers return nothing, with no reason, when the files are not there; the card says so
+        if not docs and not note and kind in ("charter", "series-change", "feature-charter"):
+            what = "series files (goals, notes, scorer)" if kind == "series-change" else "charter files"
+            note = f"The {what} this gate refers to were not found on this machine, so they are not shown here."
         return docs, note
 
     def child_epics(self, g: dict, br) -> list[dict]:
@@ -417,8 +429,9 @@ class Actions:
                 would.extend(opgates.comment(br, gid, "dashboard", "[via dashboard] closed with Check merged").would)
             except RuntimeError:
                 log.warning("cannot comment on %s", gid, exc_info=True)
-            out = replace(out, message=("dry run, nothing changed; " if out.would else "") +
-                          ", ".join(f"PR #{n} is merged" for _, n in prs) + "; approved")
+            said = ", ".join(f"PR #{n} is merged" for _, n in prs)
+            out = replace(out, message=f"dry run, nothing changed; {said}; the gate would be approved" if out.would
+                          else f"{said}; approved")
         self._wake(would, root, gid=gid)
         res.out = self._with(out, would)
         why = self._gate_stalled(root, g)
@@ -467,8 +480,11 @@ class Actions:
         elif verb == "resume":
             res.out = opcamp.resume(run, cid)
             res.cleared = True
-            res.next_step = ("The next tick continues it, or start it now." if "start" in campaign_verbs(root, cid)
-                             else stalled(root, cid) or "It carries on.")
+            why, can_start = stalled(root, cid), "start" in campaign_verbs(root, cid)
+            if why:     # one that halted by itself is not picked up by the tick, whether or not Start is offered
+                res.next_step = f"{why} Start campaign does the same." if can_start else why
+            else:
+                res.next_step = "The next tick continues it, or start it now." if can_start else "It carries on."
         else:
             res.out = opcamp.stop(run, cid)
             res.next_step, res.cleared = "Stopped. Resume undoes this.", True
