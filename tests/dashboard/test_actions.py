@@ -978,3 +978,49 @@ def test_the_bot_says_a_web_check_merged_came_from_the_dashboard(proj, tmp_path)
     press(c, forms(c.get("/todo").text)["check-merged", ids["build_gate"]])
     bot.push_gates()
     assert bot.ch.edits[-1][1].endswith("closed via dashboard: approved")
+
+
+def stopped_cards(page):
+    """Refs of the parked cards in the lists above Cleared today."""
+    return set(re.findall(r"<p>(?:<a [^>]*>)?([\w.-]+)(?:</a>)? \[parked\]", page.split("<h2>Cleared today</h2>")[0]))
+
+
+def badge(page):
+    return int(re.search(r'href="/todo">Todo <b>(\d+)</b>', page)[1])
+
+
+@pytest.mark.parametrize("verb,who,extra", [("retry", "stuck", {}), ("drop", "stuck", {}), ("drop", "asking", {}),
+                                            ("answer", "asking", {"text": "green"}), ("accept-defaults", "asking", {})])
+def test_a_stopped_card_leaves_the_list_and_the_count_after_the_press(proj, monkeypatch, verb, who, extra):
+    root, ids, _ = proj
+    from dashboard.actions import Actions
+    monkeypatch.setattr(Actions, "_dispatch", lambda self, argv: "")
+    c = client(root)
+    before = c.get("/todo").text
+    ref = ids[who]
+    assert ref in stopped_cards(before)
+    r = press(c, forms(before)[verb, ref], **extra)
+    for page in (r.text, c.get("/todo").text):
+        assert ref not in stopped_cards(page) and ref in page.split("<h2>Cleared today</h2>")[1]
+        assert badge(page) == badge(before) - 1
+    assert badge(c.get("/campaigns/c-demo-2").text) == badge(before) - 1
+    # the campaign ran it again and it stopped anew: it is waiting on the owner again
+    f = root / "campaigns" / "c-demo-2" / "state.json"
+    st = json.loads(f.read_text())
+    st["items"][ref].update(parked_at="2027-01-01T00:00:00Z", reason="stopped anew")
+    f.write_text(json.dumps(st))
+    assert ref in stopped_cards(c.get("/todo").text)
+
+
+def test_drop_on_a_finished_campaign_takes_it_off_the_list_for_good(proj):
+    root, ids, _ = proj
+    campaign_status(root, "done")
+    c = client(root)
+    ref = ids["stuck"]
+    r = press(c, forms(c.get("/todo").text)["drop", ref])
+    assert r.status_code == 200 and "It leaves the list." in r.text
+    assert ref not in [t["ref"] for t in c.get("/api/todo").json()]
+    log_file = root / ".heliograph" / "dashboard-actions.jsonl"      # the next day
+    log_file.write_text(re.sub(r'"time": "\d{4}-\d\d-\d\d', '"time": "2000-01-01', log_file.read_text()))
+    page = client(root).get("/todo").text
+    assert ref not in stopped_cards(page) and ids["asking"] in page
