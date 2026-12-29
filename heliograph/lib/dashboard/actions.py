@@ -370,6 +370,12 @@ class Actions:
             if res.out.message == STALE.message:
                 return
             blocked = res.out.state == "blocked"
+            if res.out.state == "unclosed":
+                why = res.out.message[:300]
+                self._wake(would, root, gid=gid)      # the campaign reads the comment
+                res.out = self._with(no(f"failed: br could not close the gate, which is still open: {why}. Your text "
+                                        "was kept as a 'revise:' comment on it, which the campaign reads."), would)
+                return
             res.next_step = ("The revision is recorded as a comment; the blocked gate stays open." if blocked else
                              "Sent back for revision. The campaign picks it up.")
             res.cleared = not blocked
