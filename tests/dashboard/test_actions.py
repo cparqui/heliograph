@@ -828,9 +828,10 @@ def test_start_and_stop_appear_under_cleared_today(proj, cid, verb):
     assert f"{LABELS[verb]} {cid}" in cleared
 
 
-def campaign_status(root, status, **more):
-    f = root / "campaigns" / "c-demo-2" / "state.json"
-    f.write_text(json.dumps({**json.loads(f.read_text()), "status": status, **more}))
+def campaign_status(root, status, cid="c-demo-2", **more):
+    f = root / "campaigns" / cid / "state.json"
+    old = json.loads(f.read_text()) if f.exists() else {"items": {}}
+    f.write_text(json.dumps({**old, "status": status, **more}))
 
 
 def test_a_finished_campaign_offers_no_retry_or_answer(proj):
@@ -865,6 +866,8 @@ def test_check_merged_in_a_dry_run_changes_nothing(proj, monkeypatch):
     r = press(c, forms(c.get("/todo").text)["check-merged", gid])
     assert "dry run, nothing changed" in r.text and "is merged" in r.text
     assert show(root, gid)["status"] == "open" and not audit(root)
+    said = shown_text(r)
+    assert "would be approved" in said and "; approved" not in said
 
 
 def shown_text(r):
@@ -1047,3 +1050,45 @@ def test_a_failed_close_on_revise_is_not_called_blocked(proj, monkeypatch, block
     assert "br could not close the gate" in r.text and "database is locked" in r.text
     assert "blocked gate" not in r.text and "sent back for revision" not in r.text
     assert [(e["verb"], e["ok"]) for e in audit(root)] == [("revise", False)]
+
+
+@pytest.mark.parametrize("how", ["child epic", "awaited", "recorded"])
+def test_a_gate_card_names_the_campaign_it_belongs_to(proj, how):
+    root, ids, _ = proj
+    br = default_br(root)
+    if how == "child epic":
+        parent = br("create", "Demo child", "--type", "epic", "--parent", ids["epic"], "--labels", "initiative:demo")["id"]
+    else:     # an epic no campaign holds; only the campaign's state names the gate
+        parent = br("create", "Demo elsewhere", "--type", "epic", "--labels", "initiative:demo")["id"]
+    gid = br("create", "Approve this too", "--type", "gate", "--assignee", "owner", "--parent", parent,
+             "--labels", "initiative:demo,gate:plan")["id"]
+    if how == "awaited":
+        campaign_status(root, "waiting", cid="c-demo-1", awaited=[{"gate": gid}])
+    elif how == "recorded":
+        campaign_status(root, "waiting", cid="c-demo-1", items={ids["epic"]: {"artifacts": [f"gate:{gid}"]}})
+    page = client(root).get(f"/i/{gid}").text
+    assert "Campaign: c-demo-1" in unescape(re.sub(r"<[^>]+>", "", page))
+
+
+@pytest.mark.parametrize("label,title", [("gate:charter", "Approve series change — demo"),
+                                         ("gate:charter", "Approve the feature charter")])
+def test_a_charter_gate_without_its_files_says_so(proj, label, title):
+    root, _, _ = proj
+    br = default_br(root)
+    gid = br("create", title, "--type", "gate", "--assignee", "owner", "--labels", f"initiative:demo,{label}",
+             "--description", "Feature charter in features/nothing/.\nSeries directory: /nonexistent/series")["id"]
+    page = unescape(client(root).get(f"/i/{gid}").text)
+    assert "were not found on this machine" in page
+
+
+@pytest.mark.parametrize("halted", [True, False])
+def test_resume_of_a_campaign_halted_by_itself_says_to_start_it(proj, halted):
+    root, _, _ = proj
+    if halted:
+        campaign_status(root, "halted", cid="c-demo-3", halted={"reason": "3 failures in a row"})
+    c = client(root)
+    said = shown_text(press(c, forms(c.get("/campaigns/c-demo-3").text)["resume", "c-demo-3"]))
+    if halted:
+        assert "tick" not in said and "nothing restarts it by itself" in said and "Start campaign" in said
+    else:
+        assert "next tick continues it" in said
