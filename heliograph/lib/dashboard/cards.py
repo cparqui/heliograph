@@ -14,7 +14,7 @@ from channels import describe, view
 from ops import campaigns as opcamp, gates as opgates, parks as opparks
 
 from .actions import (Actions, campaign_hash, campaign_verbs, changed_since_approval, gate_prs, park_hash, park_verbs,
-                      finished_campaign, waiting_file, waiting_hash)
+                      finished_campaign, under, waiting_file, waiting_hash, waits_on)
 from .model import clean
 
 log = logging.getLogger(__name__)
@@ -65,12 +65,23 @@ class Builder:
             c["lines"].append(f"Could not read the details: {str(e)[:200]}")
         return c
 
-    def _belonging(self, epic: str | None) -> list[str]:
-        """Campaign, and the agent and dispatch that last worked under this epic."""
+    def _belonging(self, epic: str | None, gid: str | None = None) -> list[str]:
+        """Campaign, and the agent and dispatch that last worked under this epic. A campaign belongs when it awaits or
+        recorded the gate `gid`, or holds the epic or a parent of it."""
+        recorded, holding = [], []
+        for cid, d in self.v.camps.items():
+            try:
+                if gid and waits_on(d["state"], gid):
+                    recorded.append(cid)
+                elif epic and not d["run"] and under(epic, self.v.epics_of(d)):
+                    holding.append(cid)
+            except Exception:  # noqa: BLE001 - one broken campaign must not take the card's buttons with it
+                log.warning("cannot read campaign %s", cid, exc_info=True)
+        # minor choice: at most two, those that name the gate itself last so that they are kept
+        camps = [f"Campaign: {cid}" for cid in (holding + recorded)[-2:]]
         if not epic:
-            return []
-        out = [f"Epic: {self.v.row(epic)}"]
-        out += [f"Campaign: {cid}" for cid, d in self.v.camps.items() if not d["run"] and epic in self.v.epics_of(d)][-2:]
+            return camps
+        out = [f"Epic: {self.v.row(epic)}", *camps]
         runs = sorted(k for k, x in self.v.runs.items()
                       if x.get("epic_id") == epic or str(x.get("task_id") or "").startswith(epic + "."))
         if runs:
@@ -102,7 +113,7 @@ class Builder:
         labels = [x for x in g.get("labels") or [] if str(x).startswith("gate:")]
         c["badge"] = "feature charter" if kind == "feature-charter" else clean(labels[0]) if labels else "gate"
         c["steps"] = list(it.steps) + [s for s in c["steps"] if s.startswith("Unblocks:")]
-        c["lines"] += self._belonging(g.get("parent") or guide._epic_of(g))
+        c["lines"] += self._belonging(g.get("parent") or guide._epic_of(g), gid)
         if ex.get("note"):
             c["lines"].append(ex["note"])
         c["blocks"].append(("What is being decided", cut(view.decision_text({**g, "comments": []}))))
