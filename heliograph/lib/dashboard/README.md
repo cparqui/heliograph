@@ -35,6 +35,8 @@ Nothing here merges, pushes, deletes branches or drafts campaigns; the only disp
 answered question. A stopped item already answered, retried or dropped (here, in Telegram or by hand) is not offered
 again until the campaign moves it on. When the log cannot be written, nothing is done. The login token is hidden in
 the server's access log.
+Resume leaves a `RESUMED` file in the campaign directory, so that a Pause, Resume or Stop button shown before
+it is refused. When the campaign is paused, stopped or halted, the outcome says what has to happen first.
 
 Pages: `/todo`, `/campaigns`, `/epics`, `/issues`, `/search?q=`, `/i/<id>` (also `/beads/<id>`),
 `/campaigns/<id>`, `/agents/<name>`, `/dispatches/<id>`. JSON: `/api/todo`, `/api/snapshot`, `/i/<id>.json`.

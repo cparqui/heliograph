@@ -395,7 +395,7 @@ def create_app(meta, gh=None) -> FastAPI:
         if res.out.ok and res.verb in ("campaign-approve", "start", "pause", "resume", "stop"):
             try:
                 buttons = [b for b in campaign_buttons(actions.root(), res.ref) if b["verb"] in res.out.next_verbs
-                           or (b["verb"], res.verb) in (("start", "campaign-approve"), ("resume", "pause"), ("pause", "start"))]
+                           or (b["verb"], res.verb) in (("start", "campaign-approve"), ("start", "resume"), ("resume", "pause"), ("pause", "start"))]
             except Exception:  # noqa: BLE001 - the outcome still shows
                 log.warning("no next buttons for %s", res.ref, exc_info=True)
         result = {"label": LABELS.get(res.verb, res.verb), "ref": v.link(res.ref), "message": v.link(res.out.message),

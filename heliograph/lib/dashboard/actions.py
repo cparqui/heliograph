@@ -13,7 +13,7 @@ import os
 import re
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -50,7 +50,13 @@ CAMPAIGN_VERBS = ("campaign-approve", "start", "pause", "resume", "stop")
 PARK_VERBS = ("retry", "drop", "answer", "accept-defaults")
 # verbs that settle an item: they appear under "Cleared today"
 # Check merged only reports, so it never clears
-CLEARING = ("approve", "revise", "campaign-approve", "start", "stop", "resume-worker", *PARK_VERBS)
+CLEARING = ("approve", "revise", "campaign-approve", "start", "resume", "stop", "resume-worker", *PARK_VERBS)
+# what the outcome and "Cleared today" say instead of the command that was run (dry run still lists the commands)
+DONE = {"approve": "approved", "revise": "sent back for revision", "comment": "comment added",
+        "campaign-approve": "campaign approved", "start": "campaign started", "pause": "campaign paused",
+        "resume": "campaign resumed", "stop": "campaign stopped", "retry": "retry recorded", "drop": "drop recorded",
+        "answer": "answer posted", "accept-defaults": "defaults accepted",
+        "resume-worker": "the waiting mark was removed"}
 
 
 TITLE_PRS = re.compile(r"\bPRs?\b\s*((?:#\d+(?:\s*(?:,|and|&|\+|/)\s*)?)+)", re.I)
@@ -101,11 +107,23 @@ def campaign_verbs(root: Path, cid: str) -> list[str]:
 
 def campaign_hash(root: Path, cid: str, verb: str) -> str | None:
     """The hash on a campaign button. Approving or starting also covers campaign.yaml itself: the bot's signature does
-    not change when an item is added, and the owner must have seen what they approve."""
+    not change when an item is added, and the owner must have seen what they approve.
+
+    It also covers the control files themselves: the bot's only says paused or not, so a campaign that was resumed
+    and paused again would still take the old Resume and lose the newer pause."""
     h = opcamp.item_hash(root, cid, LETTERS[verb])
-    if h and verb in ("campaign-approve", "start"):
-        h = hashlib.sha256(h.encode() + (root / cid / "campaign.yaml").read_bytes()).hexdigest()[:8]
-    return h
+    if not h:
+        return None
+    seen = b""
+    for name in ("PAUSE", "STOP", "RESUMED"):     # RESUMED is left by `campaign resume`
+        f = root / cid / name
+        try:
+            seen += f"|{name}|{f.stat().st_mtime_ns}|".encode() + f.read_bytes()
+        except FileNotFoundError:
+            continue
+    if verb in ("campaign-approve", "start"):
+        seen += (root / cid / "campaign.yaml").read_bytes()
+    return hashlib.sha256(h.encode() + seen).hexdigest()[:8] if seen else h
 
 
 def changed_since_approval(root: Path, cid: str) -> str | None:
@@ -138,14 +156,38 @@ def finished_campaign(root: Path, ref: str) -> str | None:
     return None
 
 
-def idle_campaign(root: Path, ref: str) -> str | None:
-    """The campaign of a stopped item when it halted for another reason than waiting for the owner: nothing starts
-    its runner by itself."""
-    found = guide.resolve_ref(root, ref)
-    if not found:
-        return None
-    st = store.load_state(root / found[0])
-    return found[0] if st.get("status") == "halted" and not store.awaiting_human(st) else None
+def stalled(root: Path, cid: str) -> str | None:
+    """Why no runner acts on a new decision for this campaign, as a sentence; None when one does. The tick restarts
+    neither a paused or stopped campaign nor one that halted for another reason than waiting for the owner."""
+    held, st = store.control(root / cid), store.load_state(root / cid)
+    halted = (st.get("status") == "halted" and not store.awaiting_human(st)
+              and (st.get("halted") or {}).get("reason") != "stopped")
+    if held:
+        then = f", and then run `campaign run {cid}`" if halted else ""
+        return f"It waits until the {held} campaign is resumed{then}."
+    if halted:
+        return f"Campaign {cid} has stopped and nothing restarts it by itself: run `campaign run {cid}`."
+    return None
+
+
+def gate_campaign(root: Path, g: dict) -> str | None:
+    """The newest unfinished campaign that waits on this gate, recorded it, or holds its epic."""
+    gid, epic = g["id"], str(g.get("parent") or guide._epic_of(g) or "")
+    for cid in sorted(store.readable_ids(root) if root.is_dir() else [], key=guide._age, reverse=True):
+        try:
+            st = store.load_state(root / cid)
+            if st.get("status") in ("done", "rejected"):
+                continue
+            if any(e.get("gate") == gid for e in st.get("awaited") or []) \
+                    or any(f"gate:{gid}" in (r.get("artifacts") or []) for r in st["items"].values()):
+                return cid
+            for item in store.load_campaign(root / cid)["items"]:
+                of = str(item.get("epic") or "")
+                if of and (epic == of or epic.startswith(of + ".")):
+                    return cid
+        except Exception:  # noqa: BLE001 - one unreadable campaign must not hide the others
+            continue
+    return None
 
 
 def park_verbs(root: Path, ref: str) -> list[str]:
@@ -350,6 +392,9 @@ class Actions:
                 log.exception("action %s %s failed", verb, ref)
                 res.out = no(f"failed: {str(e)[:300]}")
             res.cleared = res.cleared and res.out.ok
+            if res.out.ok and not dry_run() and res.verb in DONE:
+                said = "revision recorded as a comment" if res.out.state == "blocked" else DONE[res.verb]
+                res.out = replace(res.out, message=said)
             if isinstance(self.view_gh, ghview.ViewGh):
                 self.view_gh.forget()
             if dry_run():
@@ -404,6 +449,8 @@ class Actions:
                 except RuntimeError:
                     log.warning("cannot comment on %s", gid, exc_info=True)
             self._wake(would, root, gid=gid)
+            if not blocked and (why := self._gate_stalled(root, g)):
+                res.next_step = f"Sent back for revision. {why}"
             res.out = self._with(res.out, would)
             return
         it = self.gate_item(g, br)
@@ -428,9 +475,17 @@ class Actions:
             return
         self._wake(would, root, gid=gid)
         res.out = self._with(out, would)
-        res.next_step = (f"Approved. Next: git -C {ex['local_repo']} pull --ff-only" if ex.get("pr") else
-                         "Approved. The campaign carries on.")
+        why = self._gate_stalled(root, g)
+        if ex.get("pr"):
+            res.next_step = f"Approved. Next: git -C {ex['local_repo']} pull --ff-only" + (f"\n{why}" if why else "")
+        else:
+            res.next_step = f"Approved. {why or 'The campaign carries on.'}"
         res.cleared = True
+
+    @staticmethod
+    def _gate_stalled(root: Path, g: dict) -> str | None:
+        cid = gate_campaign(root, g)
+        return stalled(root, cid) if cid else None
 
     def _check_merged(self, res: Result, prs: list, ex: dict) -> None:
         """Only reports: closing the gate is left to Approve, which asks GitHub again."""
@@ -460,7 +515,9 @@ class Actions:
             res.next_step = "It stops between steps. Press Resume when ready."
         elif verb == "resume":
             res.out = opcamp.resume(run, cid)
-            res.next_step = "The next tick continues it, or start it now."
+            res.cleared = True
+            res.next_step = ("The next tick continues it, or start it now." if "start" in campaign_verbs(root, cid)
+                             else stalled(root, cid) or "It carries on.")
         else:
             res.out = opcamp.stop(run, cid)
             res.next_step, res.cleared = "Stopped. Resume undoes this.", True
@@ -482,18 +539,14 @@ class Actions:
         epic, task, _ = opparks.stopped(root, ref)
         res.cleared = True
         cid = (guide.resolve_ref(root, ref) or ("", {}))[0]
-        held = store.control(root / cid)     # paused | stopped | None
         if verb in ("retry", "drop"):
             mark = opparks.retry if verb == "retry" else opparks.drop
             out = mark(br, epic, self.owner())
             self._wake(would, root, ref=ref)
             res.out = self._with(out, would)
-            idle = idle_campaign(root, ref) if verb == "retry" else None
-            res.next_step = (f"retry recorded, but campaign {idle} has stopped and nothing restarts it by itself: run "
-                             f"`campaign run {idle}`." if idle else
-                             f"{verb} recorded. It leaves the list." if finished_campaign(root, ref) else
-                             f"{verb} recorded. It waits until the {held} campaign is resumed." if held else
-                             f"{verb} recorded. The campaign picks it up within a minute.")
+            then = ("It leaves the list." if finished_campaign(root, ref) else
+                    stalled(root, cid) or "The campaign picks it up within a minute.")
+            res.next_step = f"{verb} recorded. {then}"
             return
         if verb == "accept-defaults":
             text = ACCEPT_DEFAULTS
@@ -502,10 +555,10 @@ class Actions:
                                       "word it differently"), False
             return
         out = opparks.answer(br, self._dispatch, task, self.owner(), text, lambda: self._wake(would, root, ref=ref))
-        res.next_step = (f"Answer posted, but starting the worker again failed: {out.state}. The campaign still resumes this item."
-                         if out.state else "Answer posted and the worker started again. The campaign resumes this item.")
-        if held:
-            res.next_step = res.next_step.split(". ")[0] + f". The campaign is {held}: this item waits until it is resumed."
+        lead = (f"Answer posted, but starting the worker again failed: {out.state}." if out.state else
+                "Answer posted and the worker started again.")
+        then = stalled(root, cid) or f"The campaign {'still ' if out.state else ''}resumes this item."
+        res.next_step = f"{lead} {then}"
         res.out = self._with(out, would)
 
     def _dispatch(self, argv: list) -> str:
