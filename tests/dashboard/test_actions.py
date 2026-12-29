@@ -1024,3 +1024,26 @@ def test_drop_on_a_finished_campaign_takes_it_off_the_list_for_good(proj):
     log_file.write_text(re.sub(r'"time": "\d{4}-\d\d-\d\d', '"time": "2000-01-01', log_file.read_text()))
     page = client(root).get("/todo").text
     assert ref not in stopped_cards(page) and ids["asking"] in page
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_a_failed_close_on_revise_is_not_called_blocked(proj, monkeypatch, blocked):
+    root, ids, _ = proj
+    c, gid = client(root), ids["gate"]
+    if blocked:
+        default_br(root)("dep", "add", gid, ids["task"], json=False)
+    f = forms(c.get("/todo").text)["revise", gid]
+
+    def close(br, gid, reason):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(opgates, "close", close)
+    r = press(c, f, text="smaller")
+    g = show(root, gid)
+    assert g["status"] == "open" and any(x["text"] == "revise: smaller (via dashboard)" for x in g["comments"])
+    if blocked:
+        assert "blocked gate stays open" in r.text
+        return
+    assert "br could not close the gate" in r.text and "database is locked" in r.text
+    assert "blocked gate" not in r.text and "sent back for revision" not in r.text
+    assert [(e["verb"], e["ok"]) for e in audit(root)] == [("revise", False)]

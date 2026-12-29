@@ -128,25 +128,38 @@ def approve(br: Callable[..., Any], gid: str, h: str, via: str, gh: Callable[[li
 
 def revise(br: Callable[..., Any], gid: str, h: str, text: str, owner: str | None = None,
            note: str = "") -> Outcome:
-    """Close the gate as `revise: <text>` plus `note`. With `owner`, a gate br will not close (open blocker) gets that as
-    a comment instead, which the campaign reads too. The caller holds the lock."""
+    """Close the gate as `revise: <text>` plus `note`. With `owner`, a gate br will not close gets that as a comment
+    instead, which the campaign reads too; the outcome's state is then `blocked` (the gate has an open blocker) or
+    `unclosed` (the close failed for another reason, given in the message). The caller holds the lock."""
     g = current(br, gid)
     if is_stale(g, h):
         return STALE
     reason = f"revise: {text}{note}"
-    blocked = False
-    if owner and dry_run():       # nothing is closed in a dry run, so ask what br would say
-        from campaign import outcome
-        blocked = bool(outcome.open_blockers(br, g))
-    if not blocked:
+    failed = ""
+    if not (owner and dry_run() and _blockers(br, g)):   # nothing is closed in a dry run, so ask what br would say
         try:
             return close(br, gid, reason)
-        except Exception:  # noqa: BLE001 - blocked gates cannot be closed
+        except Exception as e:  # noqa: BLE001 - blocked gates cannot be closed
             if not owner:
                 raise
+            failed = str(e)
+    # Minor choice: the text is kept as a comment whatever stopped the close, so it is never lost (and the bot, which
+    # does not look at the outcome, behaves as before). If the blockers cannot be read, the gate is not called blocked.
+    try:
+        blocked = not failed or bool(_blockers(br, g))
+    except Exception:  # noqa: BLE001
+        log.warning("cannot read the blockers of %s", gid, exc_info=True)
+        blocked = False
     out = comment(br, gid, owner, reason)
-    out.state = "blocked"
+    out.state = "blocked" if blocked else "unclosed"
+    if not blocked:
+        out.message = failed
     return out
+
+
+def _blockers(br: Callable[..., Any], g: dict) -> list[str]:
+    from campaign import outcome
+    return outcome.open_blockers(br, g)
 
 
 def shown_hash(g: dict, docs: list, note: str, kids: list) -> str:
