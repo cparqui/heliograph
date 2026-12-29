@@ -14,7 +14,7 @@ from channels import describe, view
 from ops import campaigns as opcamp, gates as opgates, parks as opparks
 
 from .actions import (Actions, campaign_hash, campaign_verbs, changed_since_approval, gate_prs, park_hash, park_verbs,
-                      waiting_file, waiting_hash)
+                      finished_campaign, waiting_file, waiting_hash)
 from .model import clean
 
 log = logging.getLogger(__name__)
@@ -94,7 +94,9 @@ class Builder:
         g = opgates.current(self.br, gid)
         if not g or g.get("status") != "open":
             return
-        h = opgates.gate_hash(g)
+        docs, note = self.a.documents(g)     # one read for what is shown and for the buttons' hash
+        kids = self.a.child_epics(g, self.br)
+        h = self.a.shown_hash(g, docs, note, kids)
         it = self.a.gate_item(g, self.br)
         ex, kind = it.extra, view.gate_kind(g)
         labels = [x for x in g.get("labels") or [] if str(x).startswith("gate:")]
@@ -104,16 +106,10 @@ class Builder:
         if ex.get("note"):
             c["lines"].append(ex["note"])
         c["blocks"].append(("What is being decided", cut(view.decision_text({**g, "comments": []}))))
-        docs, note = view.gate_docs(g, self.a.meta, lambda: opcamp.lab_root(self.a.root(), self.a.meta))
-        if kind == "charter" and (found := view.feature_docs(g, self.a.meta)):
-            docs, note = found, ""     # a feature's charter named on a gate the bot takes for a lab one
         c["blocks"] += [(d.name, cut(d.text)) for d in docs]
-        epic = g.get("parent") or guide._epic_of(g)
-        if kind in ("plan", "plan-to-design") and epic:
-            kids = [self.v.row(i) for i, x in self.v.issues.items()
-                    if i.startswith(f"{epic}.") and x.get("issue_type") == "epic"]
-            if kids:
-                c["blocks"].append(("Child epics", cut("\n".join(kids))))
+        if kids:
+            c["blocks"].append(("Child epics", cut("\n".join(
+                f"{x['id']} [{x.get('status', '?')}] {x.get('title', '')}" for x in kids))))
         if note:
             c["lines"].append(note)
         self._comments(c, g)
@@ -185,6 +181,10 @@ class Builder:
                       for s in c["steps"]]
         c["lines"] += self._belonging(epic)
         c["lines"].append(f"Why it stopped: {meaning}")
+        if cid := finished_campaign(root, ref):
+            c["lines"].append(f"Campaign {cid} has finished, so no runner will retry this or read an answer. To run it "
+                              "again, set `retry_parked: true` in .heliograph/campaign.yaml so the next campaign picks "
+                              "it up. Drop takes it off this list.")
         runs = sorted(k for k, x in self.v.runs.items() if x.get("task_id") == task and task)
         c["lines"].append(describe.failure_text(errors[0] if errors else rec.get("reason") or rec.get("summary"),
                                                 self.v.runs[runs[-1]].get("log") if runs else None))
