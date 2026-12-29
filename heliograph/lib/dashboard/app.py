@@ -39,8 +39,9 @@ from starlette.requests import ClientDisconnect
 
 from campaign import guide
 from ops import dry_run
+from ops.campaigns import park_hash
 
-from .actions import CLEARING, LABELS, MAX_TEXT, TEXT_LABELS, Actions, Result, changed_since_approval
+from .actions import CLEARING, LABELS, MAX_TEXT, PARK_VERBS, TEXT_LABELS, Actions, Result, changed_since_approval
 from .cards import Builder, campaign_buttons, park_buttons
 from .model import Project, clean, close_mirrors
 from .settings import Settings
@@ -301,24 +302,32 @@ def create_app(meta, gh=None) -> FastAPI:
                                       blocks=[(link(n), link(x)) for n, x in c["blocks"]],
                                       steps=[link(x) for x in c["steps"]], forms=self.forms(c["buttons"], back)))
 
+        def unsettled(self, todo: list) -> list:
+            """`todo` without the stopped items settled from this page today: a stopped item stays in the project's
+            list until the runner moves its record on, but its card and its place in the counts go with the press."""
+            settled = {(e.get("object"), e.get("hash")) for e in actions.history()
+                       if e.get("ok") and e.get("cleared") and e.get("verb") in PARK_VERBS}
+            pressed = {o for o, _ in settled}
+
+            def done(t: dict) -> bool:
+                ref = str(t["ref"])
+                # the hash still being one that was pressed means the item has not stopped anew since
+                return (t["kind"] == "parked" and ref in pressed
+                        and any((ref, park_hash(actions.root(), ref, v)) in settled for v in PARK_VERBS))
+            return [t for t in todo if not done(t)]
+
         def todo_cards(self, items: list, built: dict, back: str) -> list:
             """(section, card) of every item not already settled from this page."""
-            settled = {(e.get("object"), e.get("hash")) for e in actions.history() if e.get("ok") and e.get("cleared")}
-            builder, out = Builder(self, actions), []
-            for t in items:
-                c = built.get((t["kind"], str(t["ref"]))) or builder.card(t)
-                # a stopped item stays listed until the runner moves its record on: it is settled, so leave it out
-                if c["kind"] == "parked" and any((c["ref"], b["h"]) in settled for b in c["buttons"]):
-                    continue
-                out.append((t["section"], self.render_card(c, back)))
-            return out
+            builder = Builder(self, actions)
+            return [(t["section"], self.render_card(built.get((t["kind"], str(t["ref"]))) or builder.card(t), back))
+                    for t in self.unsettled(items)]
 
         def waiting_todo(self) -> list[dict]:
             s = snapshot()
             return s.todo if s else self.p.todo()
 
         def page(self, title, sections, status=200, todo=None, age=0, result=None):
-            todo = self.waiting_todo() if todo is None else todo
+            todo = self.unsettled(self.waiting_todo() if todo is None else todo)
             now = Project(meta)      # this view may be the shared snapshot: collect new errors apart from it
             usage = now.usage()
             html = PAGE.render(title=self.link(title), name=clean(title), dry=dry_run(), usage=usage, age=age,
@@ -353,7 +362,7 @@ def create_app(meta, gh=None) -> FastAPI:
             d = self.camps[cid]
             epics = self.epics_of(d)
             done = sum(self.issues.get(e, {}).get("status") == "closed" for e in epics)
-            waiting = sum(t["section"] != "earlier" and self.belongs(t, cid, epics) for t in todo)
+            waiting = sum(t["section"] != "earlier" and self.belongs(t, cid, epics) for t in self.unsettled(todo))
             status = "run-epic" if d["run"] else d["state"].get("status", "draft")
             return (f"{cid} [{status}] epics {done}/{len(epics)} done, "
                     f"waiting on you: {waiting}")

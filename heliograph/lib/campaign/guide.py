@@ -495,6 +495,11 @@ def gate_title(g: dict, epic: str | None, beads: "Beads") -> str:
     return t if t and t != g["id"] else "A gate needs your decision"
 
 
+def _dropped(br: Callable[..., Any], root: Path, ref: str, owner: str, actor: str) -> bool:
+    from ops.parks import acted      # ops.parks imports this module
+    return acted(br, root, ref, owner, actor) == "drop"
+
+
 def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, owner: str,
             campaign: str | None = None, retry_parked: bool = False, include_running: bool = False,
             gate_ok: Callable[[dict], bool] | None = None, initiatives: list[str] | None = None) -> list[Item]:
@@ -544,6 +549,8 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
                 if beads.closed(epic) or done_elsewhere(root, epic, cid) \
                         or (resolve_ref(root, store.nid(it)) or (cid,))[0] != cid:
                     continue                      # resolved: closed or finished in another campaign
+                if st.get("status") in ("done", "rejected") and _dropped(br, root, store.nid(it), owner, actor):
+                    continue                      # no runner is left to take the drop up: it counts at once
                 meaning, steps, retry = park_fix(rec.get("reason"), epic, owner, retry_parked, rec.get("kind"))
                 q = question_of(rec)
                 task = next((a[5:] for a in arts if a.startswith("task:")), "")
