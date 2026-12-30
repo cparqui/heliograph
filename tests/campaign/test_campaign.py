@@ -431,3 +431,16 @@ def test_initiative_list_labels_the_campaign_gate(tmp_path):
     env = policies.Env(root=tmp_path, cdir=cdir, br=b, cfg=c, now=NOW, log=None)
     gate = policies._ensure_gate(env)
     assert {"initiative:tooling", "initiative:research"} <= set(gate["labels"])
+
+
+def test_a_driver_that_dies_on_an_error_does_not_leave_the_state_running(tmp_path):
+    cdir, _ = drafted(tmp_path)
+    store.approve(cdir, "me", "t")
+
+    def die(epic, ctx):
+        raise KeyboardInterrupt      # not an Exception: nothing inside the loop catches it
+
+    with pytest.raises(KeyboardInterrupt):
+        run_stopping(cdir, tmp_path, beads(), {"experiment": die})
+    st = store.load_state(cdir)
+    assert st["status"] == "halted" and st["pid"] is None and "driver error" in st["halted"]["reason"]

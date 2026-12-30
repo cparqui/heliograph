@@ -69,8 +69,10 @@ def current(br: Callable[..., Any], gid: str) -> dict | None:
     return res[0] if isinstance(res, list) and res else res or None
 
 
-def close(br: Callable[..., Any], gid: str, reason: str) -> Outcome:
-    return act(f"br close {gid} --reason {reason!r}", lambda: br("close", gid, "--reason", reason, json=False))
+def close(br: Callable[..., Any], gid: str, reason: str, force: bool = False) -> Outcome:
+    flag = ["--force"] if force else []
+    return act(" ".join([f"br close {gid} --reason {reason!r}", *flag]),
+               lambda: br("close", gid, "--reason", reason, *flag, json=False))
 
 
 def comment(br: Callable[..., Any], iid: str, actor: str, message: str) -> Outcome:
@@ -119,9 +121,11 @@ def approve(br: Callable[..., Any], gid: str, h: str, via: str, gh: Callable[[li
     if refusal:
         return refusal
     with locked(meta):
-        if is_stale(current(br, gid), h):      # changed or closed while GitHub was asked
+        g = current(br, gid)
+        if is_stale(g, h):      # changed or closed while GitHub was asked
             return STALE
-        out = close(br, gid, reason or f"approved: via {via}")
+        from campaign import outcome
+        out = close(br, gid, reason or f"approved: via {via}", force=bool(outcome.deferred_blockers(br, g)))
     out.warning = warning
     return out
 

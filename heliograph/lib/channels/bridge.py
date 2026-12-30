@@ -217,7 +217,7 @@ class Bridge:
         text, acts = self._gate_ui(g, it, h)
         if any(len(a.id.encode()) > MAX_CB for a in acts):
             log.warning("gate id %s too long for button data; sending without buttons", g["id"])
-            ref = self.ch.send(text + f"\n\n(too long for buttons; run: br close {g['id']} --reason \"approved: ...\")")
+            ref = self.ch.send(text + f"\n\n(too long for buttons; run: br close {g['id']}{' --force' if outcome.deferred_blockers(self.br, g) else ''} --reason \"approved: ...\")")
         else:
             ref = self.ch.send(text, acts)
         self.state["gates"][g["id"]] = h
@@ -239,7 +239,7 @@ class Bridge:
         sent = 0
         for g in gates:
             freed = (g["id"] in self.state.get("blocked", [])      # its Approve button was withheld: send again once possible
-                     and not outcome.open_blockers(self.br, self._get(g["id"], scoped=False) or g))
+                     and not outcome.approval_blockers(self.br, self._get(g["id"], scoped=False) or g))
             if force or freed or self.state["gates"].get(g["id"]) != gate_hash(g):
                 self._send_gate(g)
                 sent += 1
@@ -390,7 +390,7 @@ class Bridge:
         try:
             out = opgates.approve(self.br, gid, h, "telegram", self.gh, prs=prs, strict=False, meta=self.meta)
         except Exception:  # noqa: BLE001
-            if not outcome.open_blockers(self.br, g):
+            if not outcome.approval_blockers(self.br, g):
                 raise          # not a refusal we can explain: reported as any br failure
             return self._refused(r, g, it, h)
         if out.message == STALE.message:     # closed from the other front end meanwhile

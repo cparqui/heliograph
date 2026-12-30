@@ -88,3 +88,15 @@ def test_dry_run_comments_nothing(tmp_path):
     b = beads()
     assert go(tmp_path, b, lambda e, c: Result("done", "ok"), dry_run=True)[0] == 0
     assert not any(c[0] == "comments" for c in b.calls)
+
+
+def test_an_approved_charter_does_not_start_a_blocked_epic(tmp_path):
+    b = beads().epic("dep", "build first", ["initiative:amoeba", "kind:build"]).depends("e1", "dep")
+    b.child("g1", "e1")
+    b.issues["g1"].update(issue_type="gate", labels=["gate:charter"], status="closed", close_reason="approved: ok")
+    called = []
+    code, r = go(tmp_path, b, lambda e, c: called.append(1) or Result("done", "ok"))
+    assert code == 2 and r.retry and "(dep)" in r.reason and not called
+    b.issues["dep"]["status"] = "closed"
+    go(tmp_path, b, lambda e, c: called.append(1) or Result("done", "ok"))
+    assert called

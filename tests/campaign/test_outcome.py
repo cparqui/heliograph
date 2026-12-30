@@ -2,6 +2,8 @@
 import json
 import time
 
+import pytest
+
 from campaign import guide, outcome, pull, store
 from campaign.config import DEFAULTS
 from campaign.decisions import DecisionLog
@@ -9,6 +11,7 @@ from campaign.driver import record_outcome
 from campaign.handlers.experiment import backfill
 from campaign.types import Result
 from experiment import driver as xd
+from ops import gates as opgates
 
 from fake_beads import FakeBeads
 
@@ -89,3 +92,45 @@ def test_backfill_closes_only_finished_series(tmp_path):
     (series / "state.json").write_text(json.dumps({"halted": {"reason": "plateau: no gain"}}))
     backfill(br, tmp_path, {}, ["pl-exp-b0"])
     assert outcome.NOT_MET in br.issues["pl-exp-b0"]["labels"]
+
+
+def test_cleanup_reports_are_drained_into_the_log_and_onto_the_epic(tmp_path):
+    br = setup()
+    log = DecisionLog(tmp_path / "log")
+    (log.dir / "cleanups.jsonl").write_text(json.dumps({"what": "moved leftovers to rescue/x"}) + "\n")
+    record_outcome(br, "pl-exp-b0", Result("parked", "r"), "campaign", log)
+    assert [(e["kind"], e["summary"]) for e in log.entries()] == [("cleanup", "moved leftovers to rescue/x")]
+    assert any(c[0] == "comments" and c[2] == "pl-exp-b0" for c in br.calls)
+    assert not (log.dir / "cleanups.jsonl").exists()
+
+
+def blocked_gate(label):
+    br = setup()      # pl-exp-b2 waits on pl-exp-b0; g-b2 is its gate
+    br.issues["g-b2"].update(title=f"Gate: {label}", labels=[label, "initiative:x"])
+    return br
+
+
+@pytest.mark.parametrize("label", ["gate:charter", "gate:plan"])
+def test_charter_and_plan_gates_of_a_blocked_epic_can_be_approved(tmp_path, label):
+    br = blocked_gate(label)
+    gate = br("show", "g-b2")[0]
+    it = guide.gate_notes(guide.generic_gate(gate, "tai"), gate, br)
+    assert "blocked" not in it.extra
+    assert any("br close g-b2 --force " in s for s in it.steps) and any("still waits for" in s and "pl-exp-b0" in s for s in it.steps)
+    assert opgates.approve(br, "g-b2", opgates.gate_hash(gate), "dashboard", meta=tmp_path).ok
+    assert br.issues["g-b2"]["status"] == "closed" and br.issues["pl-exp-b0"]["status"] == "open"
+
+
+def test_other_gates_of_a_blocked_epic_keep_waiting():
+    br = blocked_gate("gate:build-to-deploy")
+    assert outcome.approval_blockers(br, br("show", "g-b2")[0])
+    br = blocked_gate("gate:charter")
+    br.depends("g-b2", "pl-exp-b0")       # the gate's own blocker still counts
+    assert outcome.approval_blockers(br, br("show", "g-b2")[0])
+
+
+def test_children_of_a_blocked_epic_wait_for_its_blockers():
+    br = setup()
+    br.epic("pl-kid", "kid", ["kind:build", "initiative:x"])
+    br.deps.append(("pl-kid", "pl-exp-b2", "parent-child"))
+    assert pull._Graph(br, dict(DEFAULTS), set()).blockers("pl-kid") == ["pl-exp-b0"]

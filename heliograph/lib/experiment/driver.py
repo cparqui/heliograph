@@ -743,17 +743,19 @@ class Driver:
         st["shortfalls"].append(round(short, 4))
         if short == 0:
             hold = g["scorer"]["holdout_cmd"]
-            if hold:
-                self.logged("holdout", hold.format(round_dir=rd).split(), rd / "holdout.log", timeout)
-                hm = json.loads((rd / "metrics_holdout.json").read_text())
-                self.evaluate_other_models(g, spec["run_cmd"], rd, timeout, hold, "metrics_holdout_by_model.json")
-                margin = g.get("holdout_margin", 0.0)
-                missed = {k: hm.get(k, 0.0) for k, t in g["thresholds"].items() if threshold_gap(k, t, hm, margin) > 0}
-                if not missed:
-                    self.s.save_state(st)
-                    raise Halt("SUCCESS: all thresholds met on the tuning split and the held-out split "
-                               f"(held-out: {hm})")
-                st["last_holdout_miss"] = missed  # tuning passed but held-out did not: keep going, more data needed
+            if not hold:  # no held-out split: meeting every threshold on the tuning split is the whole test
+                self.s.save_state(st)
+                raise Halt("SUCCESS: all thresholds met on the tuning split (no held-out split)")
+            self.logged("holdout", hold.format(round_dir=rd).split(), rd / "holdout.log", timeout)
+            hm = json.loads((rd / "metrics_holdout.json").read_text())
+            self.evaluate_other_models(g, spec["run_cmd"], rd, timeout, hold, "metrics_holdout_by_model.json")
+            margin = g.get("holdout_margin", 0.0)
+            missed = {k: hm.get(k, 0.0) for k, t in g["thresholds"].items() if threshold_gap(k, t, hm, margin) > 0}
+            if not missed:
+                self.s.save_state(st)
+                raise Halt("SUCCESS: all thresholds met on the tuning split and the held-out split "
+                           f"(held-out: {hm})")
+            st["last_holdout_miss"] = missed  # tuning passed but held-out did not: keep going, more data needed
         name = g.get("primary_metric") or next(iter(g["thresholds"]))
         value = metrics.get(name)
         primary = st.setdefault("primary", [])
