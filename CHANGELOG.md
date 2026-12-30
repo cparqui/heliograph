@@ -7,6 +7,7 @@ still moving).
 
 ## [Unreleased]
 
+- campaign: the feature QA loop's `stop.max_rounds` defaults to 10, as for experiments, and may be left out.
 - campaign: merging a build or feature gate's PR now approves the gate (`approved: merged PR <url>`), once all of its
   PRs are merged. The driver, `run-epic`, `tick`, `todo` and the Telegram bot check it.
 - campaign: `initiative:` also takes a list; `pull` then ranks the epics of all of them in one queue, beads

@@ -24,6 +24,7 @@ from . import build
 from .build import GATE_LABEL, PR_RE, TERMINAL_OK, _one
 
 SERIOUS = ("blocker", "major")
+MAX_ROUNDS = 10  # `stop.max_rounds` overrides; the same default as experiments
 MINOR_ROUNDS = 2  # fix rounds for minor findings alone, per feature; `stop.minor_rounds` overrides
 DEFER_MIN_H = 1.0  # a minor finding may be deferred only if fixing it takes at least this long
 _DEFER = re.compile(r"^DEFER (\S+) (\d+(?:\.\d+)?) ?h:(.*)$", re.M)
@@ -78,8 +79,9 @@ class Loop:
             if halted["approved"] == self.approved:
                 raise self.stopped(halted["why"])
             del self.st["halted"]  # re-chartered
-        if len(history) >= stop["max_rounds"] + self.st["extra"]:
-            raise self.give_up(f"max_rounds ({stop['max_rounds']}) reached")
+        max_rounds = stop.get("max_rounds", MAX_ROUNDS)
+        if len(history) >= max_rounds + self.st["extra"]:
+            raise self.give_up(f"max_rounds ({max_rounds}) reached")
         best, flat = None, 0
         for n in history[self.st.get("since", 0):]:
             if n == 0:  # nothing serious open: a later regression starts a new count
