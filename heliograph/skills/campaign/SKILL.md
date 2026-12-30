@@ -33,6 +33,9 @@ cost: {gpu_h: 6, claude: 0.1}
 ```
 ````
 
+`cost.gpu_h` is a sizing estimate for drafting campaigns, never a spending limit: the GPU is local and a series
+may use as much as it needs. Do not copy it into a charter as a budget, and do not stop or ask when it is used up.
+
 `run-epic` runs one epic's handler in the foreground (usage gate, PAUSE/STOP files and logs under `campaigns/epic-<id>/`) and comments the result on the epic. It refuses an epic with no `kind:` or any `needs:*` label. Exit 0 done, 2 parked (retryable), 1 failed.
 
 The driver never pushes, merges, or closes a gate. Build epics end at `gate:build-to-deploy`.

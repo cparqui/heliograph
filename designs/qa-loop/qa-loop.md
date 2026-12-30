@@ -87,7 +87,7 @@ metrics:
 off_limits: []             # paths, APIs, behaviours that must not change
 decisions: []              # choices already made, so agents do not ask again
 stop:
-  max_rounds: 6
+  max_rounds: 10           # default 10
   plateau_rounds: 2        # rounds without fewer open serious findings
   quiet_rounds: 1          # exploration rounds with no new serious finding
   minor_rounds: 2          # optional: fix rounds for minor findings alone (default 2)

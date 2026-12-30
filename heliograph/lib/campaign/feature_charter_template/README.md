@@ -3,7 +3,7 @@
 Copy `charter.yaml` and `protected/` to `features/<epic-id>/` in the meta repo and fill them in. Background:
 `designs/qa-loop/qa-loop.md`, "Charter".
 
-- Required: `goal`, `repos`, `acceptance`, `coverage`, `stop`. Unknown keys are errors.
+- Required: `goal`, `repos`, `acceptance`, `coverage`, `stop`. Unknown keys are errors. `stop.max_rounds` is 10 when left out, as for experiments.
 - Each repo must be a git repo with `.heliograph/sandbox.yaml` on its local `main`, containing the chosen profile.
 - `coverage` lists every in-scope item of the design, each with acceptance id(s) or `not in this build`. Go through
   the design item by item; do not derive the list from the cases. After the cases pass, a reviewer marks each item

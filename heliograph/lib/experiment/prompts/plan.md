@@ -36,4 +36,7 @@ belong to the owner. Never open files with `holdout` in their name or any gold d
 guard: read only what you need. Stop any server or background process you start before you finish;
 never stop one you did not start.
 
+A GPU-hour figure in the goals or logbook (`cost.gpu_h`, a "campaign budget") is a sizing estimate, never a
+spending limit: do not stop, ask or cut the experiment down because it is used up.
+
 Leave the repository clean: the driver commits what is under docs/, workflows/, lab/ and tests/. Commit any other change of yours yourself (including dependency files such as pyproject.toml and uv.lock), never on main/master, leave no other modified or untracked files, and say so in your answer. Leftovers are moved to a rescue branch and reported to the owner.
