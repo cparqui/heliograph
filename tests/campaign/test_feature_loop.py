@@ -1,11 +1,12 @@
 """Round loop, stop rules, resume and final integration; the build handler and QA round are faked."""
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import yaml
 
-from campaign import qa
+from campaign import charter as fc, qa
 from campaign.handlers import build, feature_loop
 from campaign.types import Result
 from usage import UsageHalt
@@ -16,12 +17,19 @@ GOOD, BAD = (True, []), (False, [BUG])
 
 
 @pytest.fixture
-def loop(w, monkeypatch):  # noqa: F811
+def loop(w, monkeypatch, request):  # noqa: F811
     """An approved feature; `w.rounds` scripts the QA results, `w.built` records the build epics."""
     for name, role in (("eng", "engineer"), ("integ", "integrator")):
         d = w.meta / ".claude" / "agents" / name
         d.mkdir(parents=True)
         (d / "roles.yaml").write_text(f"roles:\n  - name: {role}\n")
+    charter = w.dir / "charter.yaml"
+    doc = yaml.safe_load(charter.read_text())
+    max_rounds = getattr(request, "param", 6)  # None leaves it out, for the default
+    doc["stop"]["max_rounds"] = max_rounds
+    if max_rounds is None:
+        del doc["stop"]["max_rounds"]
+    charter.write_text(yaml.safe_dump(doc))
     w.rounds, w.built = [], []
     w.build_result = Result("done", "built")
 
@@ -81,6 +89,15 @@ def test_gives_up_without_pr_and_stays_parked(loop, rounds, why):
     assert why in r.reason and "git -C service-a diff main...feature/E1" in r.reason, stop
     assert not final_gates(loop)
     assert why in run(loop).reason  # resume does not build again
+
+
+@pytest.mark.parametrize("loop", [None], indirect=True)
+def test_max_rounds_defaults_to_ten(loop):
+    loop.rounds = [(False, [BUG] * n) for n in range(11, 0, -1)]  # always improving, so no plateau
+    r = run(loop)
+    assert "max_rounds (10)" in r.reason and len(loop.rounds) == 1
+    template = Path(fc.__file__).parent / "feature_charter_template" / "charter.yaml"
+    assert yaml.safe_load(template.read_text())["stop"]["max_rounds"] == 10
 
 
 def test_unanswered_question_parks_and_an_answer_resumes(loop):

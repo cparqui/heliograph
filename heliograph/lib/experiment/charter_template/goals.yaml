@@ -4,7 +4,7 @@
 
 goal: >
   FROM-SOURCE: what the series asks, the fixed starting point, what is off limits, what each round
-  must report (cost next to quality). Name the held-out rule: tune split only; the driver runs hold-out once.
+  must report (cost next to quality). No GPU-hour budget or cap: an epic's cost.gpu_h is only a sizing estimate. Name the held-out rule: tune split only; the driver runs hold-out once.
 
 tuning_model: FROM-SOURCE        # the driver sets --model from this
 also_evaluate: []                # report-only extra models; each multiplies round time

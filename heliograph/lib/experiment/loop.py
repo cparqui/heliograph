@@ -151,20 +151,24 @@ def read_review(s: xd.Series) -> dict:
 
 
 def baseline_cmd(s: xd.Series, picks: list[int]) -> tuple[list, float | None]:
-    """The final recipe with only the picked rounds' changes: (run_cmd, timeout_s)."""
+    """The final recipe with only the picked rounds' changes: (run_cmd, timeout_s).
+
+    The time limit is the longest of the first round's and the picked rounds'."""
     rounds = ab.load_rounds(s.dir, {}) if (s.dir / "rounds").is_dir() else []
     if not rounds:
         raise Park(f"series {s.name} has no rounds with metrics to build a baseline from")
     final = rounds[-1]
     touched: dict[str, list] = {}
-    for r in ab.lineage(rounds):
+    chain = ab.lineage(rounds)
+    for r in chain:
         for flag, change in r.delta.items():
             touched.setdefault(flag, []).append((r.n, change))
     cmd = list(final.spec["run_cmd"])
     for flag, changes in touched.items():
         kept = [c for n, c in changes if n in picks]
         cmd = ab.set_flag(cmd, flag, kept[-1].get("to") if kept else changes[0][1].get("from"))
-    return ab.set_flag(cmd, "--reuse", None), final.spec.get("timeout_s")
+    # the limit of the rounds the baseline is made of, not of the last round (which may not have trained at all)
+    return ab.set_flag(cmd, "--reuse", None), ab.longest_timeout([chain[0], *(r for r in chain[1:] if r.n in picks)])
 
 
 def start_next(prev: xd.Series, nxt: xd.Series, rev: dict) -> None:
