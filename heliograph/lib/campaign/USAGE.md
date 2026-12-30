@@ -158,7 +158,7 @@ A campaign is a subgraph of nodes, listed topologically in `campaign.yaml`; each
 
 **Pull.** Seeds are ranked as before (phase, track balance, unblocks, cost) but need not be unblocked. A seed is
 pulled with its *closure*: itself, its transitive open blockers (parent-child edges ignored) and the stage nodes of
-every member. The epic comes `after` its stage gate and its blockers; the first stage has no `after`, so plan and
+every member (a child epic also waits on its parents' blockers). The epic comes `after` its stage gate and its blockers; the first stage has no `after`, so plan and
 charter gates reach you early. A closure is added atomically: `max_items` (8) counts epic and stage nodes (not gates),
 and the estimated hours must stay within `target_hours` (see "Campaign size in hours"). Only nodes not already chosen
 count, so a shared blocker is paid once. After each pick the remaining seeds are ranked again, counting what the draft
@@ -213,6 +213,10 @@ children close, and the driver then closes the umbrella epic itself.
 **What is waiting on me.** `campaign show <id>`, `campaign todo` and the digest list every awaited gate with the
 exact action (`br close <gate> --reason "approved: ..."`, a `revise:` comment, or "merge the PR, then close the
 gate") and the nodes it unblocks.
+
+A `gate:charter` or `gate:plan` gate can be approved while its epic is still blocked by another epic: the card says
+what the work still waits for, and closing it by hand then takes `br close --force`. The campaign (and `run-epic`)
+starts the work only once the blockers allow it. Merge gates, and a gate with a blocker of its own, keep waiting.
 
 **Feature epics** (`kind:feature`, `designs/qa-loop/qa-loop.md`). The charter step comes first; then the build loop (below). The epic's
 `role:researcher` task drafts `features/<epic>/` (see `feature_charter_template/README.md`); the handler validates it,

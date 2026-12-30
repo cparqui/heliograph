@@ -112,7 +112,16 @@ class _Graph:
         return self.issues[iid]
 
     def blockers(self, iid: str) -> list[str]:
-        return [d["id"] for d in _real(self.show(iid).get("dependencies")) if d.get("status") != "closed"]
+        """Open blockers of `iid` and of its parent epics: beads holds a child of a blocked epic back too."""
+        out: list[str] = []
+        seen: set[str] = set()
+        cur: str | None = iid
+        while cur and cur not in seen:
+            seen.add(cur)
+            deps = self.show(cur).get("dependencies") or []
+            out += [d["id"] for d in _real(deps) if d.get("status") != "closed"]
+            cur = next((d["id"] for d in deps if d.get("dependency_type") == "parent-child"), None)
+        return [b for b in dict.fromkeys(out) if b not in seen]
 
     def closure(self, seed: str) -> tuple[list[str], str | None]:
         """Members in dependency-first order (blockers before dependents), or (…, why the seed cannot be pulled)."""

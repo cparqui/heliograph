@@ -380,10 +380,14 @@ def gate_item(g: dict, meta: Path, owner: str, gh: GhFn, pr_hint: str | None = N
 
 def gate_notes(it: Item, g: dict, br: Callable[..., Any]) -> Item:
     """Say when the tracker would refuse the approval, and when an input did not meet its goal."""
-    blockers = outcome.open_blockers(br, g)
+    blockers = outcome.approval_blockers(br, g)
     if blockers:
         it.extra["blocked"] = blockers
         it.steps = [outcome.blocked_words(blockers) if s.startswith("Approve:") else s for s in it.steps]
+    elif waits := outcome.deferred_blockers(br, g):
+        it.steps = [s.replace(f"br close {g['id']} ", f"br close {g['id']} --force ") for s in it.steps]
+        it.steps.insert(min(1, len(it.steps)), "You can approve this now. The work behind it still waits for "
+                        + ", ".join(waits) + ".")
     note = outcome.unmet_inputs(br, g.get("parent") or _epic_of(g))
     if note:
         it.extra["note"] = note

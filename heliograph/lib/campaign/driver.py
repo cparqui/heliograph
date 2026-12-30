@@ -724,6 +724,12 @@ def run_epic(epic_id: str, cdir_root: Path, meta_repo: Path, cfg: dict, br: Call
     handler = registry.get(cand.kind)
     if handler is None:
         raise SystemExit(f"{epic_id}: refused, no handler registered for kind {cand.kind!r}")
+    # a charter may be approved while the epic is blocked; the work behind it may not start until it is unblocked
+    if outcome.approved_charter(br, full) and (waits := outcome.open_blockers(br, full)):
+        why = f"charter approved; waits on {', '.join(waits)}"
+        DecisionLog(cdir, now=now).decision("item_parked", f"{epic_id}: {why}", "")
+        print(f"{epic_id}: parked, {why}")
+        return EXIT["parked"], Result("parked", why, reason=why, retry=True)
     log = DecisionLog(cdir, now=now)
     actor = cfg.get("actor", "campaign")
     sleep_fn = sleep or time.sleep

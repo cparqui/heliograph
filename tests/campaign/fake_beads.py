@@ -75,8 +75,8 @@ class FakeBeads:
             # like br: refused while the issue or a parent has an open blocker, or an epic has open children
             i = args[1]
             chain = [i] + [b for a, b, t in self.deps if a == i and t == "parent-child"]
-            if any(a in chain and t != "parent-child" and self.issues[b]["status"] != "closed" for a, b, t in self.deps) \
-                    or any(b == i and t == "parent-child" and self.issues[a]["status"] != "closed" for a, b, t in self.deps):
+            if "--force" not in args and any(a in chain and t != "parent-child" and self.issues[b]["status"] != "closed" for a, b, t in self.deps) \
+                    or "--force" not in args and any(b == i and t == "parent-child" and self.issues[a]["status"] != "closed" for a, b, t in self.deps):
                 raise RuntimeError("br close: skipped, blocked")
             self.issues[i].update(status="closed", close_reason=args[args.index("--reason") + 1])
             return ""
