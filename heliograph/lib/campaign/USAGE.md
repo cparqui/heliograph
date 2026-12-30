@@ -254,6 +254,10 @@ cap the whole campaign, not each initiative. A single slug ranks as before, with
 
 ## Campaign size in hours
 
+**GPU hours are estimates, not limits.** `cost.gpu_h` in an epic's `campaign` block only sizes campaigns. The GPU is
+local and a series may use as much as it needs: charters must not state it as a budget or cap, and agents do not stop
+or ask when it is used up. `experiment_cap_h` below is not a spending limit either: the experiment carries over.
+
 A campaign is sized to finish in about a day. In `.heliograph/campaign.yaml`:
 
 ```yaml

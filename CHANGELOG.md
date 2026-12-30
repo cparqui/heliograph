@@ -7,6 +7,8 @@ still moving).
 
 ## [Unreleased]
 
+- experiment, campaign: the guidance and series prompts say that `cost.gpu_h` is a sizing estimate, never a
+  spending limit; charters must not state it as a budget or cap.
 - experiment: a new series' baseline takes its time limit from the rounds it is made of (the longest of the first
   and the picked ones), not from the last round; ablation variants get the longest limit of the recipe's rounds.
 - campaign: the feature QA loop's `stop.max_rounds` defaults to 10, as for experiments, and may be left out.
