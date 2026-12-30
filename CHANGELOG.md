@@ -11,6 +11,8 @@ still moving).
   PRs are merged. The driver, `run-epic`, `tick`, `todo` and the Telegram bot check it.
 - campaign: `initiative:` also takes a list; `pull` then ranks the epics of all of them in one queue, beads
   priority first, with one size cap in hours. A single slug works as before.
+- dashboard: approve, revise, comment, check merged, campaign controls, stopped items and waiting workers from the
+  web page, through `lib/ops/`, with stale-press refusal, CSRF, a Host allow-list, token login and an audit log.
 - dashboard: a local read-only web view of campaigns, epics, issues and what is waiting on the owner
   (`python3 -m dashboard --project . serve [--dry-run]`, see `heliograph/lib/dashboard/README.md`).
 - ops: the Telegram bot's owner actions moved to `lib/ops/`, shared with the dashboard, with a dry-run switch.

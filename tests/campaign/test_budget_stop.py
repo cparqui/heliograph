@@ -1,5 +1,8 @@
+import shutil
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "heliograph" / "lib"))
 
@@ -15,6 +18,8 @@ from types import SimpleNamespace
 
 from campaign.handlers import build
 from fakes import World
+
+needs_jq = pytest.mark.skipif(not shutil.which("jq"), reason="dispatch.sh and run_worker.sh need jq")
 
 
 def test_step_floor_learns_from_spend_with_model_floor():
@@ -71,6 +76,7 @@ def test_build_handler_holds_after_three_stops_until_owner_deletes_mark(tmp_path
     assert slept and "OWNER ACTION" in said[0][-1]
 
 
+@needs_jq
 def test_manual_worker_waits_resumes_and_holds(tmp_path):
     (tmp_path / "claude").write_text('''#!/bin/sh
 n=$(cat n 2>/dev/null || echo 0); n=$((n+1)); echo $n > n; echo "$@" >> args

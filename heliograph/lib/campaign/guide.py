@@ -35,9 +35,10 @@ def default_gh(args: list[str], cwd: str | Path | None = None) -> str | None:
     return p.stdout if p.returncode == 0 else None
 
 
-def approve_merged_gates(br: Callable[..., Any], gh: GhFn | None = None, initiatives: Any = None) -> list[tuple[dict, str]]:
+def approve_merged_gates(br: Callable[..., Any], gh: GhFn | None = None, initiatives: Any = None,
+                         meta: Path | None = None) -> list[tuple[dict, str]]:
     """`ops.gates.approve_merged` with this machine's `gh`, limited to `initiatives` when given."""
-    return approve_merged(br, gh or default_gh, lambda g: in_scope(g, initiatives))
+    return approve_merged(br, gh or default_gh, lambda g: in_scope(g, initiatives), meta)
 
 
 def gate_initiatives(g: dict) -> set[str]:
@@ -99,7 +100,7 @@ def camp_in_scope(camp: dict, beads: "Beads", initiatives: list[str] | None) -> 
 
 def done_elsewhere(root: Path, epic: str, here: str) -> bool:
     """The epic's own node finished in another campaign."""
-    for cid in store.list_ids(root):
+    for cid in store.readable_ids(root):
         if cid == here:
             continue
         cdir = Path(root) / cid
@@ -450,7 +451,7 @@ def resolve_ref(root: Path, ref: str) -> tuple[str, dict] | None:
     """(campaign, record) that `ref` means now: the newest running/waiting/paused campaign holding it, else the newest
     campaign with a record of it. Older campaigns' leftovers never win. The record is {} if not started there yet."""
     newest = None
-    for cid in sorted(store.list_ids(root), key=_age, reverse=True):
+    for cid in sorted(store.readable_ids(root), key=_age, reverse=True):
         cdir = Path(root) / cid
         try:
             st = store.load_state(cdir)
@@ -494,6 +495,11 @@ def gate_title(g: dict, epic: str | None, beads: "Beads") -> str:
     return t if t and t != g["id"] else "A gate needs your decision"
 
 
+def _dropped(br: Callable[..., Any], root: Path, ref: str, owner: str, actor: str) -> bool:
+    from ops.parks import acted      # ops.parks imports this module
+    return acted(br, root, ref, owner, actor) == "drop"
+
+
 def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, owner: str,
             campaign: str | None = None, retry_parked: bool = False, include_running: bool = False,
             gate_ok: Callable[[dict], bool] | None = None, initiatives: list[str] | None = None) -> list[Item]:
@@ -513,7 +519,7 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
     gate_epic: dict[str, str] = {}
     awaited: dict[str, tuple[str, list[str]]] = {}
     cur_epics: dict[str, set[str]] = {}
-    cids = [c for c in store.list_ids(root) if campaign in (None, c)]
+    cids = [c for c in store.readable_ids(root) if campaign in (None, c)]
     for cid in cids:
         cdir = Path(root) / cid
         camp, st = store.load_campaign(cdir), store.load_state(cdir)
@@ -543,6 +549,8 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
                 if beads.closed(epic) or done_elsewhere(root, epic, cid) \
                         or (resolve_ref(root, store.nid(it)) or (cid,))[0] != cid:
                     continue                      # resolved: closed or finished in another campaign
+                if st.get("status") in ("done", "rejected") and _dropped(br, root, store.nid(it), owner, actor):
+                    continue                      # no runner is left to take the drop up: it counts at once
                 meaning, steps, retry = park_fix(rec.get("reason"), epic, owner, retry_parked, rec.get("kind"))
                 q = question_of(rec)
                 task = next((a[5:] for a in arts if a.startswith("task:")), "")
@@ -650,7 +658,7 @@ def current_campaigns(root: Path, br: Callable[..., Any], initiatives: list[str]
     """(campaign, state) of every running / waiting / paused / draft campaign in scope."""
     beads = Beads(br)
     out = []
-    for cid in store.list_ids(root):
+    for cid in store.readable_ids(root):
         try:
             camp, st = store.load_campaign(Path(root) / cid), store.load_state(Path(root) / cid)
         except Exception:  # noqa: BLE001 - one unreadable campaign must not hide the others

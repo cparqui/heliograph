@@ -108,8 +108,9 @@ def make_br(meta: Path):
 
 
 class Project:
-    def __init__(self, meta: Path, br=None):
+    def __init__(self, meta: Path, br=None, gh=None):
         self.meta = Path(meta)
+        self.gh = gh
         self.br = br or make_br(self.meta)
         self.errors: list[str] = []
 
@@ -226,7 +227,12 @@ class Project:
         """Same items, same order and fields as `campaign todo --json`."""
         def load():
             cfg = config.load(self.meta)
-            t = guide.build_todo(self.campaigns_root(), self.meta, self.br, None, cfg["continuation"]["gate_assignee"],
+            root = self.campaigns_root()
+            for cid in store.list_ids(root) if root.is_dir() else []:
+                why = store.unreadable(root / cid)
+                if why:
+                    self.errors.append(f"{cid}: this campaign cannot be read and is left out of Todo ({why})")
+            t = guide.build_todo(self.campaigns_root(), self.meta, self.br, self.gh, cfg["continuation"]["gate_assignee"],
                                  guide.scope_initiatives(self.meta, cfg), cfg["retry_parked"])
             return [{**i.to_dict(), "section": sec} for sec, its in
                     (("needs", t.needs), ("stopped", t.stopped), ("earlier", t.old)) for i in its]
