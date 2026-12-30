@@ -71,7 +71,7 @@ def drain_cleanups(br: Callable[..., Any], epic: str, actor: str, log: DecisionL
         return
     for line in lines:
         what = json.loads(line)["what"]
-        log("cleanup", what, "")
+        log.decision("cleanup", what)
         _comment(br, epic, actor, what)
 
 
@@ -207,6 +207,30 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
                  registry: dict[str, Callable], now: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] | None = None, dry_run: bool = False,
                  probe: Callable[[], dict] | None = None) -> dict:
+    """`_run_campaign`, never leaving the state saying a runner is at work after it died on an error."""
+    try:
+        return _run_campaign(cdir, meta_repo, cfg, br, registry, now, sleep, dry_run, probe)
+    except BaseException as exc:
+        if not dry_run:
+            _mark_crashed(Path(cdir), exc, now)
+        raise
+
+
+def _mark_crashed(cdir: Path, exc: BaseException, now: Callable[[], float]) -> None:
+    try:
+        st = store.load_state(cdir)
+        if st.get("pid") != os.getpid() or st.get("status") not in ("running", "waiting"):
+            return      # another runner's state, or already settled
+        st["status"], st["pid"] = "halted", None
+        st["halted"] = {"reason": f"driver error: {type(exc).__name__}: {str(exc)[:200]}", "at": iso(now())}
+        store.save_state(cdir, st)
+    except Exception:  # noqa: BLE001 - the original error is the one to report
+        pass
+
+
+def _run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
+                  registry: dict[str, Callable], now: Callable[[], float], sleep: Callable[[float], None] | None,
+                  dry_run: bool, probe: Callable[[], dict] | None) -> dict:
     """Run the campaign's nodes in dependency order (see USAGE.md, "Campaign subgraph").
 
     A node runs when every node in its `after` list is satisfied; ready nodes keep running while others wait.
@@ -231,7 +255,7 @@ def run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any],
     done_kinds = set(cfg.get("satisfied_by_done_kinds") or [])
     with store.lock(cdir / ".lock"):
         st = store.load_state(cdir)
-        st["status"], st["pid"] = "running", __import__("os").getpid()
+        st["status"], st["pid"] = "running", os.getpid()
         st.setdefault("started", iso(now()))
         st.pop("halted", None)      # a resumed run starts clean: blocked and halted-awaiting nodes are re-evaluated
         st.pop("wait_since", None)

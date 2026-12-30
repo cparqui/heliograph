@@ -89,3 +89,13 @@ def test_backfill_closes_only_finished_series(tmp_path):
     (series / "state.json").write_text(json.dumps({"halted": {"reason": "plateau: no gain"}}))
     backfill(br, tmp_path, {}, ["pl-exp-b0"])
     assert outcome.NOT_MET in br.issues["pl-exp-b0"]["labels"]
+
+
+def test_cleanup_reports_are_drained_into_the_log_and_onto_the_epic(tmp_path):
+    br = setup()
+    log = DecisionLog(tmp_path / "log")
+    (log.dir / "cleanups.jsonl").write_text(json.dumps({"what": "moved leftovers to rescue/x"}) + "\n")
+    record_outcome(br, "pl-exp-b0", Result("parked", "r"), "campaign", log)
+    assert [(e["kind"], e["summary"]) for e in log.entries()] == [("cleanup", "moved leftovers to rescue/x")]
+    assert any(c[0] == "comments" and c[2] == "pl-exp-b0" for c in br.calls)
+    assert not (log.dir / "cleanups.jsonl").exists()
