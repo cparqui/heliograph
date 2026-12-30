@@ -7,6 +7,8 @@ still moving).
 
 ## [Unreleased]
 
+- experiment: a new series' baseline takes its time limit from the rounds it is made of (the longest of the first
+  and the picked ones), not from the last round; ablation variants get the longest limit of the recipe's rounds.
 - campaign: the feature QA loop's `stop.max_rounds` defaults to 10, as for experiments, and may be left out.
 - campaign: merging a build or feature gate's PR now approves the gate (`approved: merged PR <url>`), once all of its
   PRs are merged. The driver, `run-epic`, `tick`, `todo` and the Telegram bot check it.

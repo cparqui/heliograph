@@ -155,6 +155,11 @@ def lineage(rounds: list) -> list:
     return chain[::-1]
 
 
+def longest_timeout(rounds: list) -> float | None:
+    """The longest time limit of these rounds: a recipe mixed from them must not be cut off by a short one's."""
+    return max((r.spec["timeout_s"] for r in rounds if r.spec.get("timeout_s")), default=None)
+
+
 def plan_variants(rounds: list) -> tuple:
     """-> (variants, skipped). A variant = revert one round's delta in the final run_cmd."""
     final = rounds[-1]
@@ -253,6 +258,7 @@ class Ctx:
     cfg: dict
     out: Path
     final: Round
+    timeout_s: float = 3600  # per variant run
     log: list = field(default_factory=list)
 
     def say(self, msg: str):
@@ -342,7 +348,7 @@ def write_variant_spec(ctx: Ctx, name: str, cmd: list, rules_only: bool, delta: 
     d = ctx.out / name
     d.mkdir(parents=True, exist_ok=True)
     spec = {"name": name, "hypothesis": extra.get("hypothesis", ""), "run_cmd": cmd,
-            "timeout_s": ctx.final.spec.get("timeout_s"), "parent": ctx.final.n, "delta": delta,
+            "timeout_s": ctx.timeout_s, "parent": ctx.final.n, "delta": delta,
             "rules_only": rules_only, **{k: v for k, v in extra.items() if k != "hypothesis"}}
     (d / "spec.json").write_text(json.dumps(spec, indent=1))
 
@@ -417,7 +423,7 @@ def _run_ablation(lab_root: Path, series: str, do_holdout: bool, only: list | No
     out = series_dir / "ablation"
     if dry_run:
         return plan_only(rounds, only)
-    ctx = Ctx(lab_root, series, series_dir, goals, cfg, out, final)
+    ctx = Ctx(lab_root, series, series_dir, goals, cfg, out, final, longest_timeout(lineage(rounds)) or 3600)
     prev = out / "ablation.json"
     results = json.loads(prev.read_text()) if prev.exists() else {}
     noise = float(cfg["noise"])

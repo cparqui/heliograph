@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from experiment import ablate_cli, ablation as ab
+from experiment import ablate_cli, ablation as ab, driver as xd, loop as xl
 
 FAKE_RUN = '''
 import argparse, json, pathlib, sys
@@ -90,6 +90,22 @@ def four_rounds(tmp, ablation=None, final_metrics=None):
           "delta": {"--c": {"from": "5", "to": "7"}}}, {"precision": 0.56, "recall": 0.7}),
     ]
     return build(tmp, rounds, ablation or {"noise": 0.02, "seeds": [0, 1]})
+
+
+def test_time_limit_comes_from_the_rounds_in_the_recipe(tmp_path):
+    lim = [3000, 9000, 20000, 60]  # the last round did not train
+    flags = "abc"  # round i adds flag i-1
+    rounds = [({"parent": i - 1 if i else None, "run_cmd": cmd(**{f: 1 for f in flags[:i]}), "timeout_s": t,
+                "delta": {f"--{flags[i - 1]}": {"from": None, "to": "1"}} if i else {}},
+               {"precision": 0.5, "recall": 0.5}) for i, t in enumerate(lim)]
+    lab, sd = build(tmp_path, rounds, {"noise": 0.02, "seeds": [0]})
+    s = xd.Series(lab, "s1")
+    assert xl.baseline_cmd(s, [1])[1] == 9000
+    assert xl.baseline_cmd(s, [1, 2])[1] == 20000
+    assert xl.baseline_cmd(s, [])[1] == 3000  # the first round's recipe
+    ab.run_ablation(lab, "s1", do_holdout=False)
+    specs = [json.loads(p.read_text()) for p in (sd / "ablation").glob("*/spec.json")]
+    assert specs and {v["timeout_s"] for v in specs} == {20000}
 
 
 # ---- helpers -------------------------------------------------------------
