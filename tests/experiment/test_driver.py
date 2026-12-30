@@ -389,7 +389,7 @@ def test_goals_without_optional_keys_runs(lab, tools, monkeypatch):
     subprocess.run(["git", "branch", "-qf", "main", "work"], cwd=lab, check=True)
     monkeypatch.setenv("FAKE_PRECISION", "0.9")
     s = xd.Series(lab, "s1")
-    assert xd.run_series(s)["reason"] == "reached max_rounds (10)"   # no holdout_cmd: never SUCCESS
+    assert xd.run_series(s)["reason"].startswith("SUCCESS")   # no holdout_cmd: the tuning split decides
     xd.Driver(s, out=lambda *a, **k: None).status()
 
 
@@ -592,3 +592,17 @@ def test_series_run_rescues_files_the_commit_does_not_cover(lab, capsys):
     refs = git(lab, "for-each-ref", "--format=%(refname)", "refs/heads/rescue").split()
     assert git(lab, "show", f"{refs[0]}:uv.lock") == "torch"
     assert "uv.lock" in capsys.readouterr().out
+
+
+def test_no_holdout_command_meeting_every_threshold_is_success(lab, tools, monkeypatch):
+    git(lab, "checkout", "-q", "-b", "work")
+    monkeypatch.setenv("FAKE_PRECISION", "0.9")
+    s = series(lab)
+    goals = s.dir / "goals.yaml"
+    g = yaml.safe_load(goals.read_text())
+    g["scorer"]["holdout_cmd"] = ""
+    goals.write_text(yaml.safe_dump(g))
+    git(lab, "commit", "-qam", "no held-out split")
+    halted = xd.run_series(series(lab))
+    assert xd.halt_kind(halted["reason"]) == "success"
+    assert series(lab).load_state()["round"] == 1

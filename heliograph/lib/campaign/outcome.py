@@ -55,6 +55,35 @@ def open_blockers(br: Callable[..., Any], issue: dict) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+EARLY_GATES = {"gate:charter", "gate:plan"}       # reading and approving these starts no work by itself
+
+
+def deferred_blockers(br: Callable[..., Any], gate: dict) -> list[str]:
+    """What the work behind a charter or plan gate still waits on, when the gate can be approved anyway: the tracker
+    blocks it only because its epic is blocked (closing it then takes `br close --force`). Else []."""
+    labels = set(gate.get("labels") or [])
+    own = any(d.get("dependency_type") != "parent-child" and d.get("status") != "closed"
+              for d in gate.get("dependencies") or [])
+    if own or not labels & EARLY_GATES or "gate:build-to-deploy" in labels:
+        return []
+    return open_blockers(br, gate)
+
+
+def approval_blockers(br: Callable[..., Any], gate: dict) -> list[str]:
+    """What stops the owner from approving `gate` now."""
+    return [] if deferred_blockers(br, gate) else open_blockers(br, gate)
+
+
+def approved_charter(br: Callable[..., Any], epic: dict) -> bool:
+    """Does the epic hold a closed charter gate that did not ask for a revision?"""
+    for d in epic.get("dependents") or []:
+        g = _show(br, d["id"]) if d.get("dependency_type") == "parent-child" else {}
+        if "gate:charter" in (g.get("labels") or []) and g.get("status") == "closed" \
+                and not str(g.get("close_reason") or "").lower().startswith("revise"):
+            return True
+    return False
+
+
 def blocked_words(blockers: list[str]) -> str:
     return "Can't be approved yet: it waits on " + ", ".join(blockers) + ", still open in the tracker."
 
