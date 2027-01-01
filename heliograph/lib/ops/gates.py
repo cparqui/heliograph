@@ -263,3 +263,88 @@ def approve_merged(br: Callable[..., Any], gh: Callable[[list], str | None],
         except Exception:  # noqa: BLE001
             log.warning("could not approve merge gate %s", row.get("id"), exc_info=True)
     return done
+
+
+BRANCH_EPIC = re.compile(r"\bepic/([\w-]+(?:\.[\w-]+)*)")
+
+
+def _listing(br: Callable[..., Any], *args: str) -> list[dict]:
+    res = br("list", *args, "--limit", "0")
+    return list((res.get("issues") if isinstance(res, dict) else res) or [])
+
+
+def _is_integrate_task(t: dict, meta: str | Path | None) -> bool:
+    if "role:integrator" in (t.get("labels") or []):
+        return True
+    if meta is None or not t.get("assignee"):
+        return False
+    from campaign.handlers.build import _roles_of
+    return "integrator" in _roles_of(Path(meta), t["assignee"])
+
+
+def close_merged_epics(br: Callable[..., Any], gh: Callable[[list], str | None],
+                       wanted: Callable[[dict], bool] = lambda g: True,
+                       meta: str | Path | None = None, actor: str = "campaign") -> list[tuple[dict, str]]:
+    """Close each open `kind:build` epic, and its integrate task, whose merge gate is `approved` with all PRs merged.
+
+    However the gate was approved. An epic with another open merge gate, or other open work under it, stays open, as
+    does one br refuses to close (retried next time). An epic is closed at most once per gate, so the owner can
+    reopen it. Never raises. Returns (gate, epic id) for each epic closed.
+    """
+    try:
+        epics = {e["id"] for e in _listing(br, "--type", "epic")
+                 if e.get("status") != "closed" and "kind:build" in (e.get("labels") or [])}
+        rows = _listing(br, "--type", "gate", "--status", "closed", "--label", BUILD_GATE) if epics else []
+    except Exception:  # noqa: BLE001
+        log.warning("cannot list epics and merge gates", exc_info=True)
+        return []
+    done: list[tuple[dict, str]] = []
+    for row in rows:
+        try:
+            named = set(BRANCH_EPIC.findall(f"{row.get('title') or ''} {row.get('description') or ''}"))
+            if not epics & (named | {row["id"].rsplit(".", 1)[0]}):
+                continue            # cheap: nothing else is read for the gates of epics long closed
+            epic = _close_epic_of(br, gh, row["id"], epics, named, wanted, meta, actor)
+            if epic:
+                done.append((row, epic))
+                epics.discard(epic)
+        except Exception:  # noqa: BLE001
+            log.warning("could not close the epic of merge gate %s", row.get("id"), exc_info=True)
+    return done
+
+
+def _close_epic_of(br, gh, gid, epics, named, wanted, meta, actor) -> str | None:
+    g = current(br, gid)
+    if not g or g.get("status") != "closed" or BUILD_GATE not in (g.get("labels") or []) or not wanted(g) \
+            or not str(g.get("close_reason") or "").strip().lower().startswith("approved"):
+        return None
+    parent = g.get("parent") or next((d["id"] for d in g.get("dependencies") or []
+                                      if d.get("dependency_type") == "parent-child"), None)
+    # a gate with no parent names its epic by its branch
+    epic_id = parent or (next(iter(named & epics)) if len(named & epics) == 1 else None)
+    if epic_id not in epics:
+        return None
+    epic = current(br, epic_id)
+    marker = f"merged gate {gid}:"
+    if not epic or any(marker in (c.get("text") or "") for c in epic.get("comments") or []):
+        return None
+    tasks = []
+    for d in epic.get("dependents") or []:
+        if d.get("dependency_type") != "parent-child" or d.get("status") == "closed":
+            continue
+        t = current(br, d["id"]) or {}
+        if t.get("issue_type") in ("gate", "epic") or not _is_integrate_task(t, meta):
+            return None             # another merge gate or other work is still open
+        tasks.append(d["id"])
+    prs = covered_prs(g)
+    if not prs or not all(check_merged(gh, n, repo).ok for repo, n in prs):
+        return None
+    why = f"{marker} all its pull requests are merged"
+    with locked(meta):
+        for iid in [*tasks, epic_id]:
+            if act(f"br close {iid}", lambda i=iid: br("close", i, "--reason", why, "--actor", actor, json=False)).would:
+                return None         # dry run
+            if (current(br, iid) or {}).get("status") != "closed":
+                raise RuntimeError(f"br would not close {iid}")
+        comment(br, epic_id, actor, f"campaign: closed, {why}")
+    return epic_id
