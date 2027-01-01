@@ -91,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
             print("\nAwaiting (each needs a human):\n" + report.render_awaiting(st["awaited"], cfg["continuation"]["gate_assignee"]))
     elif a.cmd == "todo":
         owner, ini = cfg["continuation"]["gate_assignee"], guide.scope_initiatives(meta, cfg)
-        guide.approve_merged_gates(br, initiatives=ini)
+        guide.approve_merged_gates(br, initiatives=ini, meta=meta)
         if a.campaign:
             items = guide.collect(root, meta, br, None, owner, a.campaign, cfg["retry_parked"], initiatives=ini)
             print(json.dumps([i.to_dict() for i in items], indent=2) if a.json else guide.render(items))

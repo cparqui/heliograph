@@ -145,6 +145,14 @@ and in comment lines starting `PR` (`PR <url>`); all of them must be merged. The
 if a PR is open, closed unmerged or unreadable by `gh`, if no URL is recorded, if the title names a PR (`PR #N`, `PRs #N and #M`) with no
 URL, or if there are fewer PRs than the gate's `repo:` labels. The check never writes `revise:` and never merges.
 
+**A merged build closes its epic.** The same check then closes each open `kind:build` epic, and its integrate task
+(`role:integrator`), whose merge gate is closed `approved: ...` (however it was approved) and has all its PRs merged,
+so the builds that depend on it start. The epic stays open while it has another open merge gate or other open work
+under it, or while `br` refuses to close it (an open blocker; tried again next time). It is closed once per gate, with
+a comment on the epic, so an epic you reopen stays open. A campaign waiting on an epic that is finished but still open
+lists it under "needs you" in `campaign todo`, the bot and the dashboard; when that is all it waits on, it also fires
+`report.notify_cmd` once.
+
 ## Campaign subgraph (closure pull, stage nodes, awaited gates)
 
 A campaign is a subgraph of nodes, listed topologically in `campaign.yaml`; each has `id`, `kind`, `epic`,
@@ -171,7 +179,7 @@ charter. Excluded: epics with an `exclude_labels` label (default `hold`), no `ki
 **Run.** A node runs when every `after` node is satisfied; other ready nodes keep running while some wait.
 Satisfied = the epic is closed in beads, or an `experiment` epic (config `satisfied_by_done_kinds`) whose handler
 returned done, or a gate closed `approved: ...`. A build epic at `gate:build-to-deploy` is *not* satisfied until the
-epic is closed (its code is not on main yet). A parked/failed node makes its dependents `blocked` ("blocked-by <id>"):
+epic is closed (its code is not on main yet; see "A merged build closes its epic"). A parked/failed node makes its dependents `blocked` ("blocked-by <id>"):
 not dispatched, not counted in `max_consecutive_failures`, re-evaluated on resume.
 
 **Gates are awaited, not parked.** A handler that filed a gate returns `Result("done", ..., awaiting=<gate id>)`.
@@ -193,7 +201,9 @@ writes `designs/<initiative>/<epic>-plan.md` and files child epics (`kind:build`
 questions are `QUESTION:` comments (blocked flow). On ready_for_merge the handler files `gate:plan` for the owner:
 plan path, each child epic with its estimated cost, total work, and the node waits on it (`Result.awaiting`).
 
-* `approved: ...` — `needs:plan` is removed from the epic and `plan:approved` added, and the driver **extends the
+* `approved: ...` — every unassigned `role:engineer` / `role:integrator` task of the child epics gets an identity
+  holding that role (also in children the extension refuses), `needs:plan` is removed from the epic and
+  `plan:approved` added, and the driver **extends the
   running campaign**: the child epics (with their blocker closures and stage nodes) are appended as new nodes, as
   long as the campaign's total work stays within `extend_max_work` (default 2 x `campaign.max_work`, abstract work units; the hour target does not bound extensions); a child that
   does not fit, or cannot be pulled, is refused with a reason (`extend_refused` in `decisions.jsonl`, comment on

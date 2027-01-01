@@ -227,11 +227,14 @@ class Bridge:
 
     def approve_merged(self) -> None:
         """Approve merge gates whose PRs the owner has merged, tell them, and restart a runner waiting on one."""
-        for g, reason in guide.approve_merged_gates(self.br, self.gh, list(self.initiatives), self.meta):
+        closed: list = []
+        for g, reason in guide.approve_merged_gates(self.br, self.gh, list(self.initiatives), self.meta, closed):
             title = guide.gate_title(g, guide._epic_of(g), guide.Beads(self.br))
             self.state["gates"].pop(g["id"], None)
             self._wake(g["id"])
             self.ch.send(f"Approved: {title}. {reason.replace('approved: merged', 'Merged', 1)}")
+        for g, _epic in closed:      # the gate may have been approved earlier: the runner can go on now
+            self._wake(g["id"])
 
     def push_gates(self, force: bool = False) -> int:
         self.approve_merged()
