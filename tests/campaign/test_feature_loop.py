@@ -7,10 +7,11 @@ import pytest
 import yaml
 
 from campaign import charter as fc, qa
+from campaign.guide import approve_merged_gates
 from campaign.handlers import build, feature_loop
 from campaign.types import Result
 from usage import UsageHalt
-from test_feature_handler import close, gates, git, run, w  # noqa: F401 - fixture
+from test_feature_handler import SANDBOX, close, commit_sandbox, gates, git, run, w  # noqa: F401 - fixture
 
 BUG = {"id": "r01-x", "severity": "major", "repo": "service-a", "expected": "ok", "observed": "boom"}
 GOOD, BAD = (True, []), (False, [BUG])
@@ -318,3 +319,41 @@ def test_charter_gate_shows_coverage_and_is_required(w):
     (w.dir / "charter.yaml").write_text(good)
     run(w)
     assert "| 2 | Uploading spreadsheets other than CSV. | not in this build |" in gates(w)[0]["description"]
+
+
+def test_a_merged_feature_closes_and_a_later_run_changes_nothing(loop, monkeypatch):
+    pr = "https://github.com/o/service-a/pull/1"
+    monkeypatch.setattr("campaign.handlers.feature_loop.Loop.open_prs", lambda self: {"service-a": pr})
+    loop.issues["E1"]["labels"].append("kind:feature")
+
+    def finished_build(epic, ctx):  # as the real one leaves it: tasks handed over, round epic still open
+        for tid, parent in loop.parent.items():
+            if parent == epic:
+                loop.issues[tid]["status"] = "ready_for_merge"
+        return Result("done", "built")
+
+    monkeypatch.setattr(build, "run", finished_build)
+    loop.rounds = [BAD, GOOD]
+    run(loop)
+    (g,) = final_gates(loop)
+    old, g["id"] = g["id"], "E1.9"  # br numbers a child after its parent; the closer relies on that
+    loop.issues["E1.9"], loop.parent["E1.9"] = loop.issues.pop(old), loop.parent.pop(old)
+    state = loop.dir / "state.json"
+    state.write_text(state.read_text().replace(f'"gate": "{old}"', '"gate": "E1.9"'))
+    rounds = [i for i in loop.issues.values() if "kind:round" in i["labels"]]
+    assert len(rounds) == 2 and {i["status"] for i in rounds} == {"closed"}
+    assert loop.issues["E1.1"]["status"] == "closed"  # the charter task
+    assert approve_merged_gates(loop.br, lambda args: '{"state": "MERGED"}')
+    assert loop.issues["E1"]["status"] == "closed"
+
+    commit_sandbox(loop.repo, SANDBOX + "# main moved on\n")  # would refuse the charter of an open epic
+    calls = len(loop.calls)
+    r = run(loop)
+    assert r.status == "done" and {f"pr:{pr}", f"gate:{g['id']}"} <= set(r.artifacts)
+    assert [c[1][0] for c in loop.calls[calls:]] == ["show"]
+
+
+def test_a_round_with_unfinished_work_stays_open(loop):
+    loop.rounds = [GOOD]  # the faked build leaves the round's tasks open
+    run(loop)
+    assert [i["status"] for i in loop.issues.values() if "kind:round" in i["labels"]] == ["open"]

@@ -285,7 +285,8 @@ def _is_integrate_task(t: dict, meta: str | Path | None) -> bool:
 def close_merged_epics(br: Callable[..., Any], gh: Callable[[list], str | None],
                        wanted: Callable[[dict], bool] = lambda g: True,
                        meta: str | Path | None = None, actor: str = "campaign") -> list[tuple[dict, str]]:
-    """Close each open `kind:build` epic, and its integrate task, whose merge gate is `approved` with all PRs merged.
+    """Close each open `kind:build` or `kind:feature` epic, and its integrate task (a feature's final integration),
+    whose merge gate is `approved` with all PRs merged.
 
     However the gate was approved. An epic with another open merge gate, or other open work under it, stays open, as
     does one br refuses to close (retried next time). An epic is closed at most once per gate, so the owner can
@@ -293,7 +294,7 @@ def close_merged_epics(br: Callable[..., Any], gh: Callable[[list], str | None],
     """
     try:
         epics = {e["id"] for e in _listing(br, "--type", "epic")
-                 if e.get("status") != "closed" and "kind:build" in (e.get("labels") or [])}
+                 if e.get("status") != "closed" and {"kind:build", "kind:feature"} & set(e.get("labels") or [])}
         rows = _listing(br, "--type", "gate", "--status", "closed", "--label", BUILD_GATE) if epics else []
     except Exception:  # noqa: BLE001
         log.warning("cannot list epics and merge gates", exc_info=True)

@@ -121,7 +121,20 @@ class _Feature(_Charter):
             made.append(f"branch:{repo}:{name}")
         return made
 
+    def already_closed(self) -> Result:
+        """A closed epic is finished: touch nothing (main has moved on since the charter's hashes were approved)."""
+        try:
+            loop = json.loads((self.dir / "state.json").read_text()).get("loop") or {}
+        except (OSError, ValueError):
+            loop = {}
+        arts = [f"pr:{u}" for u in (loop.get("prs") or {}).values()]
+        if loop.get("gate"):
+            arts += [f"gate:{loop['gate']}", f"base:feature/{self.epic_id}"]
+        return Result("done", f"epic {self.epic_id} already closed", None, arts, self.cost())
+
     def run(self) -> Result:
+        if _one(self.br("show", self.epic_id)).get("status") == "closed":
+            return self.already_closed()
         res = self.execute()
         if res is not None:
             return res

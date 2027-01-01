@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from campaign import config, guide, store
 from campaign.driver import run_campaign, run_epic
 from campaign.tick import tick
@@ -19,10 +21,11 @@ def gh(state):
     return lambda args: json.dumps({"state": state})
 
 
-def world(prs=(PR,), reason=None):
+def world(prs=(PR,), reason=None, kind="build"):
+    """`b1` with its merge gate (`b1.3`) and integrate task, and `b2` waiting on it."""
     b = FakeBeads()
-    for e in ("b1", "b2"):
-        b.epic(e, f"Build {e}", ["initiative:demo", "kind:build"])
+    for e, k in (("b1", kind), ("b2", "build")):
+        b.epic(e, f"Build {e}", ["initiative:demo", f"kind:{k}"])
     b.depends("b2", "b1")
     b.child("b1.1", "b1", status="closed").child("b1.2", "b1")
     b.issues["b1.2"]["labels"] = ["role:integrator"]
@@ -150,3 +153,38 @@ def test_bot_refresh_closes_the_epic_of_a_gate_approved_earlier(tmp_path):
     bridge._wake = lambda gid=None, ref=None: woken.append(gid)
     bridge.approve_merged()
     assert b.issues["b1"]["status"] == "closed" and woken == ["b1.3"]
+
+
+# -- features ---------------------------------------------------------------
+def test_a_merged_feature_closes_its_final_integration_and_epic():
+    b, closed = world(kind="feature"), []
+    approve(b, closed=closed)
+    assert states(b) == ["closed"] * 3 and [e for _, e in closed] == ["b1"]
+
+
+@pytest.mark.parametrize("reason,state,extra", [
+    ("revise: no", "MERGED", None),
+    ("approved: ok", "OPEN", None),
+    ("approved: ok", "MERGED", {"issue_type": "epic", "labels": ["kind:round"]}),
+    ("approved: ok", "MERGED", {"issue_type": "task", "labels": ["role:engineer"]}),
+    ("approved: ok", "MERGED", {"issue_type": "gate", "labels": ["gate:decision"]}),
+])
+def test_a_feature_that_is_not_finished_stays_open(reason, state, extra):
+    b = world(reason=reason, kind="feature")
+    if extra:
+        b.child("b1.4", "b1").issues["b1.4"].update(extra)
+    approve(b, state)
+    assert states(b) == ["closed", "open", "open"]
+
+
+def test_running_campaign_starts_the_build_behind_a_merged_feature(tmp_path):
+    b = world(kind="feature")
+    _, _, st, ran = run(tmp_path, b, "MERGED")
+    assert ran == ["b1", "b2"] and st["status"] == "done" and b.issues["b1"]["status"] == "closed"
+
+
+def test_campaign_waiting_on_an_unclosed_feature_says_so(tmp_path):
+    b = world(reason="approved: ok", kind="feature")
+    root, _, _, ran = run(tmp_path, b, "OPEN")
+    (item,) = [i for i in guide.build_todo(root, tmp_path, b, gh("OPEN"), "tai").needs if i.kind == "unclosed"]
+    assert ran == ["b1"] and item.ref == "b1" and "still open" in item.title
