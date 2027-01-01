@@ -7,6 +7,11 @@ still moving).
 
 ## [Unreleased]
 
+- campaign: a `kind:build` epic and its integrate task are closed once its merge gate is approved and all its PRs are
+  merged, so the next build starts; a campaign waiting on a finished but open epic says so in `todo`, the bot and the
+  dashboard.
+- campaign: approving a `gate:plan` in a running campaign assigns the child epics' engineer and integrator tasks.
+- tests: `HELIOGRAPH_CAMPAIGN_CONFIG` in the shell no longer changes the test results.
 - experiment, campaign: the guidance and series prompts say that `cost.gpu_h` is a sizing estimate, never a
   spending limit; charters must not state it as a budget or cap.
 - experiment: a new series' baseline takes its time limit from the rounds it is made of (the longest of the first

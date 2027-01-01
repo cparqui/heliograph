@@ -310,3 +310,20 @@ def test_architect_task_says_children_may_be_unassigned(tmp_path):
     run(w)
     create = next(c for c in w.created if "role:architect" in c[c.index("--labels") + 1])
     assert "may be left unassigned" in create[create.index("--description") + 1]
+
+
+def test_plan_approval_in_a_running_campaign_assigns_child_tasks_also_of_refused_children(tmp_path):
+    w = setup(tmp_path, weights=5)
+    (at, architect_done), again = w.plans["G1"]
+
+    def with_tasks(world, tid):
+        architect_done(world, tid)
+        kid_tasks(world, "C1")
+        kid_tasks(world, "C2")
+    w.plans["G1"] = [(at, with_tasks), again]
+    cdir = campaign(w, tmp_path)
+    approve_at(w)
+    drive(w, cdir, {"extend_max_work": 8})               # room for C1 only: C2 is refused, and assigned all the same
+    assert [i["id"] for i in store.load_campaign(cdir)["items"]][3:] == ["C1"]
+    assert (w.issues["C1.1"]["assignee"], w.issues["C2.1"]["assignee"]) == ("ann", "bob")
+    assert w.issues["C1.2"]["assignee"] == w.issues["C2.2"]["assignee"] == "ivy"

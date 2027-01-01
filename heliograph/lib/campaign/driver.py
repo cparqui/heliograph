@@ -379,6 +379,9 @@ def _run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any]
             from .handlers import plan as plan_stage
             try:
                 if not dry_run:
+                    # every child, also one the extension refuses below: a later pull or run-epic needs its assignees too
+                    plan_stage.assign_children(br, meta_repo, epic, None, actor,
+                                               lambda name, **data: log.event(name, {"epic": epic, **data}))
                     plan_stage.approve(br, epic, actor)
                 new, refused = extension_nodes(br, cfg, cdir, nodes, epic)
                 if refused:
@@ -453,7 +456,8 @@ def _run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any]
             if last_poll[0] is None or now() - last_poll[0] >= poll_s:
                 last_poll[0] = now()
                 if not dry_run:
-                    approve_merges(br, cfg, log)
+                    approve_merges(br, cfg, log, meta_repo)
+                    closed_cache.clear()
                 poll_stopped()
             for n in nodes:            # a done node at its gate may have been sent back for revision
                 if rec_of(n).get("status") == "done" and n["kind"] != "gate" and not n.get("stage") and rec_of(n).get("awaiting") \
@@ -655,6 +659,21 @@ def _run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any]
                     e["gate"] or e["epic"] for e in awaited_list), text)
                 seen += [e["gate"] for e in fresh]
                 report.notify((cfg.get("report") or {}).get("notify_cmd"), cdir / "log.md", plain)
+            # waiting on nothing but an unclosed epic: say so, once it has outlasted the next merge check
+            from .guide import Beads, unclosed_epics
+            stuck_on = unclosed_epics(camp, st, Beads(br))
+            if timers or len(stuck_on) != len(awaited_list):
+                stuck_on = []
+            first = st.get("unclosed_since") or {}
+            st["unclosed_since"] = {e["epic"]: first.get(e["epic"], now()) for e in stuck_on}
+            for e in stuck_on:
+                key = f"unclosed:{e['epic']}"
+                if key not in seen and now() - st["unclosed_since"][e["epic"]] >= poll_s:
+                    seen.append(key)
+                    text = (f"The campaign waits only on {e['epic']}, which is finished but still open. "
+                            "`campaign todo` says what to do.")
+                    log.decision("awaiting_unclosed", f"{e['epic']}: finished but still open", text)
+                    report.notify((cfg.get("report") or {}).get("notify_cmd"), cdir / "log.md", text)
             store.save_state(cdir, st)
             if not timers and now() - since > float(cfg.get("wait_gate_h", 24)) * 3600:
                 halted = "awaiting human"
@@ -684,11 +703,15 @@ def _run_campaign(cdir: Path, meta_repo: Path, cfg: dict, br: Callable[..., Any]
         return st
 
 
-def approve_merges(br: Callable[..., Any], cfg: dict, log: DecisionLog) -> None:
-    """The owner merging a gate's PR(s) approves it; record each gate closed that way."""
+def approve_merges(br: Callable[..., Any], cfg: dict, log: DecisionLog, meta_repo: Path) -> None:
+    """The owner merging a gate's PR(s) approves it and closes its build epic; record both."""
     from .guide import approve_merged_gates
-    for g, reason in approve_merged_gates(br, (cfg.get("budget") or {}).get("gh")):
+    closed: list[tuple[dict, str]] = []
+    for g, reason in approve_merged_gates(br, (cfg.get("budget") or {}).get("gh"), meta=meta_repo, closed=closed):
         log.decision("gate_merged", f"gate {g['id']} {reason}", "its pull request(s) are merged", authority=g["id"])
+    for g, epic in closed:
+        log.decision("epic_closed", f"{epic}: closed, the pull request(s) of gate {g['id']} are merged", "",
+                     authority=g["id"])
 
 
 EXIT = {"done": 0, "failed": 1, "parked": 2}
@@ -708,7 +731,7 @@ def run_epic(epic_id: str, cdir_root: Path, meta_repo: Path, cfg: dict, br: Call
     from .pull import assess
     cdir = Path(cdir_root) / f"epic-{epic_id}"
     if not dry_run:
-        approve_merges(br, cfg, DecisionLog(cdir, now=now))
+        approve_merges(br, cfg, DecisionLog(cdir, now=now), meta_repo)
     full = _one(br("show", epic_id))
     if not full:
         raise SystemExit(f"{epic_id}: cannot read epic")

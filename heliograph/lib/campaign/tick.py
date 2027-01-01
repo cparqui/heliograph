@@ -51,7 +51,10 @@ def tick(meta_repo: Path, cfg: dict, br: Callable[..., Any], now: float,
                     store.save_state(root / cid, st)
                     states[cid] = st
             from .guide import approve_merged_gates
-            notes += [f"gate {g['id']} {why}" for g, why in approve_merged_gates(br, (cfg.get("budget") or {}).get("gh"))]
+            closed: list = []
+            notes += [f"gate {g['id']} {why}" for g, why in approve_merged_gates(
+                br, (cfg.get("budget") or {}).get("gh"), meta=meta_repo, closed=closed)]
+            notes += [f"closed {epic}: gate {g['id']} is merged" for g, epic in closed]
             resumable = [c for c, s in states.items()
                          if (s["status"] in ("approved", "paused") or _gate_answered(s, br)
                              or _item_answered(s, store.load_campaign(root / c), br, cfg)) and store.is_approved(store.load_campaign(root / c))

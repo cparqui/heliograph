@@ -17,11 +17,11 @@ from . import outcome, store
 from .config import initiatives
 from channels import describe
 from channels.view import HOW_TO_ANSWER, gate_kind
-from ops.gates import PR_URL_RE, approve_merged
+from ops.gates import PR_URL_RE, approve_merged, close_merged_epics
 
 BARE_PR_RE = re.compile(r"\bPR\s*#(\d+)", re.I)
 BUILD_GATE, CHARTER_GATE = "gate:build-to-deploy", "gate:charter"
-KIND_ORDER = {"gate": 0, "draft": 1, "parked": 2, "control": 3, "running": 4}
+KIND_ORDER = {"gate": 0, "unclosed": 1, "draft": 1, "parked": 2, "control": 3, "running": 4}
 
 GhFn = Callable[[list[str]], "str | None"]
 
@@ -36,9 +36,15 @@ def default_gh(args: list[str], cwd: str | Path | None = None) -> str | None:
 
 
 def approve_merged_gates(br: Callable[..., Any], gh: GhFn | None = None, initiatives: Any = None,
-                         meta: Path | None = None) -> list[tuple[dict, str]]:
-    """`ops.gates.approve_merged` with this machine's `gh`, limited to `initiatives` when given."""
-    return approve_merged(br, gh or default_gh, lambda g: in_scope(g, initiatives), meta)
+                         meta: Path | None = None, closed: list[tuple[dict, str]] | None = None) -> list:
+    """`ops.gates.approve_merged` with this machine's `gh`, limited to `initiatives` when given; then close the build
+    epics whose gates are approved and merged. `closed` collects (gate, epic id) for each epic closed."""
+    gh, wanted = gh or default_gh, lambda g: in_scope(g, initiatives)
+    approved = approve_merged(br, gh, wanted, meta)
+    epics = close_merged_epics(br, gh, wanted, meta)
+    if closed is not None:
+        closed.extend(epics)
+    return approved
 
 
 def gate_initiatives(g: dict) -> set[str]:
@@ -504,6 +510,44 @@ def _dropped(br: Callable[..., Any], root: Path, ref: str, owner: str, actor: st
     return acted(br, root, ref, owner, actor) == "drop"
 
 
+def unclosed_epics(camp: dict, st: dict, beads: "Beads") -> list[dict]:
+    """The `awaited` entries of a campaign that wait on nothing but an epic being closed: its node is done, its gate
+    (if any) is answered, and the tracker still has the epic open."""
+    nodes = {store.nid(n): n for n in camp["items"]}
+    out = []
+    for e in st.get("awaited") or []:
+        n, rec = nodes.get(e.get("node")), st["items"].get(e.get("node")) or {}
+        if n is None or not store.is_epic_node(n) or rec.get("status") not in ("done", "resolved"):
+            continue
+        epic = beads.lookup(n["epic"])
+        if not epic or beads.closed(n["epic"]):
+            continue
+        kids = {a[6:] for a in rec.get("artifacts") or [] if a.startswith("child:")}
+        if any(m["epic"] in kids and not beads.closed(m["epic"])
+               and (st["items"].get(k) or {}).get("status") not in ("done", "resolved") for k, m in nodes.items()):
+            continue                # an umbrella: its child epics in this campaign are reported as themselves
+        gate = beads.lookup(e["gate"]) if e.get("gate") else None
+        if e.get("gate") and (not gate or gate.get("status") != "closed"):
+            continue                # the gate itself is what waits for the owner
+        out.append(e)
+    return out
+
+
+def unclosed_items(camp: dict, st: dict, cid: str, beads: "Beads", owner: str) -> list[Item]:
+    items = []
+    for e in unclosed_epics(camp, st, beads):
+        epic = e["epic"]
+        label = describe.item_label({"id": epic, "epic": epic}, beads.lookup)
+        held = list(dict.fromkeys(describe.item_label({"id": n, "epic": n.split("#")[0]}, beads.lookup)
+                                  for n in e["unblocks"]))
+        items.append(Item("unclosed", epic, f"{label}: finished but still open, so the campaign waits",
+                          [f"Check what is still open under it (its PR merged?): `br show {epic}`",
+                           f"If the work is done, close its tasks, then: `br close {epic} --reason \"done\" --actor {owner}`",
+                           f"Unblocks: {', '.join(held)}"],
+                          unblocks=len(e["unblocks"]), extra={"campaign": cid, "current": True, "epic": epic}))
+    return items
+
+
 def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, owner: str,
             campaign: str | None = None, retry_parked: bool = False, include_running: bool = False,
             gate_ok: Callable[[dict], bool] | None = None, initiatives: list[str] | None = None) -> list[Item]:
@@ -581,6 +625,8 @@ def collect(root: Path, meta: Path, br: Callable[..., Any], gh: GhFn | None, own
                     gate_camp[e["gate"]] = cid
                     if e.get("epic"):
                         gate_epic.setdefault(e["gate"], e["epic"])
+        if current:
+            items += unclosed_items(camp, st, cid, beads, owner)
         if st["status"] == "draft":
             d = draft_item(cid, camp, st, owner)
             d.extra["current"] = True
@@ -680,7 +726,7 @@ def sections(items: list[Item], has_current: bool) -> Todo:
     needs, other = [], 0
     items = [i for i in items if not i.extra.get("queued")]     # already acted on: listed under Queued
     for i in items:
-        if i.kind in ("draft", "control"):
+        if i.kind in ("draft", "control", "unclosed"):
             needs.append(i)
         elif i.kind == "gate":
             if i.extra.get("current") or not has_current:
@@ -736,7 +782,7 @@ def kind_counts(items: list[Item]) -> str:
         if i.kind == "parked":
             k = "question" if i.extra.get("question") else "stopped epic"
         else:
-            k = {"gate": "gate", "draft": "draft campaign", "control": "hold"}.get(i.kind, i.kind)
+            k = {"gate": "gate", "draft": "draft campaign", "control": "hold", "unclosed": "unclosed epic"}.get(i.kind, i.kind)
         names[k] = names.get(k, 0) + 1
     return ", ".join(_plural(n, k) for k, n in names.items())
 
