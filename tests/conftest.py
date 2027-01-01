@@ -17,3 +17,10 @@ def _no_real_gh(monkeypatch):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "heliograph" / "lib"))
     from campaign import guide
     monkeypatch.setattr(guide, "default_gh", lambda args, cwd=None: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_project_campaign_config(monkeypatch):
+    """A shell (or campaign worker) that points HELIOGRAPH_CAMPAIGN_CONFIG at a project's config must not change what
+    the tests see."""
+    monkeypatch.delenv("HELIOGRAPH_CAMPAIGN_CONFIG", raising=False)
