@@ -7,6 +7,8 @@ still moving).
 
 ## [Unreleased]
 
+- campaign: a `kind:feature` epic is closed too, once its merge gate is approved and all its PRs are merged, so its
+  dependents start. Its finished round epics and charter task are closed before the merge gate is filed.
 - campaign: a `kind:build` epic and its integrate task are closed once its merge gate is approved and all its PRs are
   merged, so the next build starts; a campaign waiting on a finished but open epic says so in `todo`, the bot and the
   dashboard.

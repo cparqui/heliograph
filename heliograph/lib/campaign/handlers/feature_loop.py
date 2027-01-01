@@ -22,6 +22,7 @@ from .. import qa
 from ..types import Result
 from . import build
 from .build import GATE_LABEL, PR_RE, TERMINAL_OK, _one
+from .experiment import RESEARCHER_LABEL
 
 SERIOUS = ("blocker", "major")
 MAX_ROUNDS = 10  # `stop.max_rounds` overrides; the same default as experiments
@@ -357,8 +358,34 @@ class Loop:
         self.f.log("gate_filed", gate=gid, kind="build-to-deploy")
         return gid
 
+    def close_finished(self) -> None:
+        """Close the charter task and the built rounds: nothing else does, and open work keeps the feature epic
+        open after its merge. A round with unfinished work stays open."""
+        def shown(issue: dict) -> list[dict]:
+            return [self.f.show(d["id"]) for d in issue.get("dependents") or []
+                    if d.get("dependency_type") == "parent-child"]
+
+        why = f"finished: part of feature {self.id}, which passed QA"
+        for child in shown(self.f.show(self.id)):
+            labels = child.get("labels") or []
+            done: list[dict] = []
+            if "kind:round" in labels and child.get("status") != "closed":
+                tasks = shown(child)
+                if tasks and all(t.get("status") in TERMINAL_OK for t in tasks):
+                    # the engineer's task first: the integrator's depends on it
+                    done = [*sorted(tasks, key=lambda t: "role:integrator" in (t.get("labels") or [])), child]
+            elif RESEARCHER_LABEL in labels and child.get("status") == "ready_for_merge":
+                done = [child]
+            try:
+                for issue in done:
+                    if issue.get("status") != "closed":
+                        self.f.br("close", issue["id"], "--reason", why, "--actor", self.f.pm or "campaign", json=False)
+            except Exception as e:  # noqa: BLE001 - the epic then stays open, which `todo` reports
+                self.f.log("close_failed", issue=child.get("id"), error=str(e))
+
     def final(self) -> Result | None:
         """The finished Result, or None to go round again."""
+        self.close_finished()
         gid = self.st.get("gate")
         if not gid:
             if self.merge_main():

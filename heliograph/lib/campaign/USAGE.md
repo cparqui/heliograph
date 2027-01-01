@@ -145,8 +145,8 @@ and in comment lines starting `PR` (`PR <url>`); all of them must be merged. The
 if a PR is open, closed unmerged or unreadable by `gh`, if no URL is recorded, if the title names a PR (`PR #N`, `PRs #N and #M`) with no
 URL, or if there are fewer PRs than the gate's `repo:` labels. The check never writes `revise:` and never merges.
 
-**A merged build closes its epic.** The same check then closes each open `kind:build` epic, and its integrate task
-(`role:integrator`), whose merge gate is closed `approved: ...` (however it was approved) and has all its PRs merged,
+**A merged build or feature closes its epic.** The same check then closes each open `kind:build` or `kind:feature`
+epic, and its integrate task (`role:integrator`; a feature's final integration), whose merge gate is closed `approved: ...` (however it was approved) and has all its PRs merged,
 so the builds that depend on it start. The epic stays open while it has another open merge gate or other open work
 under it, or while `br` refuses to close it (an open blocker; tried again next time). It is closed once per gate, with
 a comment on the epic, so an epic you reopen stays open. A campaign waiting on an epic that is finished but still open
@@ -179,7 +179,7 @@ charter. Excluded: epics with an `exclude_labels` label (default `hold`), no `ki
 **Run.** A node runs when every `after` node is satisfied; other ready nodes keep running while some wait.
 Satisfied = the epic is closed in beads, or an `experiment` epic (config `satisfied_by_done_kinds`) whose handler
 returned done, or a gate closed `approved: ...`. A build epic at `gate:build-to-deploy` is *not* satisfied until the
-epic is closed (its code is not on main yet; see "A merged build closes its epic"). A parked/failed node makes its dependents `blocked` ("blocked-by <id>"):
+epic is closed (its code is not on main yet; see "A merged build or feature closes its epic"). A parked/failed node makes its dependents `blocked` ("blocked-by <id>"):
 not dispatched, not counted in `max_consecutive_failures`, re-evaluated on resume.
 
 **Gates are awaited, not parked.** A handler that filed a gate returns `Result("done", ..., awaiting=<gate id>)`.
@@ -246,6 +246,9 @@ task. Progress is in `features/<id>/state.json` (`loop`), so a resume continues 
 - A QA round that cannot run is retried and does not count.
 - On success the handler merges `main` into the feature branch (re-testing if that changed anything), has the
   integrator open one PR per repo, and files one `gate:build-to-deploy`. `revise: <text>` starts another round.
+- Before that gate the handler closes the charter task (`ready_for_merge`) and each round epic whose tasks are all
+  finished, so that merging can close the feature epic. Anything else still open under the epic keeps it open. A
+  handler run that finds the epic closed returns done and changes nothing.
 - `python3 -m sandbox up <id> --meta DIR` starts the tested commits; `python3 -m sandbox down <id> --meta DIR`.
 
 
